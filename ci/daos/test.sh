@@ -23,8 +23,10 @@ export CRT_MRC_ENABLE=0
 export DAOS_POOL=${DAOS_POOL:-tank}
 export DAOS_CONT=${DAOS_CONT:-posix}
 export RUST_DAOS_REQUIRE_REAL=1
-# 2.6.4 -> 2.6, 2.8.1 -> 2.8
-export RUST_DAOS_EXPECT_DAOS=${DAOS_VERSION%.*}
+# The exact release: 2.6.4 and 2.6.5 differ in their MR cache settings.
+export RUST_DAOS_EXPECT_DAOS=$DAOS_VERSION
+# start.sh gives the servers no client_env_vars.
+export RUST_DAOS_SERVER_CLIENT_ENV=
 export D_LOG_FILE=/var/log/daos/client.log
 export D_LOG_MASK=${D_LOG_MASK:-ERR}
 # The fork detection must use the page the kernel clears in children.

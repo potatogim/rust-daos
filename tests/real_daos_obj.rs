@@ -256,10 +256,14 @@ fn container_lifecycle() {
     drop(d);
     pool.destroy_container(&anon_g.to_string(), false).unwrap();
     pool.destroy_container(&anon_p.to_string(), false).unwrap();
-    assert!(pool
-        .open_container(&anon_g.to_string())
-        .unwrap_err()
-        .is_not_found());
+    let e = pool.open_container(&anon_g.to_string()).unwrap_err();
+    assert!(e.is_not_found(), "{e}");
+    println!(
+        "open of a destroyed container: {e}, missing_resource {:?}",
+        e.missing_resource()
+    );
+    assert_eq!(e.class(), daos::ErrorClass::NotFound, "{e}");
+    assert_eq!(e.scope(), daos::ErrorScope::Container, "{e}");
 }
 
 fn posix_container_mount_and_objects() {
@@ -384,28 +388,33 @@ fn objects() {
         .unwrap();
     println!("hole bytes after fetch: {:?}", &hole[..8]);
     // Conditions.
-    assert!(o
+    let object_error = |e: Error, class: daos::ErrorClass| {
+        assert_eq!(e.class(), class, "{e}");
+        assert_eq!(e.scope(), daos::ErrorScope::Object, "{e}");
+        e
+    };
+    let e = o
         .update(b"r")
         .single(b"meta", b"x")
         .cond(Cond::DKEY_INSERT)
         .execute()
-        .unwrap_err()
-        .is_already_exists());
-    assert!(o
+        .unwrap_err();
+    assert!(object_error(e, daos::ErrorClass::AlreadyExists).is_already_exists());
+    let e = o
         .update(b"new")
         .single(b"meta", b"x")
         .cond(Cond::DKEY_UPDATE)
         .execute()
-        .unwrap_err()
-        .is_not_found());
+        .unwrap_err();
+    assert!(object_error(e, daos::ErrorClass::NotFound).is_not_found());
     let mut x = [0u8; 2];
-    assert!(o
+    let e = o
         .fetch(b"none")
         .single(b"a", &mut x)
         .cond(Cond::DKEY_FETCH)
         .execute()
-        .unwrap_err()
-        .is_not_found());
+        .unwrap_err();
+    assert!(object_error(e, daos::ErrorClass::NotFound).is_not_found());
     // Punch.
     o.punch_akeys(None, b"r", &[b"meta"]).unwrap();
     assert_eq!(o.single_size(None, b"r", b"meta").unwrap(), None);
@@ -701,8 +710,12 @@ fn transactions() {
                         let v = kv.get(Some(tx), "counter")?.unwrap();
                         let n = u64::from_le_bytes(v[..8].try_into().unwrap());
                         let r = kv.put(Some(tx), "counter", &(n + 1).to_le_bytes());
-                        if matches!(&r, Err(e) if e.is_tx_restart()) {
-                            restarts += 1;
+                        if let Err(e) = &r {
+                            if e.is_tx_restart() {
+                                assert_eq!(e.class(), daos::ErrorClass::TxRestart, "{e}");
+                                assert!(!e.is_transient(), "{e}");
+                                restarts += 1;
+                            }
                         }
                         r
                     })
@@ -744,6 +757,8 @@ fn transactions() {
                         Ok(()) => done += 1,
                         Err(e) if e.is_tx_restart() => {
                             assert!(tx.needs_restart());
+                            assert_eq!(e.class(), daos::ErrorClass::TxRestart, "{e}");
+                            assert!(!e.is_transient(), "{e}");
                             gave_up += 1;
                         }
                         Err(e) => panic!("{e}"),

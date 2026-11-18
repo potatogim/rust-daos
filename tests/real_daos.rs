@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::*;
-use daos::{ConnectOptions, Dfs, Error, InitOptions, OpenOptions};
+use daos::{ConnectOptions, Dfs, Error, ErrorClass, ErrorScope, InitOptions, OpenOptions};
 
 const ROOT: &str = "/daos-crate-test";
 const T: Duration = Duration::from_secs(60);
@@ -47,6 +47,41 @@ fn env() -> Env {
             skip("DAOS_POOL and DAOS_CONT are not set");
         }
     }
+}
+
+/// `RUST_DAOS_EXPECT_DAOS`: the client version under test, either a line
+/// (`2.6`, `2.8`) or an exact release (`2.6.4`, `2.8.1`). `None` when unset.
+fn expected_daos() -> Option<(u32, u32, Option<u32>)> {
+    let v = std::env::var("RUST_DAOS_EXPECT_DAOS").ok()?;
+    let parts: Vec<u32> = v
+        .split('.')
+        .map(|p| {
+            p.parse()
+                .unwrap_or_else(|_| panic!("RUST_DAOS_EXPECT_DAOS={v:?}"))
+        })
+        .collect();
+    match parts[..] {
+        [major, minor] => Some((major, minor, None)),
+        [major, minor, patch] => Some((major, minor, Some(patch))),
+        _ => panic!("RUST_DAOS_EXPECT_DAOS={v:?}: expected 2.6, 2.8 or a release like 2.6.4"),
+    }
+}
+
+/// `RUST_DAOS_SERVER_CLIENT_ENV`: the `client_env_vars` of the servers'
+/// configuration, as space-separated `NAME=VALUE` items (empty: none). The
+/// value the servers supply for `name`, or `None`; panics when the variable
+/// is not set, because the caller's answer depends on it.
+fn server_client_env(name: &str) -> Option<String> {
+    let list = std::env::var("RUST_DAOS_SERVER_CLIENT_ENV").unwrap_or_else(|_| {
+        panic!(
+            "set RUST_DAOS_SERVER_CLIENT_ENV to the servers' client_env_vars \
+             (empty when there are none)"
+        )
+    });
+    list.split_whitespace()
+        .filter_map(|item| item.split_once('='))
+        .find(|(n, _)| *n == name)
+        .map(|(_, v)| v.to_string())
 }
 
 /// Init (first statement of every case, before threads) and connect.
@@ -93,14 +128,14 @@ fn capabilities() {
     let r = unsafe { daos::init(&InitOptions::default()) }.unwrap();
     println!("report: {r:#?}");
     // daos_reinit exists from 2.6.4, dfs_connect_snap from 2.8. Set
-    // RUST_DAOS_EXPECT_DAOS=2.6 or 2.8 to check the second one too.
+    // RUST_DAOS_EXPECT_DAOS to check the second one too.
     assert!(
         r.library.has_reinit,
         "DAOS 2.6.4 and later have daos_reinit"
     );
-    match std::env::var("RUST_DAOS_EXPECT_DAOS").as_deref() {
-        Ok("2.6") => assert!(!r.library.has_connect_snap, "2.6 has no dfs_connect_snap"),
-        Ok("2.8") => assert!(r.library.has_connect_snap, "2.8 has dfs_connect_snap"),
+    match expected_daos() {
+        Some((2, 6, _)) => assert!(!r.library.has_connect_snap, "2.6 has no dfs_connect_snap"),
+        Some((2, 8, _)) => assert!(r.library.has_connect_snap, "2.8 has dfs_connect_snap"),
         _ => println!("has_connect_snap = {}", r.library.has_connect_snap),
     }
     assert_eq!(daos::library_info().unwrap(), r.library);
@@ -180,8 +215,14 @@ fn errors_and_directories() {
         .unwrap_err();
     assert!(e.is_already_exists(), "{e}");
     assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(e.class(), ErrorClass::AlreadyExists, "{e}");
+    assert_eq!(e.scope(), ErrorScope::Entry, "{e}");
+    assert!(!e.is_transient(), "{e}");
     let e = dfs.open(&format!("{base}/missing")).unwrap_err();
     assert!(e.is_not_found(), "{e}");
+    assert_eq!(e.class(), ErrorClass::NotFound, "{e}");
+    assert_eq!(e.scope(), ErrorScope::Entry, "{e}");
+    assert!(!e.is_transient(), "{e}");
     println!("not found: {e}");
     let deep = format!("{base}/d1/d2/d3/d4/d5/d6/d7/d8");
     dfs.create_dir_all(&deep).unwrap();
@@ -290,11 +331,22 @@ fn read_only_mount() {
     let _ = ro.read_dir("/").unwrap().count();
     let err = ro.write(&format!("{ROOT}-ro-probe"), b"1").unwrap_err();
     assert!(err.is_permission_denied(), "{err}");
-    println!("write on read-only mount: {err}");
-    assert!(ro
-        .create_dir(&format!("{ROOT}-ro-dir"))
-        .unwrap_err()
-        .is_permission_denied());
+    println!(
+        "write on read-only mount: {err} (class {:?}, scope {:?})",
+        err.class(),
+        err.scope()
+    );
+    assert_eq!(err.class(), ErrorClass::PermissionDenied, "{err}");
+    assert_eq!(err.scope(), ErrorScope::Entry, "{err}");
+    let err = ro.create_dir(&format!("{ROOT}-ro-dir")).unwrap_err();
+    assert!(err.is_permission_denied(), "{err}");
+    println!(
+        "create_dir on read-only mount: {err} (class {:?}, scope {:?})",
+        err.class(),
+        err.scope()
+    );
+    assert_eq!(err.class(), ErrorClass::PermissionDenied, "{err}");
+    assert_eq!(err.scope(), ErrorScope::Entry, "{err}");
     // The other mode on the same pool and container is a separate mount on
     // its own pool and container handles; both work side by side.
     let rw = connect(&e, false);
@@ -327,6 +379,8 @@ fn unknown_pool_and_system_conflict() {
     assert!(err
         .to_string()
         .starts_with("daos_pool_connect(\"no-such-pool-daos-crate\") failed: DER_"));
+    assert_eq!(err.class(), ErrorClass::NotFound, "{err}");
+    assert_eq!(err.scope(), ErrorScope::Pool, "{err}");
     let mut o = ConnectOptions::new(&e.pool, "no-such-container-daos-crate");
     if let Some(s) = &e.sys {
         o = o.sys_name(s);
@@ -344,6 +398,8 @@ fn unknown_pool_and_system_conflict() {
         "{err}"
     );
     assert!(err.is_not_found(), "{err}");
+    assert_eq!(err.class(), ErrorClass::NotFound, "{err}");
+    assert_eq!(err.scope(), ErrorScope::Container, "{err}");
     let dfs = connect(&e, false);
     let err = Dfs::connect_with(&ConnectOptions::new(&e.pool, &e.cont).sys_name("other_system"))
         .unwrap_err();
@@ -351,6 +407,8 @@ fn unknown_pool_and_system_conflict() {
         matches!(err, Error::Conflict { what: "system", .. }),
         "{err}"
     );
+    assert_eq!(err.class(), ErrorClass::Local, "{err}");
+    assert_eq!(err.scope(), ErrorScope::Runtime, "{err}");
     // Same key: the live mount is shared.
     let again = connect(&e, false);
     again.close(T).unwrap();
@@ -455,6 +513,7 @@ fn fork_child_refused() {
     let code = fork_and_wait(move || {
         let f = |r: Result<(), Error>| matches!(r, Err(Error::Forked { created_pid, .. }) if created_pid == parent);
         let mut ok = true;
+        ok &= matches!(daos::init_state(), daos::InitState::Forked);
         ok &= f(Dfs::connect("x", "y").map(|_| ()));
         ok &= f(d.metadata(&p2).map(|_| ()));
         ok &= f(d.write(&p2, b"child").map(|_| ()));
@@ -472,6 +531,63 @@ fn fork_child_refused() {
     // The parent continues on the same mount.
     assert_eq!(dfs.read(&p).unwrap(), b"parent");
     finish(dfs, &base);
+}
+
+/// The init state around a real `init`, and the MR cache request. The case
+/// table launches it with `CRT_MRC_ENABLE=0` and `FI_MR_CACHE_MAX_COUNT`
+/// removed; `UCX_RCACHE_ENABLE` is removed in one entry and `y` in the other.
+///
+/// With a zero request, DAOS 2.6.5 and 2.8 set `UCX_RCACHE_ENABLE=n` over any
+/// value. DAOS 2.6.4 never writes it, so it keeps the launch value; when the
+/// launch left it unset, the servers' client variables may fill it, and
+/// `RUST_DAOS_SERVER_CLIENT_ENV` says what they supply. A version given only
+/// as `2.6` does not tell the two releases apart, and the check is skipped.
+fn init_state_and_mr_cache() {
+    let _ = env();
+    assert!(matches!(
+        daos::init_state(),
+        daos::InitState::NotInitialized
+    ));
+    let ucx_before = std::env::var("UCX_RCACHE_ENABLE").ok();
+    // SAFETY: first call in a single-threaded test subprocess.
+    let r = unsafe { daos::init(&InitOptions::default()) }.unwrap();
+    println!(
+        "mr_cache {:?}, CRT_MRC_ENABLE {:?} -> {:?}, FI_MR_CACHE_MAX_COUNT after {:?}, \
+         UCX_RCACHE_ENABLE {ucx_before:?} -> {:?}",
+        r.mr_cache,
+        r.crt_mrc_enable_before,
+        r.crt_mrc_enable_after,
+        r.fi_mr_cache_max_count_after,
+        r.ucx_rcache_enable_after
+    );
+    match daos::init_state() {
+        daos::InitState::Ready(s) => assert!(std::ptr::eq(s, r)),
+        other => panic!("{other:?}"),
+    }
+    assert!(std::ptr::eq(daos::init_report().unwrap(), r));
+    assert_eq!(r.crt_mrc_enable_before.as_deref(), Some("0"));
+    assert_eq!(r.mr_cache, daos::MrCacheState::RequestedDisabled);
+    assert_eq!(r.fi_mr_cache_max_count_after.as_deref(), Some("0"));
+    match expected_daos() {
+        Some((2, 8, _)) => assert_eq!(r.ucx_rcache_enable_after.as_deref(), Some("n")),
+        Some((2, 6, Some(patch))) if patch >= 5 => {
+            assert_eq!(r.ucx_rcache_enable_after.as_deref(), Some("n"))
+        }
+        Some((2, 6, Some(_))) => {
+            let expected = ucx_before
+                .clone()
+                .or_else(|| server_client_env("UCX_RCACHE_ENABLE"));
+            assert_eq!(r.ucx_rcache_enable_after, expected);
+        }
+        Some((2, 6, None)) => {
+            println!("UCX_RCACHE_ENABLE not checked: 2.6.4 and 2.6.5 differ, give the release")
+        }
+        _ => {}
+    }
+    let strict = InitOptions::new().require_mr_cache_disabled(true);
+    // SAFETY: still the single thread of this test subprocess.
+    let again = unsafe { daos::init(&strict) }.unwrap();
+    assert!(std::ptr::eq(again, r));
 }
 
 fn connect_close_connect() {
@@ -710,6 +826,24 @@ fn main() {
             name: "mr_stress_default_env",
             run: mr_stress,
             env: &[("CRT_MRC_ENABLE", None)],
+        },
+        Case {
+            name: "init_state_and_mr_cache",
+            run: init_state_and_mr_cache,
+            env: &[
+                ("CRT_MRC_ENABLE", Some("0")),
+                ("FI_MR_CACHE_MAX_COUNT", None),
+                ("UCX_RCACHE_ENABLE", None),
+            ],
+        },
+        Case {
+            name: "init_state_and_mr_cache_ucx_set_at_launch",
+            run: init_state_and_mr_cache,
+            env: &[
+                ("CRT_MRC_ENABLE", Some("0")),
+                ("FI_MR_CACHE_MAX_COUNT", None),
+                ("UCX_RCACHE_ENABLE", Some("y")),
+            ],
         },
         case("fork_child_refused", fork_child_refused),
         case("connect_close_connect", connect_close_connect),

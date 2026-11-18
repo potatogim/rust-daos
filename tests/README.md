@@ -10,6 +10,31 @@
 | `real_daos` | `DAOS_POOL`, `DAOS_CONT` (POSIX) | DFS against a real DAOS system |
 | `real_daos_obj` | `DAOS_POOL` | libdaos layer against a real DAOS system; creates and destroys `rust-daos-test-*` containers |
 
+## Error classes and the init state against real DAOS
+
+`real_daos` and `real_daos_obj` check, next to the older predicates, the
+class and scope of the errors a real system returns: an existing and a
+missing entry (`Entry`), an unknown pool (`Pool`) and container
+(`Container`), the system conflict (`Local`, `Runtime`), a write and a
+`create_dir` on a read-only mount (`PermissionDenied`, `Entry`), conditional
+object updates and fetches (`Object`) and the restarts of concurrent
+transactions (`TxRestart`, not transient). `init_state_and_mr_cache` walks
+the init state around a real `init` and checks the MR cache request launched
+with `CRT_MRC_ENABLE=0`: `FI_MR_CACHE_MAX_COUNT` is `0` afterwards, and
+`UCX_RCACHE_ENABLE` is `n` on DAOS 2.6.5 and 2.8 (also over a launcher value
+`y`). DAOS 2.6.4 does not write it: the launcher value `y` stays, and an
+unset variable stays unset unless the servers' client variables fill it.
+That check needs the exact release in `RUST_DAOS_EXPECT_DAOS` (`2.6` alone
+does not tell 2.6.4 and 2.6.5 apart, and the check is skipped) and, for
+2.6.4, `RUST_DAOS_SERVER_CLIENT_ENV` with the servers' `client_env_vars`
+(empty for none).
+
+`stale_handle` verifies the DER value that libdaos returns for a closed
+object cookie (`-1002`) with a raw C call; no `daos::Error` exists there.
+`Error::class()` for that value is verified by the injected cases of the mock
+tests. The crate cannot produce the error itself: closing an object handle
+closes it only when the last clone goes.
+
 ## Real-DAOS tests on CI
 
 The `real-daos` job in `.github/workflows/ci.yml` runs `real_daos` and
@@ -38,10 +63,11 @@ single-engine DAOS system in a Rocky Linux 9 container on the runner:
   `bdev_exclude` for the host's NVMe controllers (the runner's root disk is
   NVMe).
 - `ci/daos/test.sh build|fork|real_daos|real_daos_obj`: builds and runs the
-  suites in the container with `RUST_DAOS_REQUIRE_REAL=1` and
-  `RUST_DAOS_EXPECT_DAOS` set from the DAOS version; `fork` runs the fork
-  detection unit tests (`cargo test --lib fork::tests::`) with
-  `RUST_DAOS_REQUIRE_WIPE=1`.
+  suites in the container with `RUST_DAOS_REQUIRE_REAL=1`,
+  `RUST_DAOS_EXPECT_DAOS` set to the DAOS release and
+  `RUST_DAOS_SERVER_CLIENT_ENV` empty (`start.sh` gives the servers no
+  client variables); `fork` runs the fork detection unit tests
+  (`cargo test --lib fork::tests::`) with `RUST_DAOS_REQUIRE_WIPE=1`.
 - `ci/daos/down.sh`: stops DAOS, removes the container and puts back the
   host settings `up.sh` changed (see below). On failure the job uploads the
   server, engine, agent and client logs as `daos-logs-<version>`.

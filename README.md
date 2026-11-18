@@ -607,9 +607,13 @@ CRT_MRC_ENABLE=0 DAOS_POOL=tank DAOS_CONT=posix \
     cargo test --test real_daos
 ```
 
-Optional: `DAOS_SYS`, `RUST_DAOS_EXPECT_DAOS=2.6` or `2.8` (also check the
-version-specific capabilities), `RUST_DAOS_REQUIRE_REAL=1` (fail when the variables are
-missing), `RUST_DAOS_SHOW_OUTPUT=1`.
+Optional: `DAOS_SYS`, `RUST_DAOS_EXPECT_DAOS` (also check the
+version-specific behaviour: `2.6` or `2.8` for the capabilities, the exact
+release such as `2.6.4` or `2.8.1` also for the MR cache variables, which
+differ between 2.6.4 and 2.6.5), `RUST_DAOS_SERVER_CLIENT_ENV` (the
+servers' `client_env_vars` as space-separated `NAME=VALUE` items, empty for
+none; needed with 2.6.0 to 2.6.4), `RUST_DAOS_REQUIRE_REAL=1` (fail when the
+variables are missing), `RUST_DAOS_SHOW_OUTPUT=1`.
 
 The libdaos layer has its own suite. It creates containers labelled
 `rust-daos-test-<pid>-<case>` in `DAOS_POOL` and destroys them, also when a
