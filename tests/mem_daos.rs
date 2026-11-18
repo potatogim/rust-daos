@@ -1333,6 +1333,8 @@ fn error_classes_from_der_codes() {
             let e = act().unwrap_err();
             injected(&e, op, rc);
             assert_eq!(e.class(), class, "{e}");
+            assert_eq!(e.scope(), daos::ErrorScope::Object, "{e}");
+            assert_eq!(e.missing_resource(), None, "{e}");
             assert_eq!(e.is_busy(), class == ErrorClass::Busy, "{e}");
             assert_eq!(e.is_no_handle(), rc == -1002, "{e}");
             assert_eq!(e.may_be_stale_handle(), rc == -1002, "{e}");
@@ -1354,12 +1356,16 @@ fn error_classes_from_der_codes() {
     injected(&e, "daos_cont_open", -2050);
     assert_eq!(e.class(), ErrorClass::NotFound);
     assert!(!e.is_not_found(), "DAOS maps DER_CONT_NONEXIST to EIO");
+    assert_eq!(e.scope(), daos::ErrorScope::Container);
+    assert_eq!(e.missing_resource(), Some(daos::ErrorScope::Container));
     let fresh = backend();
     fresh.fail_next("daos_pool_connect2", -1005);
     let e = Pool::connect_mock(fresh.clone(), &PoolOptions::new("pool")).unwrap_err();
     injected(&e, "daos_pool_connect", -1005);
     assert_eq!(e.class(), ErrorClass::NotFound);
     assert!(e.is_not_found());
+    assert_eq!(e.scope(), daos::ErrorScope::Pool);
+    assert_eq!(e.missing_resource(), None);
 }
 
 #[test]
@@ -1377,6 +1383,7 @@ fn tx_restart_is_not_transient() {
     injected(&e, "daos_kv_put", -2025);
     assert!(e.is_tx_restart());
     assert_eq!(e.class(), ErrorClass::TxRestart);
+    assert_eq!(e.scope(), daos::ErrorScope::Object);
     assert!(!e.is_transient());
     // The next call on the same transaction is refused until the restart.
     let e = kv.put(Some(&tx), "a", b"1").unwrap_err();
@@ -1394,6 +1401,7 @@ fn tx_restart_is_not_transient() {
     injected(&e, "daos_tx_commit", -2025);
     assert!(e.is_tx_restart());
     assert_eq!(e.class(), ErrorClass::TxRestart);
+    assert_eq!(e.scope(), daos::ErrorScope::Transaction);
     assert!(!e.is_transient());
     tx.close().unwrap();
 }
@@ -1406,4 +1414,19 @@ fn kv_get_of_a_missing_key_is_none() {
         .kv(oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite)
         .unwrap();
     assert_eq!(kv.get(None, "absent").unwrap(), None);
+}
+
+#[test]
+fn kv_error_has_object_scope() {
+    let mem = backend();
+    let c = cont(&mem, "kvscope");
+    let kv = c
+        .kv(oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    mem.fail_next("daos_kv_get", -1011);
+    let e = kv.get(None, "k").unwrap_err();
+    injected(&e, "daos_kv_get", -1011);
+    assert_eq!(e.der(), Some(daos::DerCode::TIMEDOUT));
+    assert_eq!(e.scope(), daos::ErrorScope::Object);
+    assert_eq!(e.class(), daos::ErrorClass::TimedOut);
 }

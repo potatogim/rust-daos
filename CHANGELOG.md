@@ -27,6 +27,11 @@ minor-version change and are listed here.
   interrupted; a transaction restart is not transient), `is_timed_out()`,
   `is_no_space()`, and `may_be_stale_handle()` (`DER_NO_HDL`, or `EINVAL` from
   DFS, which cannot be told apart from other causes).
+- `Error::scope()` returns an `ErrorScope` (`Runtime`, `Pool`, `Container`,
+  `Mount`, `Entry`, `Object`, `Transaction`, `Local`): the layer of the call
+  that failed. It does not show that the layers above still exist.
+  `Error::missing_resource()` names the resource when the DER code itself
+  does (`DER_CONT_NONEXIST`).
 
 ### Unchanged on purpose
 - `is_not_found`, `is_already_exists`, `is_permission_denied`, `is_busy`,

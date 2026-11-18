@@ -83,7 +83,9 @@
 //! same call may succeed later unchanged. DFS merges several DER codes into
 //! one errno, so the class of an [`Error::Dfs`] is the cautious one: `EINVAL`
 //! is `InvalidInput` although it may stand for a stale handle
-//! ([`Error::may_be_stale_handle`]), and `EIO` is `Other`.
+//! ([`Error::may_be_stale_handle`]), and `EIO` is `Other`. [`Error::scope`]
+//! gives the layer of the call that failed ([`ErrorScope`]); it does not show
+//! that the layers above it still exist.
 //!
 //! # Threads
 //!
@@ -173,7 +175,7 @@ mod doc_checks;
 pub mod mock;
 
 pub use array::Array;
-pub use classify::ErrorClass;
+pub use classify::{ErrorClass, ErrorScope};
 pub use conn::Access;
 pub use cont::Container;
 pub use dfs::{

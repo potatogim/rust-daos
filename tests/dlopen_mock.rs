@@ -296,7 +296,7 @@ fn errno_injection() {
 /// Error classes through the dlopen path: DFS errnos and DER codes injected
 /// in the C mock, and the connect errors of `errno_injection`.
 fn error_classes_through_the_c_mock() {
-    use daos::ErrorClass;
+    use daos::{ErrorClass, ErrorScope};
     init_mock(MockVariant::Full);
     let ctl = MockCtl::open(MockVariant::Full);
     let dfs = Dfs::connect("pool", "cont").unwrap();
@@ -334,6 +334,7 @@ fn error_classes_through_the_c_mock() {
             let e = act().unwrap_err();
             dfs_injected(&e, op, errno);
             assert_eq!(e.class(), class, "{e}");
+            assert_eq!(e.scope(), ErrorScope::Entry, "{e}");
             assert_eq!(e.may_be_stale_handle(), errno == libc::EINVAL, "{e}");
         }
     }
@@ -385,6 +386,7 @@ fn error_classes_through_the_c_mock() {
             );
             assert_eq!(e.der(), Some(daos::DerCode::from_rc(rc)), "{e}");
             assert_eq!(e.class(), class, "{e}");
+            assert_eq!(e.scope(), ErrorScope::Object, "{e}");
         }
     }
     // The connect errors of errno_injection.
@@ -401,6 +403,7 @@ fn error_classes_through_the_c_mock() {
     );
     assert_eq!(e.der(), Some(daos::DerCode::NONEXIST));
     assert_eq!(e.class(), ErrorClass::NotFound);
+    assert_eq!(e.scope(), ErrorScope::Pool);
     let e = Dfs::connect("pool2", "missing-cont").unwrap_err();
     assert!(
         matches!(
@@ -414,6 +417,7 @@ fn error_classes_through_the_c_mock() {
     );
     assert_eq!(e.der(), Some(daos::DerCode::NONEXIST));
     assert_eq!(e.class(), ErrorClass::NotFound);
+    assert_eq!(e.scope(), ErrorScope::Container);
     let e = Dfs::connect("pool2", "plain-cont").unwrap_err();
     assert!(
         matches!(
@@ -427,6 +431,7 @@ fn error_classes_through_the_c_mock() {
         "{e}"
     );
     assert_eq!(e.class(), ErrorClass::InvalidInput);
+    assert_eq!(e.scope(), ErrorScope::Mount);
     // EINVAL from DFS may be a stale handle.
     assert!(e.may_be_stale_handle());
 }

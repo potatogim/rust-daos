@@ -899,6 +899,8 @@ fn error_classes_from_dfs_errnos() {
             let e = act().unwrap_err();
             injected(&e, op, errno);
             assert_eq!(e.class(), class, "{e}");
+            assert_eq!(e.scope(), daos::ErrorScope::Entry, "{e}");
+            assert_eq!(e.missing_resource(), None, "{e}");
             assert_eq!(e.is_no_space(), class == ErrorClass::NoSpace, "{e}");
             assert_eq!(e.is_timed_out(), class == ErrorClass::TimedOut, "{e}");
             assert_eq!(e.is_busy(), class == ErrorClass::Busy, "{e}");
@@ -914,6 +916,7 @@ fn error_classes_from_dfs_errnos() {
     // Not injected: the backend's own answers.
     let e = dfs.open("/missing").unwrap_err();
     assert_eq!(e.class(), ErrorClass::NotFound, "{e}");
+    assert_eq!(e.scope(), daos::ErrorScope::Entry, "{e}");
     let e = dfs.create_dir("/f").unwrap_err();
     assert_eq!(e.class(), ErrorClass::AlreadyExists, "{e}");
     dfs.create_dir("/twice").unwrap();
@@ -923,20 +926,50 @@ fn error_classes_from_dfs_errnos() {
 }
 
 #[test]
-fn error_classes_of_crate_side_refusals() {
-    use daos::ErrorClass;
+fn error_scope_of_connect_steps() {
+    use daos::{ErrorClass, ErrorScope};
     let fresh = Arc::new(MemDfs::new());
     fresh.fail_next("dfs_mount", libc::EPERM);
     let e = Dfs::connect_mock(fresh.clone()).unwrap_err();
     injected(&e, "dfs_mount", libc::EPERM);
     assert_eq!(e.class(), ErrorClass::PermissionDenied);
+    assert_eq!(e.scope(), ErrorScope::Mount);
+    // The injection names the symbol the backend calls; the error names the
+    // public operation.
+    for (inject, public, rc, scope) in [
+        (
+            "daos_pool_connect2",
+            "daos_pool_connect",
+            -1005,
+            ErrorScope::Pool,
+        ),
+        (
+            "daos_cont_open2",
+            "daos_cont_open",
+            -1005,
+            ErrorScope::Container,
+        ),
+    ] {
+        let fresh = Arc::new(MemDfs::new());
+        fresh.fail_next(inject, rc);
+        let e = Dfs::connect_mock(fresh.clone()).unwrap_err();
+        match &e {
+            Error::Daos { op, .. } => assert_eq!(*op, public, "{e}"),
+            other => panic!("{other}"),
+        }
+        assert_eq!(e.der(), Some(daos::DerCode::from_rc(rc)), "{e}");
+        assert_eq!(e.scope(), scope, "{e}");
+        assert_eq!(e.class(), ErrorClass::NotFound, "{e}");
+    }
     let (_m, dfs) = mount();
     let over = common::path_of_len("", daos::path::MAX_PATH);
     let e = dfs.metadata(&over).unwrap_err();
     assert!(matches!(e, Error::InvalidPath { .. }), "{e}");
     assert_eq!(e.class(), ErrorClass::InvalidInput);
+    assert_eq!(e.scope(), ErrorScope::Local);
     dfs.close(Duration::from_secs(1)).unwrap();
     let e = dfs.read("/f").unwrap_err();
     assert!(matches!(e, Error::Closed), "{e}");
     assert_eq!(e.class(), ErrorClass::Closed);
+    assert_eq!(e.scope(), ErrorScope::Local);
 }

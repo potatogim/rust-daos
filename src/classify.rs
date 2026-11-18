@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jihyeon Gim
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Error classes.
+//! Error classes and scopes.
 //!
 //! The class tables are generated from `abi/error-classes.txt` into
 //! `src/class_table.rs` by `tools/gen-error-classes.sh`; the reasons for the
@@ -90,6 +90,61 @@ pub enum ErrorClass {
     /// No class applies. Includes `EIO`, which DFS uses for many unrelated DER
     /// codes.
     Other,
+}
+
+/// Which layer the failing call belongs to.
+///
+/// The layer of the call that failed, taken from the name of the C function.
+/// It is where the error was reported, nothing more.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorScope {
+    /// Library load, `init` and the process state.
+    Runtime,
+    /// A pool call (`daos_pool_*`).
+    Pool,
+    /// A container call (`daos_cont_*`, `dfs_cont_create*`) or the object ID
+    /// generation of a container (`daos_obj_generate_oid`).
+    Container,
+    /// Mounting or unmounting DFS (`dfs_mount`, `dfs_umount`).
+    Mount,
+    /// Any other DFS call: files and directories.
+    Entry,
+    /// An object, key-value or array call (`daos_obj_*`, `daos_kv_*`,
+    /// `daos_array_*`), also when it runs in a transaction.
+    Object,
+    /// A transaction call of its own (`daos_tx_*`), such as the commit.
+    Transaction,
+    /// Refused or failed in this crate; no DAOS call is named.
+    Local,
+}
+
+/// Scope of a C function name.
+pub(crate) fn op_scope(op: &str) -> ErrorScope {
+    if op == "daos_init" || op == "dfs_init" {
+        ErrorScope::Runtime
+    } else if op == "daos_obj_generate_oid"
+        || op.starts_with("daos_cont_")
+        || op.starts_with("dfs_cont_")
+    {
+        ErrorScope::Container
+    } else if op.starts_with("daos_pool_") {
+        ErrorScope::Pool
+    } else if op == "dfs_connect" || op == "dfs_mount" || op == "dfs_umount" {
+        ErrorScope::Mount
+    } else if op.starts_with("dfs_") {
+        ErrorScope::Entry
+    } else if op.starts_with("daos_obj_")
+        || op.starts_with("daos_kv_")
+        || op.starts_with("daos_array_")
+    {
+        ErrorScope::Object
+    } else if op.starts_with("daos_tx_") {
+        ErrorScope::Transaction
+    } else {
+        // Also daos_prop_alloc, a local allocation.
+        ErrorScope::Local
+    }
 }
 
 /// Class of a raw DER code; `Other` for a value not in the table.
@@ -184,6 +239,49 @@ impl Error {
                 | ErrorClass::TryAgain
                 | ErrorClass::Interrupted
         )
+    }
+
+    /// The layer of the call that failed.
+    ///
+    /// An `Object` or `Entry` scope does not show that the container or the
+    /// pool still exists: a call on a key of a destroyed container fails in
+    /// the object layer. Do not treat "not found" from a key, object or file
+    /// call as proof that only that item is missing, for example before
+    /// reporting a delete as done. A connect reports the step that failed:
+    /// `daos_pool_connect` is `Pool`, `daos_cont_open` is `Container`,
+    /// `dfs_mount` is `Mount`.
+    pub fn scope(&self) -> ErrorScope {
+        match self {
+            Error::Daos { op, .. } | Error::Dfs { op, .. } | Error::BufferTooSmall { op, .. } => {
+                op_scope(op)
+            }
+            Error::ShortRead { .. } => ErrorScope::Entry,
+            Error::LibraryNotFound { .. }
+            | Error::MissingSymbol { .. }
+            | Error::UnsupportedPlatform
+            | Error::NotInitialized
+            | Error::AlreadyInitialized
+            | Error::Conflict { .. }
+            | Error::Forked { .. } => ErrorScope::Runtime,
+            Error::InvalidPath { .. }
+            | Error::InvalidArgument(_)
+            | Error::NotUtf8 { .. }
+            | Error::Unsupported { .. }
+            | Error::Closed
+            | Error::Busy { .. } => ErrorScope::Local,
+        }
+    }
+
+    /// The resource the DER code itself names as missing, when it names one:
+    /// `Some(ErrorScope::Container)` for `DER_CONT_NONEXIST`. `None` does not
+    /// mean the resource exists.
+    pub fn missing_resource(&self) -> Option<ErrorScope> {
+        match self {
+            Error::Daos { code, .. } if *code == DerCode::CONT_NONEXIST => {
+                Some(ErrorScope::Container)
+            }
+            _ => None,
+        }
     }
 
     /// `DER_NO_HDL`, or `EINVAL` from DFS, which is what DFS turns
@@ -710,6 +808,221 @@ mod tests {
         assert_eq!(
             Error::InvalidArgument("the transaction needs a restart").class(),
             InvalidInput
+        );
+    }
+
+    /// Every operation name the crate produces, with its scope.
+    const OPS: &[(&str, ErrorScope)] = &[
+        ("daos_array_close", ErrorScope::Object),
+        ("daos_array_create", ErrorScope::Object),
+        ("daos_array_destroy", ErrorScope::Object),
+        ("daos_array_get_size", ErrorScope::Object),
+        ("daos_array_open", ErrorScope::Object),
+        ("daos_array_open_with_attr", ErrorScope::Object),
+        ("daos_array_punch", ErrorScope::Object),
+        ("daos_array_read", ErrorScope::Object),
+        ("daos_array_set_size", ErrorScope::Object),
+        ("daos_array_stat", ErrorScope::Object),
+        ("daos_array_write", ErrorScope::Object),
+        ("daos_cont_alloc_oids", ErrorScope::Container),
+        ("daos_cont_close", ErrorScope::Container),
+        ("daos_cont_create", ErrorScope::Container),
+        ("daos_cont_create_snap", ErrorScope::Container),
+        ("daos_cont_create_with_label", ErrorScope::Container),
+        ("daos_cont_destroy", ErrorScope::Container),
+        ("daos_cont_destroy_snap", ErrorScope::Container),
+        ("daos_cont_list_snap", ErrorScope::Container),
+        ("daos_cont_open", ErrorScope::Container),
+        ("daos_cont_query", ErrorScope::Container),
+        ("daos_init", ErrorScope::Runtime),
+        ("daos_kv_close", ErrorScope::Object),
+        ("daos_kv_destroy", ErrorScope::Object),
+        ("daos_kv_get", ErrorScope::Object),
+        ("daos_kv_list", ErrorScope::Object),
+        ("daos_kv_open", ErrorScope::Object),
+        ("daos_kv_put", ErrorScope::Object),
+        ("daos_kv_remove", ErrorScope::Object),
+        ("daos_obj_close", ErrorScope::Object),
+        ("daos_obj_fetch", ErrorScope::Object),
+        ("daos_obj_generate_oid", ErrorScope::Container),
+        ("daos_obj_list_akey", ErrorScope::Object),
+        ("daos_obj_list_dkey", ErrorScope::Object),
+        ("daos_obj_open", ErrorScope::Object),
+        ("daos_obj_punch", ErrorScope::Object),
+        ("daos_obj_punch_akeys", ErrorScope::Object),
+        ("daos_obj_punch_dkeys", ErrorScope::Object),
+        ("daos_obj_query_key", ErrorScope::Object),
+        ("daos_obj_update", ErrorScope::Object),
+        ("daos_pool_connect", ErrorScope::Pool),
+        ("daos_pool_disconnect", ErrorScope::Pool),
+        ("daos_pool_list_cont", ErrorScope::Pool),
+        ("daos_pool_query", ErrorScope::Pool),
+        ("daos_pool_query_target", ErrorScope::Pool),
+        ("daos_prop_alloc", ErrorScope::Local),
+        ("daos_tx_abort", ErrorScope::Transaction),
+        ("daos_tx_close", ErrorScope::Transaction),
+        ("daos_tx_commit", ErrorScope::Transaction),
+        ("daos_tx_hdl2epoch", ErrorScope::Transaction),
+        ("daos_tx_open", ErrorScope::Transaction),
+        ("daos_tx_open_snap", ErrorScope::Transaction),
+        ("daos_tx_restart", ErrorScope::Transaction),
+        ("dfs_cont_create", ErrorScope::Container),
+        ("dfs_cont_create_with_label", ErrorScope::Container),
+        ("dfs_get_size", ErrorScope::Entry),
+        ("dfs_init", ErrorScope::Runtime),
+        ("dfs_iterate", ErrorScope::Entry),
+        ("dfs_lookup", ErrorScope::Entry),
+        ("dfs_mkdir", ErrorScope::Entry),
+        ("dfs_mount", ErrorScope::Mount),
+        ("dfs_open", ErrorScope::Entry),
+        ("dfs_ostat", ErrorScope::Entry),
+        ("dfs_read", ErrorScope::Entry),
+        ("dfs_release", ErrorScope::Entry),
+        ("dfs_remove", ErrorScope::Entry),
+        ("dfs_stat", ErrorScope::Entry),
+        ("dfs_umount", ErrorScope::Mount),
+        ("dfs_write", ErrorScope::Entry),
+    ];
+
+    /// Names that occur only in unit tests, with their scope.
+    const TEST_ONLY_OPS: &[(&str, ErrorScope)] = &[("dfs_connect", ErrorScope::Mount)];
+
+    /// String literals of the operation-name shape that are not operations:
+    /// a system name, and C symbols whose calls the unit tests count on the
+    /// in-memory backend.
+    const NOT_OPS: &[&str] = &[
+        "daos_cont_destroy2",
+        "daos_cont_open2",
+        "daos_pool_connect2",
+        "daos_server",
+    ];
+
+    #[test]
+    fn op_scope_table() {
+        for (op, scope) in OPS.iter().chain(TEST_ONLY_OPS) {
+            assert_eq!(op_scope(op), *scope, "{op}");
+        }
+        assert_eq!(op_scope("daos_server"), ErrorScope::Local);
+    }
+
+    /// Literals `"daos_..."` and `"dfs_..."` (lower-case letters, digits and
+    /// underscores only) in `text`.
+    fn op_literals(text: &str, out: &mut BTreeSet<String>) {
+        let b = text.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'"' && (i == 0 || b[i - 1] != b'\\') {
+                let start = i + 1;
+                let mut j = start;
+                while j < b.len()
+                    && (b[j].is_ascii_lowercase() || b[j].is_ascii_digit() || b[j] == b'_')
+                {
+                    j += 1;
+                }
+                if j < b.len() && b[j] == b'"' && j > start {
+                    let word = &text[start..j];
+                    let rest = word
+                        .strip_prefix("daos_")
+                        .or_else(|| word.strip_prefix("dfs_"));
+                    if rest.is_some_and(|r| !r.is_empty()) {
+                        out.insert(word.to_string());
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn walk(dir: &std::path::Path, out: &mut BTreeSet<String>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if p.is_dir() {
+                // The backends and the declarations name C symbols, not
+                // operations reported in errors.
+                if name != "mock" && name != "sys" {
+                    walk(&p, out);
+                }
+            } else if name.ends_with(".rs") && name != "classify.rs" {
+                op_literals(&std::fs::read_to_string(&p).unwrap(), out);
+            }
+        }
+    }
+
+    #[test]
+    fn every_operation_name_in_the_sources_has_a_scope() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = BTreeSet::new();
+        walk(&src, &mut found);
+        let expected: BTreeSet<String> = OPS
+            .iter()
+            .chain(TEST_ONLY_OPS)
+            .map(|o| o.0)
+            .chain(NOT_OPS.iter().copied())
+            .map(String::from)
+            .collect();
+        let unlisted: Vec<_> = found.difference(&expected).collect();
+        let gone: Vec<_> = expected.difference(&found).collect();
+        assert!(
+            unlisted.is_empty() && gone.is_empty(),
+            "operation names not in the lists: {unlisted:?}; listed but not found: {gone:?}"
+        );
+    }
+
+    #[test]
+    fn scope_of_local_variants() {
+        use crate::error::tests::local_variant;
+        use ErrorScope::*;
+        let scope = |name: &str| local_variant(name).unwrap().scope();
+        assert_eq!(scope("ShortRead"), Entry);
+        for name in [
+            "LibraryNotFound",
+            "MissingSymbol",
+            "UnsupportedPlatform",
+            "NotInitialized",
+            "AlreadyInitialized",
+            "Conflict",
+            "Forked",
+        ] {
+            assert_eq!(scope(name), Runtime, "{name}");
+        }
+        for name in [
+            "InvalidPath",
+            "InvalidArgument",
+            "NotUtf8",
+            "Unsupported",
+            "Closed",
+            "Busy",
+        ] {
+            assert_eq!(scope(name), Local, "{name}");
+        }
+        // BufferTooSmall takes the scope of its operation.
+        assert_eq!(scope("BufferTooSmall"), Object);
+        assert_eq!(dfs(libc::ENOENT).scope(), Local, "operation \"x\"");
+        assert_eq!(Error::dfs("dfs_open", 2, "/").scope(), Entry);
+        assert_eq!(Error::daos("daos_tx_commit", -2025).scope(), Transaction);
+    }
+
+    #[test]
+    fn missing_resource_only_for_cont_nonexist() {
+        for (s, e) in subjects() {
+            let want = if s == der_subject("DER_CONT_NONEXIST") {
+                Some(ErrorScope::Container)
+            } else {
+                None
+            };
+            assert_eq!(e.missing_resource(), want, "{s:?}");
+        }
+        assert_eq!(raw("DER_METRIC_NOT_FOUND"), ErrorClass::NotFound);
+        assert_eq!(
+            Error::daos("x", -der("DER_METRIC_NOT_FOUND").value()).missing_resource(),
+            None
         );
     }
 

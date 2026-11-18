@@ -353,6 +353,14 @@ reruns its closure itself. Two cautions:
 - `DER_INPROGRESS` reaches DFS callers as `EIO` on DAOS 2.6 (`Other`) and as
   `EINPROGRESS` on 2.8 (`TryAgain`).
 
+`Error::scope()` gives the layer of the call that failed (`Pool`,
+`Container`, `Mount`, `Entry`, `Object`, `Transaction`, `Runtime`, `Local`),
+taken from the C function name. It is where the error was reported, nothing
+more: a call on a key of a destroyed container fails in the `Object` layer,
+so a "not found" from a key, object or file call does not prove that only
+that item is missing. `Error::missing_resource()` names the resource when the
+DER code itself names one (`DER_CONT_NONEXIST` gives `Container`).
+
 The older predicates (`is_not_found()` and the others below) answer as they
 did in 0.1. A few DER codes are classified by their meaning where DAOS's
 errno says less: `DER_CONT_NONEXIST` is `NotFound` although `is_not_found()`
