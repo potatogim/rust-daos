@@ -6,7 +6,7 @@
 | `mem_backend` | feature `mock` | DFS API over the in-memory backend |
 | `mem_daos` | feature `mock` | Pool, container, object, KV, array and transaction API over the in-memory backend |
 | `process` | feature `mock` | Fork rules, each case in a subprocess |
-| `dlopen_mock` | a C compiler | The dlopen path against the C mock pair in `tests/mock` |
+| `dlopen_mock` | a C compiler | The dlopen path against the C mock pair in `tests/mock`, including the init state, the MR cache request and the strict option |
 | `real_daos` | `DAOS_POOL`, `DAOS_CONT` (POSIX) | DFS against a real DAOS system |
 | `real_daos_obj` | `DAOS_POOL` | libdaos layer against a real DAOS system; creates and destroys `rust-daos-test-*` containers |
 

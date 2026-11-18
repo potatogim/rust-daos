@@ -32,6 +32,11 @@
 // thread. A thread whose remembered generation is not the live one gets EIO:
 // that is what a finalised and re-initialised libdaos would do to it.
 //
+// Environment: like libdaos 2.8, the first daos_init applies the client
+// variables the servers would supply (mock_set_client_env) without
+// overwriting, then reads CRT_MRC_ENABLE with the number rule of libdaos and,
+// for a zero request, sets FI_MR_CACHE_MAX_COUNT=0 and UCX_RCACHE_ENABLE=n.
+//
 // This mock checks calls and error paths only. Layouts are checked by the
 // ABI probe (tools/abi-probe) against the real headers.
 
@@ -166,6 +171,75 @@ mock_held(const char *name)
 	return held;
 }
 
+/*
+ * Client variables that daos_init applies, like those the servers supply.
+ * Names and values are owned copies of any length.
+ */
+#define MAX_CLIENT_ENV 8
+static char *client_env_name[MAX_CLIENT_ENV];
+static char *client_env_value[MAX_CLIENT_ENV];
+static int   n_client_env;
+
+void
+mock_set_client_env(const char *name, const char *value)
+{
+	char *value_copy = strdup(value);
+	char *name_copy  = NULL;
+	int   i;
+
+	if (value_copy == NULL)
+		abort();
+	pthread_mutex_lock(&lock);
+	for (i = 0; i < n_client_env; i++)
+		if (strcmp(client_env_name[i], name) == 0)
+			break;
+	if (i == n_client_env) {
+		if (n_client_env == MAX_CLIENT_ENV)
+			abort();
+		name_copy = strdup(name);
+		if (name_copy == NULL)
+			abort();
+		client_env_name[i] = name_copy;
+		n_client_env++;
+	}
+	free(client_env_value[i]);
+	client_env_value[i] = value_copy;
+	pthread_mutex_unlock(&lock);
+}
+
+/*
+ * A CRT_MRC_ENABLE value read the way libdaos reads an unsigned variable:
+ * strtoull in base 10 over the whole string (leading white space and one sign
+ * allowed), then a 32-bit range check that accepts a minus sign (the value
+ * wraps, so it is never 0 in range) and rejects -0. A plain strtoull is not
+ * enough: it returns 0 for "-0". Returns -1 for a rejected value, 0 for zero,
+ * 1 for a non-zero value.
+ */
+static int
+mrc_request(const char *s)
+{
+	const char         *p;
+	char               *end;
+	unsigned long long  v;
+	unsigned long long  m;
+
+	errno = 0;
+	v     = strtoull(s, &end, 10);
+	if (errno != 0 || end == s || *end != '\0')
+		return -1;
+	for (p = s; *p != '-' && (*p < '0' || *p > '9'); p++)
+		;
+	if (*p == '-') {
+		m = 0ULL - v;
+		if (m == 0 || m > 0xffffffffULL)
+			return -1;
+		return 1;
+	}
+	if (v > 0xffffffffULL)
+		return -1;
+	return v != 0;
+}
+
 unsigned long
 mock_calls(const char *name)
 {
@@ -227,8 +301,23 @@ daos_init(void)
 		return rc;
 	pthread_mutex_lock(&lock);
 	if (init_count++ == 0) {
+		const char *mrc;
+		int         i;
+
 		generation++;
 		context_alive = 1;
+		/*
+		 * Like libdaos 2.6.5 and 2.8: server-supplied variables fill
+		 * unset names, then a zero request turns the provider caches
+		 * off through these two variables.
+		 */
+		for (i = 0; i < n_client_env; i++)
+			setenv(client_env_name[i], client_env_value[i], 0);
+		mrc = getenv("CRT_MRC_ENABLE");
+		if (mrc != NULL && mrc_request(mrc) == 0) {
+			setenv("FI_MR_CACHE_MAX_COUNT", "0", 1);
+			setenv("UCX_RCACHE_ENABLE", "n", 1);
+		}
 	}
 	pthread_mutex_unlock(&lock);
 	return 0;

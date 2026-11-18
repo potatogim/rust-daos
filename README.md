@@ -40,7 +40,8 @@ Differences seen between the 2.6.4 and 2.8.1 runs, none of which needed a
 change in the crate: `LibraryInfo::has_connect_snap` is false on 2.6;
 with `CRT_MRC_ENABLE` unset, 2.6.4 sets `FI_MR_CACHE_MAX_COUNT=0` during
 `daos_init` (client MR cache off for `ofi+tcp`) while 2.8.1 leaves it unset
-(cache on), so `InitReport` warns only on 2.8; and libdfs maps
+(cache on), so `InitReport` warns only on 2.8 (2.6.5 has the default of 2.8
+in its source; it was not tested); and libdfs maps
 `DER_INPROGRESS` to `EIO` in 2.6 (`EINPROGRESS` in 2.8) and
 `DER_NOTSUPPORTED` to `EIO` in 2.6.0 (`ENOTSUP` from 2.6.4), so callers
 should not tell those cases apart by errno (from `daos_der2errno` in the
@@ -527,6 +528,10 @@ have their own registry.
   extent maps (`daos_iom_t`), handle sharing between processes, management
   calls (pool create and destroy), `query_key` on byte akeys, conditional
   punch (`DAOS_COND_PUNCH`).
+- The MR cache state reflects the environment before this crate's
+  `daos_init`. When another component initialised libdaos earlier, or the
+  servers supply `CRT_MRC_ENABLE`, the state, and the strict option that
+  reads it, can differ from what the library applied.
 
 ## Known issue: MR cache in multi-threaded processes
 
@@ -546,8 +551,23 @@ launcher: the shell, `mpirun -x`, a systemd unit, a container spec, or the
 parent that spawns the worker. A value the launcher sets wins over a value
 pushed by the servers. The crate never writes the environment;
 `InitReport` shows `CRT_MRC_ENABLE` before and after `daos_init` and
-`FI_MR_CACHE_MAX_COUNT` after it, and `InitReport::warnings` explains when the
-cache appears enabled.
+`FI_MR_CACHE_MAX_COUNT` and `UCX_RCACHE_ENABLE` after it, and
+`InitReport::warnings` explains when the cache appears enabled.
+
+`InitReport::mr_cache` is the request this process observed before its own
+`daos_init`, read with the number rule of libdaos: `RequestedDisabled` (a
+value libdaos reads as 0, such as `0`, `00` or `+0`), `RequestedEnabled` (a
+non-zero value, also a negative one in range) or `Unknown` (unset, or a value
+libdaos rejects, such as `0x0`, `-0` or `0` followed by a space). It describes
+the request, not the provider. `InitOptions::require_mr_cache_disabled(true)`
+makes `init` return `Error::InvalidArgument`, before it loads the library and
+without calling `daos_init`, unless that request is `RequestedDisabled`.
+
+What libdaos does with a zero request depends on the release. Every release
+sets `FI_MR_CACHE_MAX_COUNT=0`; DAOS 2.6.5 and 2.8 also set
+`UCX_RCACHE_ENABLE=n`, while 2.6.0 to 2.6.4 leave that variable as the
+launcher set it or, when it was unset, as the servers' client variables
+fill it.
 
 DAOS 2.6.5 and later and 2.8 enable the client MR cache by default for every
 provider except verbs. The crate's stress test did not reproduce the problem

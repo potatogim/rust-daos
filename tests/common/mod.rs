@@ -621,6 +621,17 @@ impl MockCtl {
         unsafe { f(c.as_ptr()) != 0 }
     }
 
+    /// A client variable the mock's first `daos_init` applies without
+    /// overwriting, like one supplied by the servers.
+    pub fn set_client_env(&self, name: &str, value: &str) {
+        let f: unsafe extern "C" fn(*const libc::c_char, *const libc::c_char) =
+            self.sym("mock_set_client_env");
+        let n = std::ffi::CString::new(name).unwrap();
+        let v = std::ffi::CString::new(value).unwrap();
+        // SAFETY: NUL-terminated strings; the mock copies them.
+        unsafe { f(n.as_ptr(), v.as_ptr()) }
+    }
+
     pub fn live_objects(&self) -> i64 {
         let f: unsafe extern "C" fn() -> i64 = self.sym("mock_live_objects");
         // SAFETY: no arguments.

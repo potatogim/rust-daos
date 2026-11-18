@@ -133,6 +133,13 @@
 //! for reads. Set `CRT_MRC_ENABLE=0` in the launcher (shell, `mpirun -x`,
 //! systemd unit, container spec) before the process starts. The crate never
 //! writes the environment; [`InitReport`] shows what it found and warns.
+//! [`InitReport::mr_cache`] is the request this process observed before its
+//! own `daos_init`, read with the number rule of libdaos
+//! ([`MrCacheState`]); [`InitOptions::require_mr_cache_disabled`] makes
+//! [`init`] refuse unless that request is `RequestedDisabled`. What libdaos
+//! does with the request depends on the release: DAOS 2.6.5 and 2.8 differ
+//! from 2.6.4 in the default and in `UCX_RCACHE_ENABLE` (see
+//! [`MrCacheState`]).
 //!
 //! # Testing without DAOS
 //!
@@ -193,7 +200,7 @@ pub use obj::{Object, ObjectClass, ObjectId, ObjectType};
 pub use pool::Pool;
 pub use runtime::{
     init, init_report, init_state, is_available, library_info, InitOptions, InitReport, InitState,
-    LibraryInfo, DEFAULT_LIBDFS, LIBDFS_ENV,
+    LibraryInfo, MrCacheState, DEFAULT_LIBDFS, LIBDFS_ENV,
 };
 pub use tx::Tx;
 pub use uuid::Uuid;

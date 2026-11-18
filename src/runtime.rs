@@ -51,6 +51,23 @@ pub struct InitOptions {
     /// Explicit path or soname of libdfs. `None` = `RUST_DAOS_LIBDFS`, then
     /// `"libdfs.so"` through the normal loader search.
     pub library_path: Option<PathBuf>,
+    /// Refuse to initialise unless the `CRT_MRC_ENABLE` value this process
+    /// observed before its own `daos_init` asks for the cache to be off
+    /// ([`MrCacheState::RequestedDisabled`]). It checks the observed request
+    /// only: it refuses a process in which the provider default or a
+    /// server-supplied value would turn the cache off anyway, and it accepts
+    /// a process in which another component initialised libdaos earlier
+    /// under a different environment. Default `false`.
+    ///
+    /// The refusal is [`Error::InvalidArgument`]. Before the first successful
+    /// [`init`] it comes before the library is loaded and without calling
+    /// `daos_init`, and a later [`init`] starts from the beginning. Once a
+    /// report is stored the environment is not read again: the option is
+    /// checked against the stored [`InitReport::mr_cache`], so a later strict
+    /// call gives the same answer. The option is not part of what makes two
+    /// [`init`] calls the same: a strict call after a plain one succeeds when
+    /// the stored report qualifies.
+    pub require_mr_cache_disabled: bool,
 }
 
 impl InitOptions {
@@ -64,6 +81,97 @@ impl InitOptions {
         self.library_path = Some(path.into());
         self
     }
+
+    /// Set [`InitOptions::require_mr_cache_disabled`].
+    pub fn require_mr_cache_disabled(mut self, yes: bool) -> Self {
+        self.require_mr_cache_disabled = yes;
+        self
+    }
+}
+
+/// What `CRT_MRC_ENABLE` asked for, as this process observed it before its
+/// own `daos_init`. A statement about the observed request, not about the
+/// provider.
+///
+/// The crate cannot see the provider's cache; it reports what the
+/// environment asked for at the one moment it can vouch for. Three limits:
+///
+/// - Variables the servers hand to clients are applied inside `daos_init`,
+///   only to names that are unset; they show in
+///   [`InitReport::crt_mrc_enable_after`], not here.
+/// - A library that another component of the process initialised earlier
+///   used the environment of that moment.
+/// - `Unknown` is neither on nor off.
+///
+/// See the crate-level text on the MR cache.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MrCacheState {
+    /// A value libdaos reads as 0. libdaos then sets
+    /// `FI_MR_CACHE_MAX_COUNT=0`; DAOS 2.6.5 and 2.8 also set
+    /// `UCX_RCACHE_ENABLE=n`, DAOS 2.6.0 to 2.6.4 do not.
+    RequestedDisabled,
+    /// A value libdaos reads as a non-zero number (a negative number in range
+    /// counts). libdaos then leaves the provider variables as they are, so a
+    /// `FI_MR_CACHE_MAX_COUNT` that was already in the environment still
+    /// applies.
+    RequestedEnabled,
+    /// Unset, or not a number libdaos accepts. libdaos then uses its default,
+    /// which depends on the release: DAOS 2.6.0 to 2.6.4 turn the cache off
+    /// except with the CXI provider; DAOS 2.6.5 and 2.8 leave it on for
+    /// clients except with verbs.
+    Unknown,
+}
+
+/// The number rule of libdaos for an unsigned variable (`strtoull` in base
+/// 10 over the whole string, then a 32-bit range check): leading C white
+/// space and one sign are accepted, a minus sign is accepted and wraps, `-0`
+/// is rejected, and so is anything after the digits.
+pub(crate) fn mr_cache_state(before: Option<&str>) -> MrCacheState {
+    let s = match before {
+        None => return MrCacheState::Unknown,
+        Some(s) => s,
+    };
+    let s = s.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, digits) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return MrCacheState::Unknown;
+    }
+    let mut m: u64 = 0;
+    for b in digits.bytes() {
+        m = match m
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u64::from(b - b'0')))
+        {
+            Some(v) => v,
+            None => return MrCacheState::Unknown,
+        };
+    }
+    let in_range = m <= u64::from(u32::MAX);
+    match (negative, m) {
+        (false, 0) => MrCacheState::RequestedDisabled,
+        (_, 0) => MrCacheState::Unknown,
+        (_, _) if in_range => MrCacheState::RequestedEnabled,
+        _ => MrCacheState::Unknown,
+    }
+}
+
+/// The error of a refused strict [`init`].
+const STRICT_REFUSAL: &str =
+    "require_mr_cache_disabled: CRT_MRC_ENABLE=0 was not set before daos::init";
+
+/// The check of [`InitOptions::require_mr_cache_disabled`].
+pub(crate) fn strict_mr_cache_check(require: bool, state: MrCacheState) -> Result<()> {
+    if require && state != MrCacheState::RequestedDisabled {
+        return Err(Error::InvalidArgument(STRICT_REFUSAL));
+    }
+    Ok(())
 }
 
 /// What [`init`] observed. Nothing here is a guarantee about libdaos internals.
@@ -84,6 +192,14 @@ pub struct InitReport {
     pub crt_mrc_enable_after: Option<String>,
     /// `FI_MR_CACHE_MAX_COUNT` as found after `daos_init`.
     pub fi_mr_cache_max_count_after: Option<String>,
+    /// `UCX_RCACHE_ENABLE` as found after `daos_init`. DAOS 2.6.5 and 2.8 set
+    /// it to `n` when they turn the cache off. DAOS 2.6.0 to 2.6.4 never
+    /// write it, so the launch value is reported as it was, or, when the
+    /// launch left it unset, a value the servers supply.
+    pub ucx_rcache_enable_after: Option<String>,
+    /// What `crt_mrc_enable_before` asked for, read with the number rule of
+    /// libdaos. See [`MrCacheState`] for what it cannot know.
+    pub mr_cache: MrCacheState,
     /// Human-readable warnings for the caller to log (the crate has no logger).
     pub warnings: Vec<String>,
 }
@@ -93,7 +209,8 @@ const MR_CACHE_WARNING: &str =
     "provider MR cache appears enabled; multi-threaded processes without MPI have \
      crashed in this configuration; set CRT_MRC_ENABLE=0 in the launcher";
 
-/// Compute the warnings of an [`InitReport`] from the observed values.
+/// Compute the warnings of an [`InitReport`] from the observed values. A set
+/// `CRT_MRC_ENABLE` is judged with the number rule of libdaos.
 pub(crate) fn mr_cache_warnings(before: Option<&str>, fi_after: Option<&str>) -> Vec<String> {
     let mut w = Vec::new();
     match before {
@@ -106,7 +223,7 @@ pub(crate) fn mr_cache_warnings(before: Option<&str>, fi_after: Option<&str>) ->
                 ));
             }
         }
-        Some(v) if v.trim() != "0" => {
+        Some(v) if mr_cache_state(Some(v)) != MrCacheState::RequestedDisabled => {
             w.push(format!(
                 "CRT_MRC_ENABLE={v:?} was set before daos::init: {MR_CACHE_WARNING}"
             ));
@@ -128,14 +245,17 @@ pub(crate) enum InitFailure {
 
 /// The init sequence: `daos_init`, then `dfs_init`. Never calls a fini.
 ///
-/// `getenv` reads the environment; it is a parameter so that unit tests can
-/// run without touching the process environment.
+/// `before` is the `CRT_MRC_ENABLE` value [`init`] read before it decided
+/// to go on, so that the strict check and the report describe the same
+/// observation. `getenv` reads the environment after `daos_init`; it is a
+/// parameter so that unit tests can run without touching the process
+/// environment.
 pub(crate) fn run_init_sequence(
     backend: &dyn Raw,
     library: LibraryInfo,
+    before: Option<String>,
     getenv: &dyn Fn(&str) -> Option<String>,
 ) -> std::result::Result<InitReport, InitFailure> {
-    let before = getenv("CRT_MRC_ENABLE");
     // SAFETY: daos_init has no arguments; the caller of init guarantees that
     // no other thread uses the environment while it runs.
     let rc = unsafe { backend.daos_init() };
@@ -153,12 +273,16 @@ pub(crate) fn run_init_sequence(
     }
     let after = getenv("CRT_MRC_ENABLE");
     let fi_after = getenv("FI_MR_CACHE_MAX_COUNT");
+    let ucx_after = getenv("UCX_RCACHE_ENABLE");
     let warnings = mr_cache_warnings(before.as_deref(), fi_after.as_deref());
+    let mr_cache = mr_cache_state(before.as_deref());
     Ok(InitReport {
         library,
         crt_mrc_enable_before: before,
         crt_mrc_enable_after: after,
         fi_mr_cache_max_count_after: fi_after,
+        ucx_rcache_enable_after: ucx_after,
+        mr_cache,
         warnings,
     })
 }
@@ -214,6 +338,12 @@ pub(crate) fn runtime() -> Result<&'static Runtime> {
 ///   process and every later call returns the same error.
 /// - [`Error::AlreadyInitialized`] when called again with a different
 ///   [`InitOptions::library_path`].
+/// - [`Error::InvalidArgument`] with [`InitOptions::require_mr_cache_disabled`]
+///   when the observed `CRT_MRC_ENABLE` request is not
+///   [`MrCacheState::RequestedDisabled`]. Nothing was loaded or initialised by
+///   this call. Before the first successful `init` a later call may retry with
+///   another environment; after it, the stored report decides and the
+///   answer stays the same.
 /// - [`Error::Forked`] in a fork child of a process that had initialised DAOS
 ///   or whose `init` failed for good (the child gets `Forked`, not the stored
 ///   `dfs_init` error), or in which another thread was inside `init` or the
@@ -253,10 +383,7 @@ fn init_with(
     OWNER.claim()?;
     if let Some(rt) = RUNTIME.get() {
         rt.stamp.check_cold()?;
-        if rt.requested_path != options.library_path {
-            return Err(Error::AlreadyInitialized);
-        }
-        return Ok(&rt.report);
+        return published(rt, options);
     }
     if let Some(e) = FATAL.get() {
         return Err(e.clone());
@@ -266,21 +393,26 @@ fn init_with(
     let _active = OWNER.enter_init();
     let _serial = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(rt) = RUNTIME.get() {
-        if rt.requested_path != options.library_path {
-            return Err(Error::AlreadyInitialized);
-        }
-        return Ok(&rt.report);
+        return published(rt, options);
     }
     if let Some(e) = FATAL.get() {
         return Err(e.clone());
     }
+    let getenv = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+    // Read once, before the load: a refused strict init must not load a
+    // library, because the loaded library decides which path a later init
+    // may name.
+    let before = getenv("CRT_MRC_ENABLE");
+    strict_mr_cache_check(
+        options.require_mr_cache_disabled,
+        mr_cache_state(before.as_deref()),
+    )?;
     // Before anything is loaded or initialised: a runtime stored with a
     // stamp that fails its own check would refuse this very process for
     // good.
     let stamp = Stamp::fresh()?;
     let (backend, info) = load(options.library_path.as_ref())?;
-    let getenv = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
-    match run_init_sequence(backend.as_ref(), info, &getenv) {
+    match run_init_sequence(backend.as_ref(), info, before, &getenv) {
         Ok(report) => {
             let rt = Runtime {
                 backend,
@@ -299,6 +431,17 @@ fn init_with(
             Err(e)
         }
     }
+}
+
+/// The answer of [`init`] when the runtime is already published: the library
+/// path must match, then the strict option is checked against the saved
+/// report.
+fn published(rt: &'static Runtime, options: &InitOptions) -> Result<&'static InitReport> {
+    if rt.requested_path != options.library_path {
+        return Err(Error::AlreadyInitialized);
+    }
+    strict_mr_cache_check(options.require_mr_cache_disabled, rt.report.mr_cache)?;
+    Ok(&rt.report)
 }
 
 /// Report of [`init`], once it was stored.
@@ -578,6 +721,7 @@ mod tests {
         let r = run_init_sequence(
             &fake,
             info(),
+            Some("0".into()),
             &env(&[("CRT_MRC_ENABLE", "0"), ("FI_MR_CACHE_MAX_COUNT", "0")]),
         )
         .unwrap();
@@ -590,7 +734,7 @@ mod tests {
     #[test]
     fn failed_daos_init_is_retryable_and_skips_dfs_init() {
         let fake = Counting::new(-2034, 0);
-        match run_init_sequence(&fake, info(), &env(&[])) {
+        match run_init_sequence(&fake, info(), None, &env(&[])) {
             Err(InitFailure::Retryable(Error::Daos { op, code, .. })) => {
                 assert_eq!(op, "daos_init");
                 assert_eq!(code, crate::DerCode::AGENT_COMM);
@@ -603,7 +747,7 @@ mod tests {
     #[test]
     fn failed_dfs_init_is_fatal() {
         let fake = Counting::new(0, libc::EIO);
-        match run_init_sequence(&fake, info(), &env(&[])) {
+        match run_init_sequence(&fake, info(), None, &env(&[])) {
             Err(InitFailure::Fatal(Error::Dfs { op, errno, .. })) => {
                 assert_eq!(op, "dfs_init");
                 assert_eq!(errno, libc::EIO);
@@ -629,6 +773,107 @@ mod tests {
         let w = mr_cache_warnings(Some("1"), Some("0"));
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("CRT_MRC_ENABLE=\"1\""));
+        // Decided with the number rule of libdaos: a trailing space is
+        // rejected there, "00" and "+0" read as 0.
+        let w = mr_cache_warnings(Some("0 "), None);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].starts_with("CRT_MRC_ENABLE=\"0 \" was set before daos::init"));
+        assert!(mr_cache_warnings(Some("00"), None).is_empty());
+        assert!(mr_cache_warnings(Some("+0"), None).is_empty());
+    }
+
+    #[test]
+    fn mr_cache_state_follows_the_libdaos_number_rule() {
+        use MrCacheState::*;
+        for v in ["0", "00", " 0", "\t0", "+0", " +0", "\n\x0b\x0c\r0"] {
+            assert_eq!(mr_cache_state(Some(v)), RequestedDisabled, "{v:?}");
+        }
+        for v in [
+            "1",
+            "2",
+            "4294967295",
+            "+1",
+            "-1",
+            "-4294967295",
+            " -1",
+            "-01",
+        ] {
+            assert_eq!(mr_cache_state(Some(v)), RequestedEnabled, "{v:?}");
+        }
+        assert_eq!(mr_cache_state(None), Unknown);
+        for v in [
+            "",
+            " ",
+            "+",
+            "-",
+            "0 ",
+            "0x0",
+            "no",
+            "-0",
+            "-00",
+            "++0",
+            "+-0",
+            "--1",
+            "- 1",
+            "+ 0",
+            "4294967296",
+            "-4294967296",
+            "18446744073709551616",
+            "-18446744073709551615",
+            "-18446744073709551616",
+        ] {
+            assert_eq!(mr_cache_state(Some(v)), Unknown, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn strict_mr_cache_check_rules() {
+        let state = |v: Option<&str>| mr_cache_state(v);
+        for v in [None, Some("1"), Some("-1"), Some("-0"), Some("0 ")] {
+            match strict_mr_cache_check(true, state(v)) {
+                Err(Error::InvalidArgument(m)) => assert_eq!(m, STRICT_REFUSAL),
+                other => panic!("{v:?}: {other:?}"),
+            }
+            assert!(strict_mr_cache_check(false, state(v)).is_ok(), "{v:?}");
+        }
+        for v in [Some("0"), Some("+0")] {
+            assert!(strict_mr_cache_check(true, state(v)).is_ok(), "{v:?}");
+            assert!(strict_mr_cache_check(false, state(v)).is_ok(), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn init_sequence_reports_mr_cache_state() {
+        type Env = &'static [(&'static str, &'static str)];
+        let cases: [(Option<&str>, Env, MrCacheState); 3] = [
+            (
+                Some("0"),
+                &[
+                    ("CRT_MRC_ENABLE", "0"),
+                    ("FI_MR_CACHE_MAX_COUNT", "0"),
+                    ("UCX_RCACHE_ENABLE", "n"),
+                ],
+                MrCacheState::RequestedDisabled,
+            ),
+            (
+                Some("1"),
+                &[("CRT_MRC_ENABLE", "1")],
+                MrCacheState::RequestedEnabled,
+            ),
+            (None, &[], MrCacheState::Unknown),
+        ];
+        for (before, after, state) in cases {
+            let fake = Counting::new(0, 0);
+            let r =
+                run_init_sequence(&fake, info(), before.map(String::from), &env(after)).unwrap();
+            assert_eq!(r.mr_cache, state, "{before:?}");
+            assert_eq!(r.crt_mrc_enable_before.as_deref(), before);
+            let ucx = after
+                .iter()
+                .find(|p| p.0 == "UCX_RCACHE_ENABLE")
+                .map(|p| p.1);
+            assert_eq!(r.ucx_rcache_enable_after.as_deref(), ucx, "{before:?}");
+        }
     }
 
     /// A loader that hands out `fake` and counts its calls.

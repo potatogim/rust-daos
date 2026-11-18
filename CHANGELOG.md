@@ -40,6 +40,23 @@ minor-version change and are listed here.
   `library_info()` the parent's library; of a parent whose `init` failed for
   good, the state is `Forked`, `init_report()` returns `None` and
   `library_info()` returns `Error::Forked`.
+- `InitReport::mr_cache` (`MrCacheState::RequestedDisabled`,
+  `RequestedEnabled`, `Unknown`): what `CRT_MRC_ENABLE` asked for before
+  `daos_init`, read with the number rule of libdaos (a leading `+`, leading
+  whitespace and negative numbers in range are accepted as libdaos accepts
+  them). `InitReport::ucx_rcache_enable_after`.
+- `InitOptions::require_mr_cache_disabled`: `init` returns
+  `Error::InvalidArgument` before it loads the library and without calling
+  `daos_init`, unless the observed request is `RequestedDisabled`. It checks
+  the request this process observed, not what the provider ends up doing.
+  The crate still never writes the environment.
+
+### Changed
+- `InitReport::warnings` decides with the number rule of libdaos. A
+  `CRT_MRC_ENABLE` value that libdaos reads as 0, such as `00` or `+0`, no
+  longer produces the warning about an enabled MR cache. A value that libdaos
+  rejects, such as `0` followed by a space, now produces it. The warning texts
+  are unchanged.
 
 ### Unchanged on purpose
 - `is_not_found`, `is_already_exists`, `is_permission_denied`, `is_busy`,
@@ -51,6 +68,12 @@ minor-version change and are listed here.
   `DER_METRIC_NOT_FOUND`, `is_permission_denied()` is false for
   `DER_SHMEM_PERMS` and true for `DER_CONT_DESTROYING`, and `is_tx_restart()`
   is false for a DFS `ERESTART`.
+
+### Known limitations
+- The MR cache state describes the request this process saw before its own
+  `daos_init`. When another component initialised libdaos first, or the
+  servers supply `CRT_MRC_ENABLE`, the value applied by the library can
+  differ.
 
 ### Tests
 - The JavaScript actions of the workflows run on Node 24, and all actions

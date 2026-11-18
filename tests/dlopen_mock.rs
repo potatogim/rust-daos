@@ -115,6 +115,201 @@ fn init_report_warns_for_nonzero_value() {
     assert!(r.warnings[0].starts_with("CRT_MRC_ENABLE=\"1\" was set before daos::init"));
 }
 
+// -- MR cache request and the strict option ------------------------------------
+
+/// Launched with `CRT_MRC_ENABLE=0` and both provider variables removed: the
+/// mock's `daos_init` sets them, so the report read them afterwards.
+fn mr_cache_state_requested_disabled() {
+    let r = init_mock(MockVariant::Full);
+    assert_eq!(r.mr_cache, daos::MrCacheState::RequestedDisabled);
+    assert_eq!(r.fi_mr_cache_max_count_after.as_deref(), Some("0"));
+    assert_eq!(r.ucx_rcache_enable_after.as_deref(), Some("n"));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}
+
+/// Launched with a non-zero request (`1`, or `-1`, which libdaos accepts and
+/// wraps) and both provider variables removed.
+fn mr_cache_state_requested_enabled() {
+    let r = init_mock(MockVariant::Full);
+    assert_eq!(r.mr_cache, daos::MrCacheState::RequestedEnabled);
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    assert_eq!(r.fi_mr_cache_max_count_after, None);
+    assert_eq!(r.ucx_rcache_enable_after, None);
+}
+
+/// Launched without `CRT_MRC_ENABLE`, or with a value libdaos rejects (`0x0`,
+/// `-0`), and both provider variables removed.
+fn mr_cache_state_unknown() {
+    let r = init_mock(MockVariant::Full);
+    assert_eq!(r.mr_cache, daos::MrCacheState::Unknown);
+    assert_eq!(r.warnings.len(), 1, "{:?}", r.warnings);
+    match r.crt_mrc_enable_before.as_deref() {
+        None => assert!(r.warnings[0].starts_with(
+            "CRT_MRC_ENABLE was not set before daos::init and FI_MR_CACHE_MAX_COUNT is unset: "
+        )),
+        Some(v) => {
+            assert!(r.warnings[0]
+                .starts_with(&format!("CRT_MRC_ENABLE={v:?} was set before daos::init: ")))
+        }
+    }
+    assert!(r.warnings[0].ends_with("set CRT_MRC_ENABLE=0 in the launcher"));
+    // The mock rejects "-0" like libdaos: nothing was turned off.
+    assert_eq!(r.fi_mr_cache_max_count_after, None);
+    assert_eq!(r.ucx_rcache_enable_after, None);
+}
+
+/// A second file name for the full mock library (a symbolic link beside it).
+fn second_name_of_the_mock() -> std::path::PathBuf {
+    let a = mock_lib(MockVariant::Full);
+    let b = a.with_file_name(format!("libdfs_mock_alias_{}.so", std::process::id()));
+    let _ = std::fs::remove_file(&b);
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+    b
+}
+
+fn is_strict_refusal(e: &Error) -> bool {
+    matches!(e, Error::InvalidArgument(m) if m.starts_with("require_mr_cache_disabled:"))
+}
+
+/// A refused strict init loads nothing: a later init may name another file.
+fn strict_refusal_loads_no_library() {
+    let a = mock_lib(MockVariant::Full);
+    let b = second_name_of_the_mock();
+    let ctl = MockCtl::open(MockVariant::Full);
+    let strict = |p: &std::path::Path| {
+        InitOptions::new()
+            .library_path(p)
+            .require_mr_cache_disabled(true)
+    };
+    // SAFETY: the case process runs no other thread, so nothing else
+    // reads or writes the environment while init runs.
+    let e = unsafe { daos::init(&strict(&a)) }.unwrap_err();
+    assert!(is_strict_refusal(&e), "{e}");
+    assert_eq!(ctl.calls("daos_init"), 0);
+    assert!(matches!(
+        daos::init_state(),
+        daos::InitState::NotInitialized
+    ));
+    // The refused call loaded nothing: another path is accepted now.
+    // SAFETY: the case process runs no other thread, so nothing else
+    // reads or writes the environment while init runs.
+    let r = unsafe { daos::init(&InitOptions::new().library_path(&b)) }.unwrap();
+    assert_eq!(r.library.path, b.to_string_lossy());
+    assert_eq!(r.mr_cache, daos::MrCacheState::Unknown);
+    // SAFETY: the case process runs no other thread, so nothing else
+    // reads or writes the environment while init runs.
+    let e = unsafe { daos::init(&strict(&b)) }.unwrap_err();
+    assert!(is_strict_refusal(&e), "{e}");
+    assert!(matches!(daos::init_state(), daos::InitState::Ready(_)));
+    let _ = std::fs::remove_file(&b);
+}
+
+/// Launched with `CRT_MRC_ENABLE=0`: a strict init succeeds; the option is
+/// not part of what makes two calls the same; the path is compared first.
+fn strict_mr_cache_accepts_a_disabled_request() {
+    let path = mock_lib(MockVariant::Full);
+    let strict = InitOptions::new()
+        .library_path(&path)
+        .require_mr_cache_disabled(true);
+    // SAFETY: the case process runs no other thread, so nothing else
+    // reads or writes the environment while init runs.
+    let r1 = unsafe { daos::init(&strict) }.unwrap();
+    assert_eq!(r1.mr_cache, daos::MrCacheState::RequestedDisabled);
+    // SAFETY: the case process runs no other thread, so nothing else
+    // reads or writes the environment while init runs.
+    let r2 = unsafe { daos::init(&InitOptions::new().library_path(&path)) }.unwrap();
+    assert!(std::ptr::eq(r1, r2));
+    let other = InitOptions::new()
+        .library_path("/other/libdfs.so")
+        .require_mr_cache_disabled(true);
+    // SAFETY: the case process runs no other thread, so nothing else
+    // reads or writes the environment while init runs.
+    let e = unsafe { daos::init(&other) }.unwrap_err();
+    assert!(matches!(e, Error::AlreadyInitialized), "{e}");
+}
+
+/// Launched with `CRT_MRC_ENABLE=0`: a strict call after a plain one returns
+/// the saved report.
+fn plain_then_strict_with_a_qualifying_report() {
+    let r1 = init_mock(MockVariant::Full);
+    let strict = InitOptions::new()
+        .library_path(mock_lib(MockVariant::Full))
+        .require_mr_cache_disabled(true);
+    // SAFETY: the case process runs no other thread, so nothing else
+    // reads or writes the environment while init runs.
+    let r2 = unsafe { daos::init(&strict) }.unwrap();
+    assert!(std::ptr::eq(r1, r2));
+}
+
+/// Launched without `CRT_MRC_ENABLE`; the servers supply `0`. The strict
+/// check refuses, although the cache ends up off once `daos_init` applies
+/// the server value.
+fn strict_refuses_a_server_supplied_zero() {
+    let ctl = MockCtl::open(MockVariant::Full);
+    ctl.set_client_env("CRT_MRC_ENABLE", "0");
+    let path = mock_lib(MockVariant::Full);
+    let strict = InitOptions::new()
+        .library_path(&path)
+        .require_mr_cache_disabled(true);
+    // SAFETY: the case process runs no other thread, so nothing else
+    // reads or writes the environment while init runs.
+    let e = unsafe { daos::init(&strict) }.unwrap_err();
+    assert!(is_strict_refusal(&e), "{e}");
+    assert_eq!(ctl.calls("daos_init"), 0);
+    // SAFETY: the case process runs no other thread, so nothing else
+    // reads or writes the environment while init runs.
+    let r = unsafe { daos::init(&InitOptions::new().library_path(&path)) }.unwrap();
+    assert_eq!(r.mr_cache, daos::MrCacheState::Unknown);
+    assert_eq!(r.crt_mrc_enable_before, None);
+    assert_eq!(r.crt_mrc_enable_after.as_deref(), Some("0"));
+    assert_eq!(r.fi_mr_cache_max_count_after.as_deref(), Some("0"));
+    assert_eq!(r.ucx_rcache_enable_after.as_deref(), Some("n"));
+}
+
+/// Launched without `CRT_MRC_ENABLE`; the servers supply 63 zeros and a 1,
+/// which libdaos reads as 1. The value is applied whole: the cache stays on.
+fn server_supplied_value_with_leading_zeros() {
+    let ctl = MockCtl::open(MockVariant::Full);
+    let value = format!("{}1", "0".repeat(63));
+    ctl.set_client_env("CRT_MRC_ENABLE", &value);
+    let r = init_mock(MockVariant::Full);
+    assert_eq!(r.mr_cache, daos::MrCacheState::Unknown);
+    assert_eq!(r.crt_mrc_enable_before, None);
+    assert_eq!(r.crt_mrc_enable_after.as_deref(), Some(value.as_str()));
+    assert_eq!(r.fi_mr_cache_max_count_after, None);
+    assert_eq!(r.ucx_rcache_enable_after, None);
+}
+
+/// Launched with `CRT_MRC_ENABLE=1`; a server value does not replace it.
+fn server_value_does_not_replace_a_launcher_value() {
+    let ctl = MockCtl::open(MockVariant::Full);
+    ctl.set_client_env("CRT_MRC_ENABLE", "0");
+    let r = init_mock(MockVariant::Full);
+    assert_eq!(r.mr_cache, daos::MrCacheState::RequestedEnabled);
+    assert_eq!(r.crt_mrc_enable_after.as_deref(), Some("1"));
+    assert_eq!(r.fi_mr_cache_max_count_after, None);
+    assert_eq!(r.ucx_rcache_enable_after, None);
+}
+
+/// Another component initialised libdaos first, without `CRT_MRC_ENABLE`;
+/// the variable is set afterwards. The strict check accepts the observed
+/// request although the library was initialised with the cache on.
+fn strict_accepts_after_an_earlier_foreign_init() {
+    let ctl = MockCtl::open(MockVariant::Full);
+    assert_eq!(ctl.raw_daos("daos_init"), 0);
+    // Single-threaded case process.
+    std::env::set_var("CRT_MRC_ENABLE", "0");
+    let strict = InitOptions::new()
+        .library_path(mock_lib(MockVariant::Full))
+        .require_mr_cache_disabled(true);
+    // SAFETY: the case process runs no other thread, so nothing else
+    // reads or writes the environment while init runs.
+    let r = unsafe { daos::init(&strict) }.unwrap();
+    assert_eq!(r.mr_cache, daos::MrCacheState::RequestedDisabled);
+    assert_eq!(r.fi_mr_cache_max_count_after, None);
+    assert_eq!(r.ucx_rcache_enable_after, None);
+}
+
 fn daos_init_failure_is_retryable() {
     std::env::set_var(daos::LIBDFS_ENV, mock_lib(MockVariant::Full));
     daos::library_info().unwrap(); // load only
@@ -1383,6 +1578,115 @@ fn main() {
             name: "init_report_warns_for_nonzero_value",
             run: init_report_warns_for_nonzero_value,
             env: &[("CRT_MRC_ENABLE", Some("1"))],
+        },
+        Case {
+            name: "mr_cache_state_requested_disabled",
+            run: mr_cache_state_requested_disabled,
+            env: &[
+                ("CRT_MRC_ENABLE", Some("0")),
+                ("FI_MR_CACHE_MAX_COUNT", None),
+                ("UCX_RCACHE_ENABLE", None),
+            ],
+        },
+        Case {
+            name: "mr_cache_state_requested_enabled",
+            run: mr_cache_state_requested_enabled,
+            env: &[
+                ("CRT_MRC_ENABLE", Some("1")),
+                ("FI_MR_CACHE_MAX_COUNT", None),
+                ("UCX_RCACHE_ENABLE", None),
+            ],
+        },
+        Case {
+            name: "mr_cache_state_requested_enabled_by_a_negative_value",
+            run: mr_cache_state_requested_enabled,
+            env: &[
+                ("CRT_MRC_ENABLE", Some("-1")),
+                ("FI_MR_CACHE_MAX_COUNT", None),
+                ("UCX_RCACHE_ENABLE", None),
+            ],
+        },
+        Case {
+            name: "mr_cache_state_unknown",
+            run: mr_cache_state_unknown,
+            env: &[
+                ("CRT_MRC_ENABLE", None),
+                ("FI_MR_CACHE_MAX_COUNT", None),
+                ("UCX_RCACHE_ENABLE", None),
+            ],
+        },
+        Case {
+            name: "mr_cache_state_unknown_for_a_hex_value",
+            run: mr_cache_state_unknown,
+            env: &[
+                ("CRT_MRC_ENABLE", Some("0x0")),
+                ("FI_MR_CACHE_MAX_COUNT", None),
+                ("UCX_RCACHE_ENABLE", None),
+            ],
+        },
+        Case {
+            name: "mr_cache_state_unknown_for_minus_zero",
+            run: mr_cache_state_unknown,
+            env: &[
+                ("CRT_MRC_ENABLE", Some("-0")),
+                ("FI_MR_CACHE_MAX_COUNT", None),
+                ("UCX_RCACHE_ENABLE", None),
+            ],
+        },
+        Case {
+            name: "strict_refusal_loads_no_library",
+            run: strict_refusal_loads_no_library,
+            env: &[
+                ("CRT_MRC_ENABLE", None),
+                ("FI_MR_CACHE_MAX_COUNT", None),
+                ("UCX_RCACHE_ENABLE", None),
+            ],
+        },
+        Case {
+            name: "strict_mr_cache_accepts_a_disabled_request",
+            run: strict_mr_cache_accepts_a_disabled_request,
+            env: &[("CRT_MRC_ENABLE", Some("0"))],
+        },
+        Case {
+            name: "plain_then_strict_with_a_qualifying_report",
+            run: plain_then_strict_with_a_qualifying_report,
+            env: &[("CRT_MRC_ENABLE", Some("0"))],
+        },
+        Case {
+            name: "strict_refuses_a_server_supplied_zero",
+            run: strict_refuses_a_server_supplied_zero,
+            env: &[
+                ("CRT_MRC_ENABLE", None),
+                ("FI_MR_CACHE_MAX_COUNT", None),
+                ("UCX_RCACHE_ENABLE", None),
+            ],
+        },
+        Case {
+            name: "server_supplied_value_with_leading_zeros",
+            run: server_supplied_value_with_leading_zeros,
+            env: &[
+                ("CRT_MRC_ENABLE", None),
+                ("FI_MR_CACHE_MAX_COUNT", None),
+                ("UCX_RCACHE_ENABLE", None),
+            ],
+        },
+        Case {
+            name: "server_value_does_not_replace_a_launcher_value",
+            run: server_value_does_not_replace_a_launcher_value,
+            env: &[
+                ("CRT_MRC_ENABLE", Some("1")),
+                ("FI_MR_CACHE_MAX_COUNT", None),
+                ("UCX_RCACHE_ENABLE", None),
+            ],
+        },
+        Case {
+            name: "strict_accepts_after_an_earlier_foreign_init",
+            run: strict_accepts_after_an_earlier_foreign_init,
+            env: &[
+                ("CRT_MRC_ENABLE", None),
+                ("FI_MR_CACHE_MAX_COUNT", None),
+                ("UCX_RCACHE_ENABLE", None),
+            ],
         },
         case(
             "daos_init_failure_is_retryable",
