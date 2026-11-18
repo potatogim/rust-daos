@@ -293,6 +293,144 @@ fn errno_injection() {
     assert_eq!(ctl.live_pools(), 0);
 }
 
+/// Error classes through the dlopen path: DFS errnos and DER codes injected
+/// in the C mock, and the connect errors of `errno_injection`.
+fn error_classes_through_the_c_mock() {
+    use daos::ErrorClass;
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    dfs.write("/f", b"payload").unwrap();
+    dfs.write("/gone", b"").unwrap();
+    let file = dfs.open("/f").unwrap();
+    let dfs_injected = |e: &Error, op: &str, errno: i32| {
+        assert!(matches!(e, Error::Dfs { op: got, .. } if *got == op), "{e}");
+        assert_eq!(e.raw_os_error(), Some(errno), "{e}");
+    };
+    type Action<'a> = Box<dyn Fn() -> daos::Result<()> + 'a>;
+    let dfs_actions: Vec<(&str, Action)> = vec![
+        ("dfs_open", Box::new(|| dfs.create("/new").map(drop))),
+        (
+            "dfs_read",
+            Box::new(|| file.read_at(&mut [0u8; 4], 0).map(drop)),
+        ),
+        ("dfs_write", Box::new(|| dfs.write("/w", b"data"))),
+        ("dfs_mkdir", Box::new(|| dfs.create_dir("/d"))),
+        ("dfs_remove", Box::new(|| dfs.remove_file("/gone"))),
+    ];
+    let errnos = [
+        (libc::ENOENT, ErrorClass::NotFound),
+        (libc::ENOSPC, ErrorClass::NoSpace),
+        (libc::ETIMEDOUT, ErrorClass::TimedOut),
+        (libc::EINVAL, ErrorClass::InvalidInput),
+        (libc::EIO, ErrorClass::Other),
+        (libc::EAGAIN, ErrorClass::TryAgain),
+        (libc::EINPROGRESS, ErrorClass::TryAgain),
+        (libc::EBUSY, ErrorClass::Busy),
+    ];
+    for (op, act) in &dfs_actions {
+        for (errno, class) in errnos {
+            ctl.set_fail(op, errno, 0, 1);
+            let e = act().unwrap_err();
+            dfs_injected(&e, op, errno);
+            assert_eq!(e.class(), class, "{e}");
+            assert_eq!(e.may_be_stale_handle(), errno == libc::EINVAL, "{e}");
+        }
+    }
+    let c = Container::open("pool", "objs").unwrap();
+    let new_oid = |t| {
+        c.oid_allocator()
+            .next(t, ObjectClass::UNKNOWN, ClassHints::default())
+            .unwrap()
+    };
+    let o = c
+        .object(new_oid(ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    o.put_single(None, b"d", b"a", b"v").unwrap();
+    let kv = c
+        .kv(new_oid(ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    kv.put(None, "k", b"v").unwrap();
+    let a = c.array_create(new_oid(ObjectType::Array), 1, 64).unwrap();
+    a.write_at(None, 0, b"array").unwrap();
+    let daos_actions: Vec<(&str, Action)> = vec![
+        (
+            "daos_obj_fetch",
+            Box::new(|| o.get_single_vec(None, b"d", b"a").map(drop)),
+        ),
+        ("daos_kv_get", Box::new(|| kv.get(None, "k").map(drop))),
+        (
+            "daos_array_read",
+            Box::new(|| a.read_at(None, 0, &mut [0u8; 5]).map(drop)),
+        ),
+    ];
+    let ders = [
+        (-1002, ErrorClass::StaleHandle),
+        (-1011, ErrorClass::TimedOut),
+        (-1006, ErrorClass::Unreachable),
+        (-1013, ErrorClass::TryAgain),
+        (-2018, ErrorClass::TryAgain),
+        (-1012, ErrorClass::Busy),
+        (-2021, ErrorClass::DataIntegrity),
+        (-2026, ErrorClass::DataIntegrity),
+        (-1010, ErrorClass::Unsupported),
+    ];
+    for (op, act) in &daos_actions {
+        for (rc, class) in ders {
+            ctl.set_fail(op, rc, 0, 1);
+            let e = act().unwrap_err();
+            assert!(
+                matches!(e, Error::Daos { op: got, .. } if got == *op),
+                "{e}"
+            );
+            assert_eq!(e.der(), Some(daos::DerCode::from_rc(rc)), "{e}");
+            assert_eq!(e.class(), class, "{e}");
+        }
+    }
+    // The connect errors of errno_injection.
+    let e = Dfs::connect("missing", "c").unwrap_err();
+    assert!(
+        matches!(
+            e,
+            Error::Daos {
+                op: "daos_pool_connect",
+                ..
+            }
+        ),
+        "{e}"
+    );
+    assert_eq!(e.der(), Some(daos::DerCode::NONEXIST));
+    assert_eq!(e.class(), ErrorClass::NotFound);
+    let e = Dfs::connect("pool2", "missing-cont").unwrap_err();
+    assert!(
+        matches!(
+            e,
+            Error::Daos {
+                op: "daos_cont_open",
+                ..
+            }
+        ),
+        "{e}"
+    );
+    assert_eq!(e.der(), Some(daos::DerCode::NONEXIST));
+    assert_eq!(e.class(), ErrorClass::NotFound);
+    let e = Dfs::connect("pool2", "plain-cont").unwrap_err();
+    assert!(
+        matches!(
+            e,
+            Error::Dfs {
+                op: "dfs_mount",
+                errno: libc::EINVAL,
+                ..
+            }
+        ),
+        "{e}"
+    );
+    assert_eq!(e.class(), ErrorClass::InvalidInput);
+    // EINVAL from DFS may be a stale handle.
+    assert!(e.may_be_stale_handle());
+}
+
 /// dfs_mount reports ENOENT while a new container has no superblock yet; the
 /// crate retries like dfs_connect (7 attempts).
 fn mount_enoent_retry() {
@@ -1127,6 +1265,10 @@ fn main() {
             io_close_reconnect_never_finalises,
         ),
         case("errno_injection", errno_injection),
+        case(
+            "error_classes_through_the_c_mock",
+            error_classes_through_the_c_mock,
+        ),
         case("mount_enoent_retry", mount_enoent_retry),
         case("plain_names_variant", plain_names_variant),
         case("registry_rules", registry_rules),

@@ -68,7 +68,16 @@ in the same pull request:
 - `abi/symbols.txt` when a symbol is added to the `raw_api!` list,
 - the C mock (`tests/mock/libdfs_mock.c`, `tests/mock/libdaos_mock.c`),
 - `src/der_table.rs` and `abi/der2errno-*.txt` when error codes change
-  (`tools/gen-der-table.sh`).
+  (`tools/gen-der-table.sh`), then the class of each new code (see below).
+
+## Error classes
+
+`abi/error-classes.txt` lists the class of every DER code and of the errnos
+DFS returns that are not `Other`. To classify a new code, or to change a
+class, edit that list (with the reason in a comment when the class differs
+from DAOS's own errno) and rerun `tools/gen-error-classes.sh`, which writes
+`src/class_table.rs`. A unit test fails when the generated table and the list
+differ.
 
 ## Answers of the error predicates
 

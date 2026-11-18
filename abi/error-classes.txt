@@ -1,0 +1,160 @@
+# Classes of DER codes (Error::Daos) and of errnos returned by DFS (Error::Dfs).
+# After a change, regenerate src/class_table.rs with tools/gen-error-classes.sh.
+#
+# der <DER name> <class>: every code of src/der_table.rs, exactly once.
+# errno <name> <Linux value> <class>: errnos from DFS whose class is not Other;
+# every other errno is Other.
+
+# DER_CONT_NONEXIST and DER_METRIC_NOT_FOUND name a missing item, although DAOS
+# maps both to EIO.
+der DER_NONEXIST NotFound
+der DER_ENOENT NotFound
+der DER_CONT_NONEXIST NotFound
+der DER_METRIC_NOT_FOUND NotFound
+
+der DER_EXIST AlreadyExists
+
+# DER_SHMEM_PERMS is a permission failure on a shared memory segment, although
+# DAOS maps it to EIO.
+der DER_NO_PERM PermissionDenied
+der DER_EP_RO PermissionDenied
+der DER_EP_OLD PermissionDenied
+der DER_SHMEM_PERMS PermissionDenied
+
+der DER_INVAL InvalidInput
+der DER_TRUNC InvalidInput
+der DER_OVERFLOW InvalidInput
+der DER_BADPATH InvalidInput
+der DER_NOTDIR InvalidInput
+der DER_EXCEEDS_PATH_LEN InvalidInput
+der DER_NOTYPE InvalidInput
+der DER_NOSCHEMA InvalidInput
+der DER_KEY2BIG InvalidInput
+der DER_REC2BIG InvalidInput
+der DER_IO_INVAL InvalidInput
+der DER_REC_SIZE InvalidInput
+
+der DER_NOSPACE NoSpace
+
+der DER_TIMEDOUT TimedOut
+
+# A peer that cannot be reached or is not the right one: the network codes
+# (without DER_CANCELED), the service membership codes and the agent.
+der DER_UNREACH Unreachable
+der DER_OOG Unreachable
+der DER_HG Unreachable
+der DER_EXCLUDED Unreachable
+der DER_NOREPLY Unreachable
+der DER_NOTLEADER Unreachable
+der DER_NOTREPLICA Unreachable
+der DER_AGENT_COMM Unreachable
+der DER_NO_SERVICE Unreachable
+
+# Exactly the codes DAOS maps to EBUSY, which is what is_busy() has always
+# answered. DER_TX_BUSY and DER_CHKPT_BUSY are not among them.
+der DER_BUSY Busy
+der DER_EQ_BUSY Busy
+
+der DER_AGAIN TryAgain
+der DER_INPROGRESS TryAgain
+
+der DER_TX_RESTART TxRestart
+
+der DER_NO_HDL StaleHandle
+
+der DER_CSUM DataIntegrity
+der DER_DATA_LOSS DataIntegrity
+
+der DER_NOSYS Unsupported
+der DER_NOTSUPPORTED Unsupported
+
+der DER_CANCELED Interrupted
+der DER_OP_CANCELED Interrupted
+
+# DER_CONT_DESTROYING: servers return it whenever the container is being
+# destroyed, before they look at the caller's rights, so it says nothing about
+# permission.
+# The codes libdaos retries inside an object call (DER_STALE, DER_GRPVER,
+# DER_TX_BUSY, DER_TX_UNCERTAIN, DER_NEED_TX, DER_UPDATE_AGAIN, DER_NVME_IO,
+# DER_CHKPT_BUSY, DER_OVERLOAD_RETRY) stay Other: when one reaches a caller the
+# library has already given up on it, and nothing shows that a repeat helps.
+der DER_ALREADY Other
+der DER_NOMEM Other
+der DER_PROTO Other
+der DER_UNINIT Other
+der DER_UNREG Other
+der DER_ADDRSTR_GEN Other
+der DER_PMIX Other
+der DER_IVCB_FORWARD Other
+der DER_MISC Other
+der DER_CORPC_INCOMPLETE Other
+der DER_NO_RAS_RANK Other
+der DER_NOTATTACH Other
+der DER_MISMATCH Other
+der DER_DOS Other
+der DER_BAD_TARGET Other
+der DER_GRPVER Other
+der DER_HLC_SYNC Other
+der DER_NO_SHMEM Other
+der DER_ADD_METRIC_FAILED Other
+der DER_DURATION_MISMATCH Other
+der DER_OP_NOT_PERMITTED Other
+der DER_HG_FATAL Other
+der DER_QUOTA_LIMIT Other
+der DER_IO Other
+der DER_FREE_MEM Other
+der DER_NOLOCAL Other
+der DER_STALE Other
+der DER_TGT_CREATE Other
+der DER_DOMAIN Other
+der DER_SHUTDOWN Other
+der DER_NOTAPPLICABLE Other
+der DER_DF_INVAL Other
+der DER_DF_INCOMPT Other
+der DER_TX_BUSY Other
+der DER_AGENT_INCOMPAT Other
+der DER_NEED_TX Other
+der DER_RF Other
+der DER_FETCH_AGAIN Other
+der DER_TX_UNCERTAIN Other
+der DER_ID_MISMATCH Other
+der DER_TGT_RETRY Other
+der DER_CONTROL_INCOMPAT Other
+der DER_TX_ID_REUSED Other
+der DER_UPDATE_AGAIN Other
+der DER_NVME_IO Other
+der DER_NO_CERT Other
+der DER_BAD_CERT Other
+der DER_VOS_PARTIAL_UPDATE Other
+der DER_CHKPT_BUSY Other
+der DER_DIV_BY_ZERO Other
+der DER_OVERLOAD_RETRY Other
+der DER_NOT_RESUME Other
+der DER_CONT_DESTROYING Other
+der DER_IGNORE Other
+der DER_REBUILD_DELAY Other
+
+# DFS merges several DER codes into one errno; such an errno gets the cautious
+# class: EPERM is PermissionDenied, EINVAL is InvalidInput, EIO is Other.
+errno ENOENT 2 NotFound
+errno EEXIST 17 AlreadyExists
+errno EPERM 1 PermissionDenied
+errno EACCES 13 PermissionDenied
+errno EINVAL 22 InvalidInput
+errno E2BIG 7 InvalidInput
+errno ENOTDIR 20 InvalidInput
+errno EISDIR 21 InvalidInput
+errno ENAMETOOLONG 36 InvalidInput
+errno EOVERFLOW 75 InvalidInput
+errno ENOSPC 28 NoSpace
+errno EDQUOT 122 NoSpace
+errno ETIMEDOUT 110 TimedOut
+errno EHOSTUNREACH 113 Unreachable
+errno EBUSY 16 Busy
+errno EAGAIN 11 TryAgain
+errno EINPROGRESS 115 TryAgain
+errno ERESTART 85 TxRestart
+errno ENOTSUP 95 Unsupported
+errno ENOSYS 38 Unsupported
+errno EINTR 4 Interrupted
+errno ECANCELED 125 Interrupted

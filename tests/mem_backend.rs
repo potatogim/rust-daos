@@ -853,3 +853,90 @@ fn path_limits_at_4095_and_4096_bytes() {
     assert_eq!(before, after, "a refused path makes no backend call");
     dfs.remove_file(&at).unwrap();
 }
+
+// -- error classes ------------------------------------------------------------------
+
+/// The injected errno came back from the named operation.
+fn injected(e: &Error, op: &str, errno: i32) {
+    match e {
+        Error::Dfs { op: got, .. } => assert_eq!(*got, op, "{e}"),
+        other => panic!("expected a DFS error from {op}: {other:?}"),
+    }
+    assert_eq!(e.raw_os_error(), Some(errno), "{e}");
+}
+
+#[test]
+fn error_classes_from_dfs_errnos() {
+    use daos::ErrorClass;
+    let (m, dfs) = mount();
+    dfs.write("/f", b"payload").unwrap();
+    dfs.write("/gone", b"").unwrap();
+    let file = dfs.open("/f").unwrap();
+    type Action<'a> = Box<dyn Fn() -> daos::Result<()> + 'a>;
+    let actions: Vec<(&str, Action)> = vec![
+        ("dfs_open", Box::new(|| dfs.create("/new").map(drop))),
+        (
+            "dfs_read",
+            Box::new(|| file.read_at(&mut [0u8; 4], 0).map(drop)),
+        ),
+        ("dfs_write", Box::new(|| dfs.write("/w", b"data"))),
+        ("dfs_mkdir", Box::new(|| dfs.create_dir("/d"))),
+        ("dfs_remove", Box::new(|| dfs.remove_file("/gone"))),
+    ];
+    let cases = [
+        (libc::ENOENT, ErrorClass::NotFound),
+        (libc::ENOSPC, ErrorClass::NoSpace),
+        (libc::ETIMEDOUT, ErrorClass::TimedOut),
+        (libc::EINVAL, ErrorClass::InvalidInput),
+        (libc::EIO, ErrorClass::Other),
+        (libc::EAGAIN, ErrorClass::TryAgain),
+        (libc::EINPROGRESS, ErrorClass::TryAgain),
+        (libc::EBUSY, ErrorClass::Busy),
+    ];
+    for (op, act) in &actions {
+        for (errno, class) in cases {
+            m.fail_next(op, errno);
+            let e = act().unwrap_err();
+            injected(&e, op, errno);
+            assert_eq!(e.class(), class, "{e}");
+            assert_eq!(e.is_no_space(), class == ErrorClass::NoSpace, "{e}");
+            assert_eq!(e.is_timed_out(), class == ErrorClass::TimedOut, "{e}");
+            assert_eq!(e.is_busy(), class == ErrorClass::Busy, "{e}");
+            assert_eq!(e.may_be_stale_handle(), errno == libc::EINVAL, "{e}");
+            let transient = matches!(
+                class,
+                ErrorClass::TimedOut | ErrorClass::TryAgain | ErrorClass::Busy
+            );
+            assert_eq!(e.is_transient(), transient, "{e}");
+        }
+    }
+    m.clear_faults();
+    // Not injected: the backend's own answers.
+    let e = dfs.open("/missing").unwrap_err();
+    assert_eq!(e.class(), ErrorClass::NotFound, "{e}");
+    let e = dfs.create_dir("/f").unwrap_err();
+    assert_eq!(e.class(), ErrorClass::AlreadyExists, "{e}");
+    dfs.create_dir("/twice").unwrap();
+    let e = dfs.create_dir("/twice").unwrap_err();
+    assert_eq!(e.class(), ErrorClass::AlreadyExists, "{e}");
+    assert!(!e.is_transient());
+}
+
+#[test]
+fn error_classes_of_crate_side_refusals() {
+    use daos::ErrorClass;
+    let fresh = Arc::new(MemDfs::new());
+    fresh.fail_next("dfs_mount", libc::EPERM);
+    let e = Dfs::connect_mock(fresh.clone()).unwrap_err();
+    injected(&e, "dfs_mount", libc::EPERM);
+    assert_eq!(e.class(), ErrorClass::PermissionDenied);
+    let (_m, dfs) = mount();
+    let over = common::path_of_len("", daos::path::MAX_PATH);
+    let e = dfs.metadata(&over).unwrap_err();
+    assert!(matches!(e, Error::InvalidPath { .. }), "{e}");
+    assert_eq!(e.class(), ErrorClass::InvalidInput);
+    dfs.close(Duration::from_secs(1)).unwrap();
+    let e = dfs.read("/f").unwrap_err();
+    assert!(matches!(e, Error::Closed), "{e}");
+    assert_eq!(e.class(), ErrorClass::Closed);
+}

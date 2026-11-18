@@ -1277,3 +1277,133 @@ fn kv_key_that_is_not_utf8() {
         Some(&b"2"[..])
     );
 }
+
+// -- error classes ------------------------------------------------------------------
+
+/// The injected DER code came back from the named operation.
+fn injected(e: &Error, op: &str, rc: i32) {
+    match e {
+        Error::Daos { op: got, .. } => assert_eq!(*got, op, "{e}"),
+        other => panic!("expected a libdaos error from {op}: {other:?}"),
+    }
+    assert_eq!(e.der(), Some(daos::DerCode::from_rc(rc)), "{e}");
+}
+
+#[test]
+fn error_classes_from_der_codes() {
+    use daos::ErrorClass;
+    let mem = backend();
+    let c = cont(&mem, "classes");
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    o.put_single(None, b"d", b"a", b"v").unwrap();
+    let kv = c
+        .kv(oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    kv.put(None, "k", b"v").unwrap();
+    let a = c.array_create(oid(&c, ObjectType::Array), 1, 64).unwrap();
+    a.write_at(None, 0, b"array").unwrap();
+    type Action<'a> = Box<dyn Fn() -> daos::Result<()> + 'a>;
+    let actions: Vec<(&str, Action)> = vec![
+        (
+            "daos_obj_fetch",
+            Box::new(|| o.get_single_vec(None, b"d", b"a").map(drop)),
+        ),
+        ("daos_kv_get", Box::new(|| kv.get(None, "k").map(drop))),
+        (
+            "daos_array_read",
+            Box::new(|| a.read_at(None, 0, &mut [0u8; 5]).map(drop)),
+        ),
+    ];
+    let cases = [
+        (-1002, ErrorClass::StaleHandle),
+        (-1011, ErrorClass::TimedOut),
+        (-1006, ErrorClass::Unreachable),
+        (-1013, ErrorClass::TryAgain),
+        (-2018, ErrorClass::TryAgain),
+        (-1012, ErrorClass::Busy),
+        (-2021, ErrorClass::DataIntegrity),
+        (-2026, ErrorClass::DataIntegrity),
+        (-1010, ErrorClass::Unsupported),
+    ];
+    for (op, act) in &actions {
+        for (rc, class) in cases {
+            mem.fail_next(op, rc);
+            let e = act().unwrap_err();
+            injected(&e, op, rc);
+            assert_eq!(e.class(), class, "{e}");
+            assert_eq!(e.is_busy(), class == ErrorClass::Busy, "{e}");
+            assert_eq!(e.is_no_handle(), rc == -1002, "{e}");
+            assert_eq!(e.may_be_stale_handle(), rc == -1002, "{e}");
+            let transient = matches!(
+                class,
+                ErrorClass::TimedOut
+                    | ErrorClass::Unreachable
+                    | ErrorClass::TryAgain
+                    | ErrorClass::Busy
+            );
+            assert_eq!(e.is_transient(), transient, "{e}");
+        }
+    }
+    // Container and pool connects. The in-memory backend keys its
+    // injections by the exported symbols; the error names the header call.
+    let fresh = backend();
+    fresh.fail_next("daos_cont_open2", -2050);
+    let e = Container::open_mock(fresh.clone(), &ContainerOptions::new("pool", "c")).unwrap_err();
+    injected(&e, "daos_cont_open", -2050);
+    assert_eq!(e.class(), ErrorClass::NotFound);
+    assert!(!e.is_not_found(), "DAOS maps DER_CONT_NONEXIST to EIO");
+    let fresh = backend();
+    fresh.fail_next("daos_pool_connect2", -1005);
+    let e = Pool::connect_mock(fresh.clone(), &PoolOptions::new("pool")).unwrap_err();
+    injected(&e, "daos_pool_connect", -1005);
+    assert_eq!(e.class(), ErrorClass::NotFound);
+    assert!(e.is_not_found());
+}
+
+#[test]
+fn tx_restart_is_not_transient() {
+    use daos::ErrorClass;
+    let mem = backend();
+    let c = cont(&mem, "txclass");
+    let kv = c
+        .kv(oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    // Restart reported by the data call.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    mem.fail_next("daos_kv_put", -2025);
+    let e = kv.put(Some(&tx), "a", b"1").unwrap_err();
+    injected(&e, "daos_kv_put", -2025);
+    assert!(e.is_tx_restart());
+    assert_eq!(e.class(), ErrorClass::TxRestart);
+    assert!(!e.is_transient());
+    // The next call on the same transaction is refused until the restart.
+    let e = kv.put(Some(&tx), "a", b"1").unwrap_err();
+    assert!(matches!(e, Error::InvalidArgument(_)), "{e}");
+    assert_eq!(e.class(), ErrorClass::InvalidInput);
+    tx.restart().unwrap();
+    kv.put(Some(&tx), "a", b"1").unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    // Restart reported by the commit.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    kv.put(Some(&tx), "b", b"2").unwrap();
+    mem.fail_next("daos_tx_commit", -2025);
+    let e = tx.commit().unwrap_err();
+    injected(&e, "daos_tx_commit", -2025);
+    assert!(e.is_tx_restart());
+    assert_eq!(e.class(), ErrorClass::TxRestart);
+    assert!(!e.is_transient());
+    tx.close().unwrap();
+}
+
+#[test]
+fn kv_get_of_a_missing_key_is_none() {
+    let mem = backend();
+    let c = cont(&mem, "kvnone");
+    let kv = c
+        .kv(oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    assert_eq!(kv.get(None, "absent").unwrap(), None);
+}

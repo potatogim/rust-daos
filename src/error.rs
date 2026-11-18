@@ -20,9 +20,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// `ERESTART`, which DAOS returns for `DER_TX_RESTART`. It exists only on
 /// Linux; elsewhere (where DAOS does not run) the mapping falls back to `EIO`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-const ERRNO_RESTART: i32 = libc::ERESTART;
+pub(crate) const ERRNO_RESTART: i32 = libc::ERESTART;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-const ERRNO_RESTART: i32 = libc::EIO;
+pub(crate) const ERRNO_RESTART: i32 = libc::EIO;
 
 /// A DER error code from libdaos, stored as its positive enum value.
 ///
@@ -630,7 +630,7 @@ impl From<Error> for io::Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashSet;
 

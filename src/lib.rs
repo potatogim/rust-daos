@@ -78,6 +78,13 @@
 //! code of a libdaos call. [`Error::raw_os_error`] and [`Error::kind`] work on
 //! both; `From<Error> for std::io::Error` keeps the errno for those two.
 //!
+//! [`Error::class`] says what kind of failure an error is ([`ErrorClass`]),
+//! the same way on DAOS 2.6 and 2.8, and [`Error::is_transient`] whether the
+//! same call may succeed later unchanged. DFS merges several DER codes into
+//! one errno, so the class of an [`Error::Dfs`] is the cautious one: `EINVAL`
+//! is `InvalidInput` although it may stand for a stale handle
+//! ([`Error::may_be_stale_handle`]), and `EIO` is `Other`.
+//!
 //! # Threads
 //!
 //! [`Dfs`], [`File`], [`Pool`], [`Container`], [`Object`], [`Kv`] and
@@ -137,6 +144,7 @@
 #![warn(missing_docs)]
 
 pub mod array;
+mod classify;
 mod conn;
 pub mod cont;
 mod dfs;
@@ -154,6 +162,8 @@ pub mod tx;
 mod uuid;
 
 #[rustfmt::skip]
+mod class_table;
+#[rustfmt::skip]
 mod der_table;
 
 #[cfg(doctest)]
@@ -163,6 +173,7 @@ mod doc_checks;
 pub mod mock;
 
 pub use array::Array;
+pub use classify::ErrorClass;
 pub use conn::Access;
 pub use cont::Container;
 pub use dfs::{

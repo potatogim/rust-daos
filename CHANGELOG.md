@@ -8,6 +8,40 @@ Versions before 1.0 may change the API in minor releases. MSRV bumps are a
 minor-version change and are listed here.
 
 ## [Unreleased]
+### Added
+- Error classification: `Error::class()` returns an `ErrorClass` (`NotFound`,
+  `AlreadyExists`, `PermissionDenied`, `InvalidInput`, `NoSpace`, `TimedOut`,
+  `Unreachable`, `Busy`, `TryAgain`, `TxRestart`, `StaleHandle`,
+  `DataIntegrity`, `Unsupported`, `Interrupted`, `Closed`, `Forked`,
+  `NotInitialized`, `Local`, `Other`). libdaos errors are classified by DER
+  code and DFS errors by the errno libdfs returned, with separate tables: DFS
+  turns several DER codes into one errno, so `EINVAL` is `InvalidInput`, `EIO`
+  is `Other`, and `StaleHandle` and `DataIntegrity` are reported for libdaos
+  calls only. A few DER codes are classified by their meaning where DAOS's
+  errno says less or something else: `DER_CONT_NONEXIST` and
+  `DER_METRIC_NOT_FOUND` are `NotFound`, `DER_SHMEM_PERMS` is
+  `PermissionDenied`, and `DER_CONT_DESTROYING` is `Other` (servers return it
+  before any permission check). `DER_INPROGRESS` reaches DFS callers as `EIO`
+  on DAOS 2.6 (`Other`) and as `EINPROGRESS` on 2.8 (`TryAgain`).
+- `Error::is_transient()` (timed out, unreachable, busy, try again,
+  interrupted; a transaction restart is not transient), `is_timed_out()`,
+  `is_no_space()`, and `may_be_stale_handle()` (`DER_NO_HDL`, or `EINVAL` from
+  DFS, which cannot be told apart from other causes).
+
+### Unchanged on purpose
+- `is_not_found`, `is_already_exists`, `is_permission_denied`, `is_busy`,
+  `is_tx_restart` and `is_no_handle` answer exactly as in 0.1 for every DER
+  code, errno and variant; a test compares them with a table recorded from
+  0.1.0. `is_busy()` is true exactly when the class is `Busy`; `EAGAIN` and
+  `EINPROGRESS` are `TryAgain`. Where a predicate and the class differ:
+  `is_not_found()` is false for `DER_CONT_NONEXIST` and
+  `DER_METRIC_NOT_FOUND`, `is_permission_denied()` is false for
+  `DER_SHMEM_PERMS` and true for `DER_CONT_DESTROYING`, and `is_tx_restart()`
+  is false for a DFS `ERESTART`.
+
+### Tests
+- The JavaScript actions of the workflows run on Node 24, and all actions
+  are pinned by commit.
 
 ## [0.1.1] - 2026-11-20
 ### Fixed

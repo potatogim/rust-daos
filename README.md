@@ -337,6 +337,27 @@ never dropped, so call `close` on it yourself.
 
 The struct-like variants are `#[non_exhaustive]`: match them with `..`.
 
+`Error::class()` says what kind of failure an error is (`NotFound`,
+`PermissionDenied`, `TimedOut`, `Unreachable`, `TryAgain`, `TxRestart`,
+`StaleHandle` and so on, see `ErrorClass`), the same way on DAOS 2.6 and 2.8.
+`Error::is_transient()` is true when the same call may succeed later without
+any change by the caller (timed out, unreachable, busy, try again,
+interrupted); it says nothing about whether repeating a write is safe. A
+transaction restart is not transient: `Container::transaction` restarts and
+reruns its closure itself. Two cautions:
+
+- DFS turns several DER codes into one errno, so the class of an
+  `Error::Dfs` is the cautious one. `EINVAL` is `InvalidInput` although it may
+  stand for a stale handle (`may_be_stale_handle()`), and `EIO` is `Other`.
+  `StaleHandle` and `DataIntegrity` come only from libdaos calls.
+- `DER_INPROGRESS` reaches DFS callers as `EIO` on DAOS 2.6 (`Other`) and as
+  `EINPROGRESS` on 2.8 (`TryAgain`).
+
+The older predicates (`is_not_found()` and the others below) answer as they
+did in 0.1. A few DER codes are classified by their meaning where DAOS's
+errno says less: `DER_CONT_NONEXIST` is `NotFound` although `is_not_found()`
+is false for it.
+
 `Error::raw_os_error()`, `kind()`, `is_not_found()`, `is_already_exists()` and
 `is_permission_denied()` work on both. DFS reports permission problems as
 `EPERM`. `From<Error> for std::io::Error` builds the `io::Error` with
