@@ -25,8 +25,12 @@ jobs:
       # crates.io Trusted Publishing (OIDC); no long-lived token is stored
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
       - name: tag matches the crate version
         run: |
           version=$(cargo metadata --no-deps --format-version 1 |
@@ -39,7 +43,7 @@ jobs:
         run: cargo package --list
       - name: crates.io token from Trusted Publishing
         id: auth
-        uses: rust-lang/crates-io-auth-action@v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: publish to crates.io
         run: cargo publish
         env:
