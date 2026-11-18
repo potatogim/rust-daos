@@ -848,4 +848,306 @@ mod tests {
         assert_eq!(e.raw_os_error(), None);
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
     }
+
+    /// The answers of the six predicates at 0.1.0, recorded from the tag by
+    /// `tools/gen-predicate-fixture.sh`. They never change.
+    pub(crate) const PREDICATES_0_1: &str = include_str!("../abi/predicates-v0.1.0.txt");
+
+    /// DER codes added to the table after 0.1.0, with their expected bits
+    /// written by hand (same order as the fixture).
+    const ADDED_AFTER_0_1: &[(i32, &str)] = &[];
+
+    /// Variants added after 0.1.0, with their expected bits written by hand.
+    const VARIANTS_ADDED_AFTER_0_1: &[(&str, &str)] = &[];
+
+    /// One subject of the predicate fixture.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    pub(crate) enum Subject {
+        /// A raw DER value, built with `Error::daos`.
+        Der(i32),
+        /// An errno from DFS, built with `Error::dfs`.
+        Dfs(i32),
+        /// Another variant, by name.
+        Local(String),
+    }
+
+    impl Subject {
+        pub(crate) fn error(&self) -> Error {
+            match self {
+                Subject::Der(v) => Error::daos("x", -v),
+                Subject::Dfs(n) => Error::dfs("x", *n, "/"),
+                Subject::Local(name) => {
+                    local_variant(name).unwrap_or_else(|| panic!("no value for variant {name}"))
+                }
+            }
+        }
+    }
+
+    /// Declares every variant once: its name, a pattern that matches it and
+    /// one value of it. Both [`variant_name`] (an exhaustive match, no
+    /// wildcard arm) and [`variant_samples`] come from this one list, so a
+    /// new variant does not compile until it is listed here, and then has a
+    /// sample that `predicate_fixture_covers_every_variant` checks.
+    macro_rules! error_variants {
+        ($($name:ident: $pat:pat => $sample:expr;)*) => {
+            /// Name of the variant.
+            pub(crate) fn variant_name(e: &Error) -> &'static str {
+                match e {
+                    $($pat => stringify!($name),)*
+                }
+            }
+
+            /// One value of every variant, with the name it was declared
+            /// under, in declaration order.
+            pub(crate) fn variant_samples() -> Vec<(&'static str, Error)> {
+                vec![$((stringify!($name), $sample),)*]
+            }
+        };
+    }
+
+    error_variants! {
+        LibraryNotFound: Error::LibraryNotFound { .. } => Error::LibraryNotFound {
+            tried: vec!["libdfs.so".into()],
+            reason: "x".into(),
+        };
+        MissingSymbol: Error::MissingSymbol { .. } => Error::MissingSymbol {
+            name: "dfs_mount",
+            library: "libdfs.so".into(),
+        };
+        UnsupportedPlatform: Error::UnsupportedPlatform => Error::UnsupportedPlatform;
+        Daos: Error::Daos { .. } => Error::daos("x", -1005);
+        Dfs: Error::Dfs { .. } => Error::dfs("x", 2, "/");
+        ShortRead: Error::ShortRead { .. } => Error::ShortRead {
+            path: "/".into(),
+            offset: 0,
+            wanted: 2,
+            got: 1,
+        };
+        InvalidPath: Error::InvalidPath { .. } => Error::InvalidPath {
+            path: "x".into(),
+            reason: "x",
+        };
+        InvalidArgument: Error::InvalidArgument(_) => Error::InvalidArgument("x");
+        NotUtf8: Error::NotUtf8 { .. } => Error::NotUtf8 { bytes: vec![0xff] };
+        BufferTooSmall: Error::BufferTooSmall { .. } => Error::BufferTooSmall {
+            op: "daos_kv_get",
+            needed: 1,
+        };
+        Unsupported: Error::Unsupported { .. } => Error::Unsupported { what: "x" };
+        Forked: Error::Forked { .. } => Error::Forked {
+            created_pid: 1,
+            current_pid: 2,
+        };
+        Closed: Error::Closed => Error::Closed;
+        Busy: Error::Busy { .. } => Error::busy(1, 0);
+        NotInitialized: Error::NotInitialized => Error::NotInitialized;
+        AlreadyInitialized: Error::AlreadyInitialized => Error::AlreadyInitialized;
+        Conflict: Error::Conflict { .. } => Error::Conflict {
+            what: "system",
+            existing: "a".into(),
+            requested: "b".into(),
+        };
+    }
+
+    /// One value of every variant other than `Daos` and `Dfs`, by name.
+    pub(crate) fn local_variant(name: &str) -> Option<Error> {
+        if name == "Daos" || name == "Dfs" {
+            return None;
+        }
+        variant_samples()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, e)| e)
+    }
+
+    const LOCAL_NAMES_0_1: [&str; 15] = [
+        "LibraryNotFound",
+        "MissingSymbol",
+        "UnsupportedPlatform",
+        "ShortRead",
+        "InvalidPath",
+        "InvalidArgument",
+        "NotUtf8",
+        "BufferTooSmall",
+        "Unsupported",
+        "Forked",
+        "Closed",
+        "Busy",
+        "NotInitialized",
+        "AlreadyInitialized",
+        "Conflict",
+    ];
+
+    pub(crate) fn predicate_bits(e: &Error) -> String {
+        [
+            e.is_not_found(),
+            e.is_already_exists(),
+            e.is_permission_denied(),
+            e.is_busy(),
+            e.is_tx_restart(),
+            e.is_no_handle(),
+        ]
+        .iter()
+        .map(|b| if *b { '1' } else { '0' })
+        .collect()
+    }
+
+    /// Parse the fixture and check its shape. Panics with the offending
+    /// line on any error.
+    pub(crate) fn predicate_fixture() -> Vec<(Subject, String)> {
+        let mut rows = Vec::new();
+        let mut seen = HashSet::new();
+        for (i, line) in PREDICATES_0_1.lines().enumerate() {
+            let at = || format!("abi/predicates-v0.1.0.txt line {}: {line:?}", i + 1);
+            if line.trim().is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let (subject, bits) = match (f.first().copied(), f.len()) {
+                (Some("der"), 4) => {
+                    let v: i32 = f[1].parse().unwrap_or_else(|_| panic!("{}", at()));
+                    let expected = DER_TABLE.iter().find(|e| e.0 == v).map_or("-", |e| e.1);
+                    assert_eq!(f[2], expected, "{}: name does not match the value", at());
+                    (Subject::Der(v), f[3])
+                }
+                (Some("dfs"), 3) => {
+                    let n: i32 = f[1].parse().unwrap_or_else(|_| panic!("{}", at()));
+                    (Subject::Dfs(n), f[2])
+                }
+                (Some("local"), 3) => (Subject::Local(f[1].to_string()), f[2]),
+                _ => panic!("{}: unknown kind or wrong number of fields", at()),
+            };
+            assert!(
+                bits.len() == 6 && bits.bytes().all(|b| b == b'0' || b == b'1'),
+                "{}: bits must be six 0 or 1",
+                at()
+            );
+            assert!(
+                seen.insert(subject.clone()),
+                "{}: subject listed twice",
+                at()
+            );
+            rows.push((subject, bits.to_string()));
+        }
+        let der: HashSet<i32> = rows
+            .iter()
+            .filter_map(|r| match r.0 {
+                Subject::Der(v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        let dfs: HashSet<i32> = rows
+            .iter()
+            .filter_map(|r| match r.0 {
+                Subject::Dfs(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        let local: HashSet<&str> = rows
+            .iter()
+            .filter_map(|r| match &r.0 {
+                Subject::Local(n) => Some(n.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(der.len(), 102, "der subjects");
+        let mut want_der: HashSet<i32> = DER_TABLE
+            .iter()
+            .map(|e| e.0)
+            .filter(|v| !ADDED_AFTER_0_1.iter().any(|a| a.0 == *v))
+            .collect();
+        want_der.extend([0, 7777, i32::MAX]);
+        assert_eq!(
+            der, want_der,
+            "der subjects: the 0.1.0 table plus 0, 7777, i32::MAX"
+        );
+        assert_eq!(dfs.len(), 201, "dfs subjects");
+        assert_eq!(
+            dfs,
+            (0..=200).collect::<HashSet<i32>>(),
+            "dfs subjects: errnos 0 to 200"
+        );
+        assert_eq!(local.len(), 15, "local subjects");
+        assert_eq!(
+            local,
+            LOCAL_NAMES_0_1.iter().copied().collect::<HashSet<_>>()
+        );
+        rows
+    }
+
+    #[test]
+    fn predicates_answer_as_in_0_1() {
+        let rows = predicate_fixture();
+        for (subject, bits) in &rows {
+            assert_eq!(
+                &predicate_bits(&subject.error()),
+                bits,
+                "{subject:?}: not_found already_exists permission_denied busy tx_restart no_handle"
+            );
+        }
+        // Codes of the current table that 0.1.0 did not have.
+        let missing: Vec<&str> = DER_TABLE
+            .iter()
+            .filter(|e| !rows.iter().any(|r| r.0 == Subject::Der(e.0)))
+            .filter(|e| !ADDED_AFTER_0_1.iter().any(|a| a.0 == e.0))
+            .map(|e| e.1)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "DER codes without recorded answers (add them to ADDED_AFTER_0_1): {missing:?}"
+        );
+        for (v, bits) in ADDED_AFTER_0_1 {
+            assert_eq!(
+                &predicate_bits(&Error::daos("x", -v)),
+                bits,
+                "DER value {v}"
+            );
+        }
+        for (name, bits) in VARIANTS_ADDED_AFTER_0_1 {
+            let e = local_variant(name).unwrap_or_else(|| panic!("no value for {name}"));
+            assert_eq!(&predicate_bits(&e), bits, "variant {name}");
+        }
+    }
+
+    #[test]
+    fn predicate_fixture_covers_every_variant() {
+        let rows = predicate_fixture();
+        let samples = variant_samples();
+        // The declared names, enumerated from the samples, not from the
+        // lists they are compared with below.
+        let declared: Vec<&str> = samples.iter().map(|s| s.0).collect();
+        let named: HashSet<&str> = declared.iter().copied().collect();
+        assert_eq!(named.len(), declared.len(), "a variant declared twice");
+        // Each sample is a value of the variant it was declared under.
+        for (name, e) in &samples {
+            assert_eq!(variant_name(e), *name, "sample of {name}");
+        }
+        // The answers recorded for 0.1.0, and those written by hand since.
+        let frozen: HashSet<&str> = ["Daos", "Dfs"].into_iter().chain(LOCAL_NAMES_0_1).collect();
+        let added: HashSet<&str> = VARIANTS_ADDED_AFTER_0_1.iter().map(|v| v.0).collect();
+        assert!(
+            frozen.is_disjoint(&added),
+            "a variant of 0.1.0 is listed as added: {:?}",
+            frozen.intersection(&added).collect::<Vec<_>>()
+        );
+        let unrecorded: Vec<&str> = declared
+            .iter()
+            .copied()
+            .filter(|n| !frozen.contains(n) && !added.contains(n))
+            .collect();
+        assert!(
+            unrecorded.is_empty(),
+            "variants without recorded answers (add them to VARIANTS_ADDED_AFTER_0_1): \
+             {unrecorded:?}"
+        );
+        let gone: Vec<&str> = frozen
+            .union(&added)
+            .copied()
+            .filter(|n| !named.contains(n))
+            .collect();
+        assert!(gone.is_empty(), "listed but not declared: {gone:?}");
+        // The fixture has rows for both code-carrying variants.
+        assert!(rows.iter().any(|r| matches!(r.0, Subject::Der(_))));
+        assert!(rows.iter().any(|r| matches!(r.0, Subject::Dfs(_))));
+    }
 }

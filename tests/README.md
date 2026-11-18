@@ -2,7 +2,7 @@
 
 | Binary | Needs | What |
 |---|---|---|
-| unit tests (`cargo test --lib`) | nothing | Error mapping, ABI comparison with `abi/`, key encoding, builders, oid decoding |
+| unit tests (`cargo test --lib`) | nothing | Error mapping, 0.1 predicate answers (`abi/predicates-v0.1.0.txt`), ABI comparison with `abi/`, key encoding, builders, oid decoding |
 | `mem_backend` | feature `mock` | DFS API over the in-memory backend |
 | `mem_daos` | feature `mock` | Pool, container, object, KV, array and transaction API over the in-memory backend |
 | `process` | feature `mock` | Fork rules, each case in a subprocess |

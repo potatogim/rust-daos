@@ -70,6 +70,17 @@ in the same pull request:
 - `src/der_table.rs` and `abi/der2errno-*.txt` when error codes change
   (`tools/gen-der-table.sh`).
 
+## Answers of the error predicates
+
+`is_not_found`, `is_already_exists`, `is_permission_denied`, `is_busy`,
+`is_tx_restart` and `is_no_handle` answer as they did in 0.1.0 for every DER
+code, errno and variant. `abi/predicates-v0.1.0.txt` records those answers
+(`tools/gen-predicate-fixture.sh v0.1.0`) and a unit test compares the
+current code with it. The file of a released version is never regenerated.
+A DER code added to the table later gets its expected answers by hand in
+`ADDED_AFTER_0_1` in `src/error.rs`, a new variant in
+`VARIANTS_ADDED_AFTER_0_1`.
+
 ## Style
 
 - No `unsafe` block without a `// SAFETY:` comment; the crate denies
