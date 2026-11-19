@@ -934,6 +934,9 @@ mod tests {
             if !matches!(OWNER.claim(), Err(Error::Forked { .. })) {
                 return 1;
             }
+            if OWNER.view() != OwnerView::Refused {
+                return 4;
+            }
             if !matches!(init_state(), InitState::Forked) {
                 return 5;
             }

@@ -1243,8 +1243,10 @@ mod tests {
         // Idle owner: the child takes it over.
         let o = Owner::new();
         assert!(o.claim_as(parent).is_ok());
+        assert_eq!(o.view_as(child), OwnerView::Inheritable);
         assert!(o.claim_as(child).is_ok());
         assert_eq!(o.id.load(Ordering::SeqCst), child);
+        assert_eq!(o.view_as(child), OwnerView::Own);
 
         // A thread of the parent inside the library load or inside init.
         for loader in [true, false] {
@@ -1255,7 +1257,9 @@ mod tests {
             } else {
                 o.enter_init()
             };
+            assert_eq!(o.view_as(child), OwnerView::Refused, "loader {loader}");
             assert!(forked(o.claim_as(child), 1, 1), "loader {loader}");
+            assert_eq!(o.view_as(parent), OwnerView::Own, "loader {loader}");
             assert!(o.claim_as(parent).is_ok(), "loader {loader}");
             assert_eq!(o.id.load(Ordering::SeqCst), parent);
         }
@@ -1264,7 +1268,9 @@ mod tests {
         let o = Owner::new();
         assert!(o.claim_as(parent).is_ok());
         o.mark_init_done();
+        assert_eq!(o.view_as(child), OwnerView::Refused);
         assert!(forked(o.claim_as(child), 1, 1));
+        assert_eq!(o.view_as(parent), OwnerView::Own);
         assert!(o.claim_as(parent).is_ok());
         assert_eq!(o.id.load(Ordering::SeqCst), parent);
     }
@@ -1332,10 +1338,12 @@ mod tests {
         OWNER.mark_init_done();
         let real = pid();
         with_raw_pid(real as libc::c_long + 1, || {
+            assert_eq!(OWNER.view(), OwnerView::Refused);
             assert!(forked(OWNER.claim(), real, real + 1));
             assert!(s.check().is_ok());
             assert!(is_forked(s.check_cold()));
         });
+        assert_eq!(OWNER.view(), OwnerView::Own);
         assert!(OWNER.claim().is_ok());
     }
 
@@ -1346,6 +1354,7 @@ mod tests {
         }
         force_plain();
         with_raw_pid(-1, || {
+            assert_eq!(OWNER.view(), OwnerView::Refused);
             assert!(forked(OWNER.claim(), 0, 0));
         });
         assert_eq!(OWNER.id.load(Ordering::SeqCst), 0);
@@ -1355,11 +1364,13 @@ mod tests {
         assert_eq!(GUARD.next.load(Ordering::SeqCst), 0);
 
         assert!(OWNER.claim().is_ok());
+        assert_eq!(OWNER.view(), OwnerView::Own);
         let s = Stamp::now();
         let real = pid();
         let made_without_pid = with_raw_pid(-1, || {
             assert!(forked(s.check(), real, 0));
             assert!(forked(s.check_cold(), real, 0));
+            assert_eq!(OWNER.view(), OwnerView::Refused);
             assert!(forked(OWNER.claim(), real, 0));
             assert!(is_forked(Stamp::fresh()));
             let c = Stamp::now();
@@ -1369,6 +1380,7 @@ mod tests {
         assert!(is_forked(made_without_pid.check()));
         OWNER.mark_init_done();
         with_raw_pid(real as libc::c_long + 1, || {
+            assert_eq!(OWNER.view(), OwnerView::Refused);
             assert!(forked(OWNER.claim(), real, real + 1));
             assert!(is_forked(s.check()));
         });
@@ -1382,7 +1394,12 @@ mod tests {
         MAP_DISABLED.store(true, Ordering::SeqCst);
         assert!(GUARD.cell.load(Ordering::SeqCst).is_null());
         with_raw_pid(-1, || {
+            // The mode is not known yet, and a view chooses no cell.
+            assert_eq!(OWNER.view(), OwnerView::Unclaimed);
+            assert!(GUARD.cell.load(Ordering::SeqCst).is_null());
             assert!(forked(OWNER.claim(), 0, 0));
+            // The claim chose plain mode.
+            assert_eq!(OWNER.view(), OwnerView::Refused);
         });
         assert!(ptr::eq(GUARD.cell.load(Ordering::SeqCst), &GUARD.plain));
         assert_eq!(INSTALL_CALLS.load(Ordering::SeqCst), 0);
@@ -1428,6 +1445,7 @@ mod tests {
         OWNER.mark_init_done();
         let real = pid();
         with_raw_pid(-1, || {
+            assert_eq!(OWNER.view(), OwnerView::Own);
             assert!(OWNER.claim().is_ok());
             assert!(s.check().is_ok());
             assert!(s.check_cold().is_ok());
@@ -1436,6 +1454,9 @@ mod tests {
         });
         let child = fork_child(|| {
             with_raw_pid(-1, || {
+                if OWNER.view() != OwnerView::Refused {
+                    return 4;
+                }
                 if !forked(OWNER.claim(), real, 0) {
                     return 1;
                 }
@@ -1799,6 +1820,20 @@ mod tests {
         assert_eq!(o.id.load(Ordering::SeqCst), 0);
     }
 
+    #[test]
+    fn busy_flags_without_an_owner_are_refused_in_a_view() {
+        let o = Owner::new();
+        let _busy = o.enter_init();
+        let me = pid();
+        let v = o.view_with(|| Seen {
+            chosen: None,
+            token: 0,
+            pid: me,
+        });
+        assert_eq!(v, OwnerView::Refused);
+        assert_eq!(o.id.load(Ordering::SeqCst), 0);
+    }
+
     /// A thread of this process makes the first claim between another
     /// thread's start and its owner load: that thread must see itself as the
     /// owner. Reading the token before the owner would refuse it.
@@ -1830,6 +1865,37 @@ mod tests {
             |c, owner| g.finish_with(c, Some(|| 0), (owner >> 32) as u32),
         );
         assert!(is_forked(r), "a sample taken before the owner load");
+    }
+
+    /// The view reads in the order of the claim: a first claim made by
+    /// another thread right before the owner load is seen as this process.
+    #[test]
+    fn view_right_before_the_first_claim() {
+        if rerun_alone("fork::tests::view_right_before_the_first_claim") {
+            return;
+        }
+        set_before_owner_load(Box::new(|| {
+            let c = GUARD.choose_with(map_wiped_page);
+            let t = GUARD.finish_with(c, Some(install_handler), 0);
+            OWNER.id.store(ident_of(pid(), t), Ordering::SeqCst);
+            std::mem::forget(OWNER.enter_init());
+        }));
+        assert_eq!(OWNER.view(), OwnerView::Own);
+
+        let g = leaked_guard();
+        let o: &'static Owner = Box::leak(Box::new(Owner::new()));
+        let early = g.seen();
+        set_before_owner_load(Box::new(move || {
+            let c = g.choose_with(|| None);
+            let t = g.finish_with(c, Some(|| 0), 0);
+            o.id.store(ident_of(pid(), t), Ordering::SeqCst);
+            std::mem::forget(o.enter_init());
+        }));
+        assert_eq!(
+            o.view_with(|| early),
+            OwnerView::Refused,
+            "a sample taken before the owner load"
+        );
     }
 
     #[cfg(all(
@@ -1929,6 +1995,9 @@ mod tests {
     /// The checks of a child of a process that claimed with token 1, then
     /// set `next` to 0xffff_ffff, and completed init.
     fn fresh_process_child_checks(s: Stamp, installs: usize) -> i32 {
+        if OWNER.view() != OwnerView::Refused {
+            return 9;
+        }
         if !is_forked(OWNER.claim()) {
             return 1;
         }
@@ -1949,6 +2018,9 @@ mod tests {
         if c.check().is_err() {
             return 6;
         }
+        if OWNER.view() != OwnerView::Refused {
+            return 10;
+        }
         let me = pid();
         OWNER.id.store(ident_of(me, 1), Ordering::SeqCst);
         if !forked(OWNER.claim(), me, me) {
@@ -1964,7 +2036,10 @@ mod tests {
     fn fresh_process_claim() -> Option<Stamp> {
         assert!(GUARD.cell.load(Ordering::SeqCst).is_null());
         assert_eq!(OWNER.id.load(Ordering::SeqCst), 0);
+        assert_eq!(OWNER.view(), OwnerView::Unclaimed);
+        assert!(GUARD.cell.load(Ordering::SeqCst).is_null());
         let s = OWNER.claim().unwrap();
+        assert_eq!(OWNER.view(), OwnerView::Own);
         if s.by_pid {
             return None;
         }
@@ -1978,6 +2053,7 @@ mod tests {
 
     fn fresh_process_parent_checks(s: Stamp) {
         assert_eq!(GUARD.seen().token, 1);
+        assert_eq!(OWNER.view(), OwnerView::Own);
         assert!(OWNER.claim().is_ok());
         assert!(s.check_cold().is_ok());
     }
