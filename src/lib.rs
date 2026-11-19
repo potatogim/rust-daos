@@ -71,6 +71,9 @@
 //! never initialise; without [`init`] they return [`Error::NotInitialized`].
 //! The crate never finalises DAOS: the runtime stays until the process exits,
 //! and closing a mount, container or pool only returns its handles.
+//! [`init_state`] tells where the process stands (not initialised, inside
+//! [`init`], ready, failed for good, or a refused fork child) without
+//! blocking, loading anything or changing state.
 //!
 //! # Errors
 //!
@@ -105,12 +108,14 @@
 //! connects and operations that call DAOS on inherited handles return
 //! [`Error::Forked`] before they take a lock of the crate, so the child does
 //! not wait for a lock a parent thread held, and dropping inherited handles
-//! calls nothing in DAOS. [`library_info`], [`is_available`] and
-//! [`init_report`] answer in a refused child from the parent's report when
-//! the parent had stored it. The README section Processes lists what is not
-//! covered and how a child is recognised. Start workers with spawn (or fork
-//! then exec) and call [`init`] and connect in each process. Forking before
-//! [`init`] is fine, also after a [`library_info`] probe in the parent.
+//! calls nothing in DAOS. [`init_state`] returns [`InitState::Forked`] in a
+//! refused child; [`library_info`], [`is_available`] and [`init_report`]
+//! answer there from the parent's report when the parent had stored it. The
+//! Processes part of the README lists the answers of these observers, what
+//! is not covered and how a child is recognised. Start workers with spawn
+//! (or fork then exec) and call [`init`] and connect in each process.
+//! Forking before [`init`] is fine, also after a [`library_info`] probe in
+//! the parent.
 //!
 //! # One system per process
 //!
@@ -187,8 +192,8 @@ pub use kv::Kv;
 pub use obj::{Object, ObjectClass, ObjectId, ObjectType};
 pub use pool::Pool;
 pub use runtime::{
-    init, init_report, is_available, library_info, InitOptions, InitReport, LibraryInfo,
-    DEFAULT_LIBDFS, LIBDFS_ENV,
+    init, init_report, init_state, is_available, library_info, InitOptions, InitReport, InitState,
+    LibraryInfo, DEFAULT_LIBDFS, LIBDFS_ENV,
 };
 pub use tx::Tx;
 pub use uuid::Uuid;

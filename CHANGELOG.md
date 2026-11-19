@@ -32,6 +32,14 @@ minor-version change and are listed here.
   that failed. It does not show that the layers above still exist.
   `Error::missing_resource()` names the resource when the DER code itself
   does (`DER_CONT_NONEXIST`).
+- `daos::init_state()` and `InitState` (`NotInitialized`, `Initializing`,
+  `Ready`, `Failed`, `Forked`). The call takes no lock, loads nothing and can
+  be used from any thread, also in a fork child and while another thread is
+  inside `init`. In a fork child of a parent whose `init` completed, the
+  state is `Forked`, `init_report()` returns the parent's report and
+  `library_info()` the parent's library; of a parent whose `init` failed for
+  good, the state is `Forked`, `init_report()` returns `None` and
+  `library_info()` returns `Error::Forked`.
 
 ### Unchanged on purpose
 - `is_not_found`, `is_already_exists`, `is_permission_denied`, `is_busy`,

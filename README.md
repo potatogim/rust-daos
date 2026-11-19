@@ -312,6 +312,15 @@ dedicated process started with spawn.
 `Dfs::connect`, `Pool::connect` and `Container::open` never initialise DAOS;
 without a completed `init` they return `Error::NotInitialized`.
 
+`daos::init_state()` tells where the process stands: `NotInitialized`,
+`Initializing` (another thread is inside `init`), `Ready(report)`, `Failed(e)`
+(`dfs_init` failed for good) or `Forked` (a fork child of a process that had
+initialised, failed for good, or was inside `init` or the library load). It
+takes no lock, loads nothing and stores nothing, so it can be called from any
+thread, also in a fork child and while another thread is inside `init`. The
+mock backends do not go through `init`; a process that only uses them stays
+`NotInitialized`.
+
 The crate never calls `daos_fini` or `dfs_fini`. libdaos keeps a per-thread
 event for blocking calls whose "initialised" flag is thread local, and
 finalisation clears it only on the calling thread; a finalised and
@@ -428,14 +437,27 @@ objects may still hand out keys they had buffered before the fork (a
 `Error::Forked`. A `MemDfs` created in the child is a backend of its own and
 works there.
 
-`library_info()`, `is_available()` and `init_report()` do not call DAOS. In
-a refused child they answer with the parent's data (`Ok`, `true`, `Some`)
-if the parent's `init` had stored its report before the fork, and with
-`Error::Forked`, `false` and `None` otherwise. When they answer from the
-report, `library_info()` and `is_available()` copy that data: in a child
-made with a raw `clone` of a multithreaded process the copy may wait on an
-allocator lock that another thread of the parent held. `init_report()`
-only borrows the report, and the refusal without a report copies nothing.
+`init_state()`, `init_report()`, `library_info()` and `is_available()` do
+not call DAOS. In a refused child they and the entry points answer:
+
+| In a refused child | Parent's `init` had stored its report | Parent's `init` failed for good |
+|---|---|---|
+| `init_state()` | `InitState::Forked` | `InitState::Forked` |
+| `init_report()` | `Some` (the parent's report) | `None` |
+| `library_info()` | `Ok` (the parent's library) | `Err(Error::Forked)` |
+| `is_available()` | `true` | `false` |
+| `init(..)`, `connect` of a pool, container or mount | `Err(Error::Forked)` | `Err(Error::Forked)` |
+
+A child refused because a thread of the parent was inside `init` or the
+library load answers as in the last column only when the parent had not
+stored its report yet at the fork. A parent whose `init` had stored its
+report but had not returned yet gives the answers of the middle column,
+`init_state()` being `Forked` all the same. The parent's stored `dfs_init`
+error is not reported in the child. When they answer from the report,
+`library_info()` and `is_available()` copy that data: in a child made with a
+raw `clone` of a multithreaded process the copy may wait on an allocator lock
+that another thread of the parent held. `init_state()` and `init_report()`
+only borrow the report, and the refusal without a report copies nothing.
 
 How a child is recognised: handles and the process state record the process
 that made them. The crate keeps a token in a private page and asks the

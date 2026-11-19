@@ -973,3 +973,14 @@ fn error_scope_of_connect_steps() {
     assert_eq!(e.class(), ErrorClass::Closed);
     assert_eq!(e.scope(), ErrorScope::Local);
 }
+
+#[test]
+fn init_state_is_untouched_by_mock_backends() {
+    let (_m, dfs) = mount();
+    dfs.write("/state", b"x").unwrap();
+    assert_eq!(dfs.read("/state").unwrap(), b"x");
+    assert!(matches!(
+        daos::init_state(),
+        daos::InitState::NotInitialized
+    ));
+}

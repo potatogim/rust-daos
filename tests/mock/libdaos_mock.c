@@ -53,6 +53,8 @@ struct op_state {
 	unsigned fail_skip;
 	unsigned fail_times;
 	unsigned delay_ms;
+	int      hold;
+	int      held;
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -108,9 +110,21 @@ mock_enter(const char *name, int *rc)
 			injected = 1;
 		}
 	}
+	int hold = s->hold;
+	if (hold)
+		s->held = 1;
 	pthread_mutex_unlock(&lock);
 	if (delay)
 		usleep(delay * 1000);
+	/* Held: wait until the test releases the hold. */
+	while (hold) {
+		usleep(1000);
+		pthread_mutex_lock(&lock);
+		hold = s->hold;
+		if (!hold)
+			s->held = 0;
+		pthread_mutex_unlock(&lock);
+	}
 	return injected;
 }
 
@@ -131,6 +145,25 @@ mock_set_delay(const char *name, unsigned ms)
 	pthread_mutex_lock(&lock);
 	op_get(name)->delay_ms = ms;
 	pthread_mutex_unlock(&lock);
+}
+
+/* Hold the next calls of `name` inside the mock until the hold is lifted. */
+void
+mock_set_hold(const char *name, int on)
+{
+	pthread_mutex_lock(&lock);
+	op_get(name)->hold = on;
+	pthread_mutex_unlock(&lock);
+}
+
+/* 1 while a call of `name` waits in a hold. */
+int
+mock_held(const char *name)
+{
+	pthread_mutex_lock(&lock);
+	int held = op_get(name)->held;
+	pthread_mutex_unlock(&lock);
+	return held;
 }
 
 unsigned long

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{Error, Result};
-use crate::fork::{Stamp, OWNER};
+use crate::fork::{OwnerView, Stamp, OWNER};
 use crate::sys::api::Raw;
 
 /// Environment variable naming libdfs (absolute path or soname).
@@ -314,6 +314,83 @@ pub fn init_report() -> Option<&'static InitReport> {
     RUNTIME.get().map(|rt| &rt.report)
 }
 
+/// Where this process stands with DAOS initialisation, see [`init_state`].
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub enum InitState {
+    /// [`init`] was not called, or its last attempt failed in a way that
+    /// allows another attempt.
+    NotInitialized,
+    /// A thread of this process is inside [`init`] right now.
+    Initializing,
+    /// [`init`] completed; the report is the one [`init`] returned.
+    Ready(&'static InitReport),
+    /// `dfs_init` failed after `daos_init` succeeded. DAOS is unusable for
+    /// the rest of this process; [`init`] returns the same error.
+    Failed(Error),
+    /// This process is a fork child of a process that had initialised DAOS,
+    /// had failed for good, or was inside [`init`] or the library load at the
+    /// moment of the fork. [`init`], `connect` of a pool, container or
+    /// mount, and operations that call DAOS on an inherited handle return
+    /// [`Error::Forked`] (the Processes part of the README lists what is
+    /// not covered). [`init_report`] and [`library_info`] still answer from the
+    /// parent's report when the parent's [`init`] had stored it.
+    ///
+    /// The same answer comes in the original process when its process id
+    /// cannot be read once the crate has fallen back to comparing process
+    /// ids (the kernel cannot clear its token page in children): it cannot
+    /// be shown to own the state either.
+    Forked,
+}
+
+/// Where this process stands with DAOS initialisation.
+///
+/// Never blocks, never loads a library, never calls into DAOS and changes no
+/// state, so asking does not change what a later [`init`] may do. Safe to
+/// call from any thread at any time, also in a fork child and while another
+/// thread is inside [`init`]. The answer is a snapshot: another thread may
+/// change the state right after. Before the crate has chosen how it
+/// recognises a fork child, a process whose pid cannot be read sees
+/// `NotInitialized`, and its [`init`] returns [`Error::Forked`] if the crate
+/// then has to compare pids.
+///
+/// The mock backends (`Dfs::connect_mock` and the others of feature `mock`)
+/// do not go through [`init`], so the state stays `NotInitialized` in a
+/// process that only uses them.
+///
+/// [`init_report`] does not look at the process: it returns the stored
+/// report, so in a fork child it can return a report while the state is
+/// `Forked`.
+///
+/// ```
+/// assert!(matches!(daos::init_state(), daos::InitState::NotInitialized));
+/// ```
+pub fn init_state() -> InitState {
+    if OWNER.view() == OwnerView::Refused {
+        return InitState::Forked;
+    }
+    // Read "is a thread inside init" before the result cells: when nobody
+    // was inside and the cells are empty afterwards, nothing had been
+    // published at the first read. A published result wins over
+    // Initializing.
+    let running = OWNER.init_running();
+    if let Some(rt) = RUNTIME.get() {
+        return if rt.stamp.is_foreign() {
+            InitState::Forked
+        } else {
+            InitState::Ready(&rt.report)
+        };
+    }
+    if let Some(e) = FATAL.get() {
+        return InitState::Failed(e.clone());
+    }
+    if running {
+        InitState::Initializing
+    } else {
+        InitState::NotInitialized
+    }
+}
+
 /// Load libdfs if it is not loaded yet and report what it offers. Never
 /// initialises DAOS.
 ///
@@ -587,8 +664,10 @@ mod tests {
             assert_eq!(fake.dfs_calls.load(Ordering::SeqCst), 0);
             assert!(RUNTIME.get().is_none());
             assert!(init_report().is_none());
+            assert!(matches!(init_state(), InitState::NotInitialized));
         }
         assert!(init_with(&InitOptions::default(), &load).is_ok());
+        assert!(matches!(init_state(), InitState::Ready(_)));
         assert_eq!(loads.load(Ordering::SeqCst), 1);
         let rt = runtime().unwrap();
         assert_ne!(rt.stamp.pid(), 0);
@@ -610,6 +689,9 @@ mod tests {
             if !matches!(OWNER.claim(), Err(Error::Forked { .. })) {
                 return 1;
             }
+            if !matches!(init_state(), InitState::Forked) {
+                return 5;
+            }
             if !matches!(runtime(), Err(Error::Forked { .. })) {
                 return 2;
             }
@@ -630,5 +712,6 @@ mod tests {
         // Unit tests never call init, so the global runtime is absent here.
         assert!(matches!(runtime(), Err(Error::NotInitialized)));
         assert!(init_report().is_none());
+        assert!(matches!(init_state(), InitState::NotInitialized));
     }
 }

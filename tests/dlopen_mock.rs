@@ -5,8 +5,9 @@
 //! libdaos_mock.so.2): symbol lookup through a dependency, absent library and
 //! missing symbol errors, init order (no fini ever), the connect and close
 //! sequence on crate-owned pool and container handles, errno and DER
-//! injection, the registry rules, fork refusal, and the thread sequence of the
-//! "runtime outlives mounts" rule. Each case runs in its own subprocess.
+//! injection, error classes and scopes, the registry rules, fork refusal, the
+//! init state, and the thread sequence of the "runtime outlives mounts" rule.
+//! Each case runs in its own subprocess.
 
 mod common;
 
@@ -607,6 +608,7 @@ fn fork_child_is_refused_and_drop_is_silent() {
         .map(|o| ctl.calls(o))
         .collect();
         let mut ok = true;
+        ok &= matches!(daos::init_state(), daos::InitState::Forked);
         ok &= forked(Dfs::connect("pool", "cont").map(|_| ()));
         ok &= forked(Dfs::connect("pool", "other").map(|_| ()));
         ok &= forked(dfs.metadata("/fk/f").map(|_| ()));
@@ -663,6 +665,7 @@ fn raw_clone_child_is_refused_after_init() {
     let code = raw_clone_and_wait(|| {
         let forked = |r: Result<(), Error>| matches!(r, Err(Error::Forked { .. }));
         let mut ok = true;
+        ok &= matches!(daos::init_state(), daos::InitState::Forked);
         // SAFETY: the child is single-threaded; nothing else reads or writes
         // the environment while init runs.
         ok &= forked(unsafe { daos::init(&InitOptions::new().library_path(&path)) }.map(|_| ()));
@@ -764,6 +767,8 @@ fn equal_pid_parent(write_fd: libc::c_int) -> i32 {
         // SAFETY: getpid has no preconditions.
         if unsafe { libc::syscall(libc::SYS_getpid) } != 1 {
             code = 11;
+        } else if !matches!(daos::init_state(), daos::InitState::Forked) {
+            code = 16;
         } else if !both_one(
             // SAFETY: C is single-threaded; nothing else reads or writes the
             // environment while init runs.
@@ -860,6 +865,7 @@ fn child_refuses_process_state(owner: u32) -> i32 {
             if created_pid == owner && current_pid != owner)
     };
     let mut ok = true;
+    ok &= matches!(daos::init_state(), daos::InitState::Forked);
     ok &= forked(unsafe { daos::init(&InitOptions::default()) }.map(|_| ()));
     ok &= forked(daos::library_info().map(|_| ()));
     ok &= !daos::is_available();
@@ -929,11 +935,17 @@ fn fork_after_probe_child_initialises() {
     std::env::set_var(daos::LIBDFS_ENV, mock_lib(MockVariant::Full));
     assert!(daos::is_available());
     let code = fork_and_wait(|| {
+        if !matches!(daos::init_state(), daos::InitState::NotInitialized) {
+            return 4;
+        }
         if daos::library_info().is_err() {
             return 2;
         }
         if unsafe { daos::init(&InitOptions::default()) }.is_err() {
             return 3;
+        }
+        if !matches!(daos::init_state(), daos::InitState::Ready(_)) {
+            return 5;
         }
         let dfs = Dfs::connect("pool", "cont").unwrap();
         dfs.write("/probe-child", b"1").unwrap();
@@ -956,6 +968,118 @@ fn fork_after_retryable_init_failure_child_initialises() {
         Err(_) => 2,
     });
     assert_eq!(code, 0);
+}
+
+/// The state as seen from the main thread while another thread is inside
+/// `init`, before and after.
+fn init_state_walks_through_init() {
+    use daos::InitState;
+    assert!(matches!(daos::init_state(), InitState::NotInitialized));
+    std::env::set_var(daos::LIBDFS_ENV, mock_lib(MockVariant::Full));
+    daos::library_info().unwrap();
+    assert!(
+        matches!(daos::init_state(), InitState::NotInitialized),
+        "loading is not initialising"
+    );
+    let ctl = MockCtl::open(MockVariant::Full);
+    ctl.set_hold("daos_init", true);
+    // SAFETY: while this thread runs init, the case thread and the query
+    // thread below only read the mock's state and call init_state(), which
+    // touch no environment variable; no other thread exists.
+    let t = thread::spawn(|| unsafe { daos::init(&InitOptions::default()) }.map(|_| ()));
+    // The other thread is inside daos_init and holds the init lock until
+    // the hold is lifted.
+    assert!(
+        wait_for(|| ctl.held("daos_init")),
+        "daos_init never entered"
+    );
+    // The query does not wait for that lock; the time limit only detects a
+    // query that blocks.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let q = thread::spawn(move || tx.send(daos::init_state()).unwrap());
+    let state = rx.recv_timeout(T);
+    ctl.set_hold("daos_init", false);
+    q.join().unwrap();
+    let state = state.expect("init_state waited for the init lock");
+    assert!(matches!(state, InitState::Initializing), "{state:?}");
+    t.join().unwrap().unwrap();
+    match daos::init_state() {
+        InitState::Ready(r) => assert!(std::ptr::eq(r, daos::init_report().unwrap())),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A retryable `daos_init` failure leaves the state at `NotInitialized`.
+fn init_state_after_retryable_failure() {
+    use daos::InitState;
+    std::env::set_var(daos::LIBDFS_ENV, mock_lib(MockVariant::Full));
+    daos::library_info().unwrap();
+    let ctl = MockCtl::open(MockVariant::Full);
+    ctl.set_fail("daos_init", -2034, 0, 1);
+    // SAFETY: the case process runs no other thread, so nothing else
+    // reads or writes the environment while init runs.
+    unsafe { daos::init(&InitOptions::default()) }.unwrap_err();
+    assert!(matches!(daos::init_state(), InitState::NotInitialized));
+    // SAFETY: the case process runs no other thread, so nothing else
+    // reads or writes the environment while init runs.
+    unsafe { daos::init(&InitOptions::default()) }.unwrap();
+    assert!(matches!(daos::init_state(), InitState::Ready(_)));
+}
+
+/// A failed `dfs_init` is `Failed` with the error `init` returned; a fork
+/// child of that process is `Forked` and gets no library information.
+fn init_state_after_fatal_failure() {
+    use daos::InitState;
+    std::env::set_var(daos::LIBDFS_ENV, mock_lib(MockVariant::Full));
+    daos::library_info().unwrap();
+    let ctl = MockCtl::open(MockVariant::Full);
+    ctl.set_fail("dfs_init", libc::EIO, 0, 1);
+    // SAFETY: the case process runs no other thread, so nothing else
+    // reads or writes the environment while init runs.
+    let e = unsafe { daos::init(&InitOptions::default()) }.unwrap_err();
+    for _ in 0..2 {
+        match daos::init_state() {
+            InitState::Failed(f) => assert_eq!(f.to_string(), e.to_string()),
+            other => panic!("{other:?}"),
+        }
+    }
+    let code = fork_and_wait(|| {
+        let start = Instant::now();
+        let mut ok = matches!(daos::init_state(), InitState::Forked);
+        ok &= daos::init_report().is_none();
+        ok &= matches!(daos::library_info(), Err(Error::Forked { .. }));
+        ok &= matches!(
+            // SAFETY: a fork child has one thread; nothing else touches the
+            // environment.
+            unsafe { daos::init(&InitOptions::default()) },
+            Err(Error::Forked { .. })
+        );
+        ok &= start.elapsed() < Duration::from_secs(2);
+        i32::from(!ok)
+    });
+    assert_eq!(code, 0, "child checks failed");
+}
+
+/// In a fork child of an initialised process, the state is `Forked` while
+/// `init_report` and `library_info` keep what the parent had stored.
+fn fork_child_of_a_ready_parent_keeps_observers() {
+    let r = init_mock(MockVariant::Full);
+    let path = r.library.path.clone();
+    let code = fork_and_wait(move || {
+        let start = Instant::now();
+        let mut ok = matches!(daos::init_state(), daos::InitState::Forked);
+        ok &= daos::init_report().is_some_and(|r| r.library.path == path);
+        ok &= daos::library_info().is_ok_and(|i| i.path == path);
+        ok &= matches!(
+            // SAFETY: a fork child has one thread; nothing else touches the
+            // environment.
+            unsafe { daos::init(&InitOptions::new().library_path(mock_lib(MockVariant::Full))) },
+            Err(Error::Forked { .. })
+        );
+        ok &= start.elapsed() < Duration::from_secs(2);
+        i32::from(!ok)
+    });
+    assert_eq!(code, 0, "child checks failed");
 }
 
 fn threads_on_one_file() {
@@ -1302,6 +1426,22 @@ fn main() {
             fork_after_retryable_init_failure_child_initialises,
         ),
         case("threads_on_one_file", threads_on_one_file),
+        case(
+            "init_state_walks_through_init",
+            init_state_walks_through_init,
+        ),
+        case(
+            "init_state_after_retryable_failure",
+            init_state_after_retryable_failure,
+        ),
+        case(
+            "init_state_after_fatal_failure",
+            init_state_after_fatal_failure,
+        ),
+        case(
+            "fork_child_of_a_ready_parent_keeps_observers",
+            fork_child_of_a_ready_parent_keeps_observers,
+        ),
     ];
     let mut cases = Vec::from(cases);
     #[cfg(all(

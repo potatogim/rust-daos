@@ -438,6 +438,21 @@ pub(crate) struct Owner {
 /// The owner of this process.
 pub(crate) static OWNER: Owner = Owner::new();
 
+/// What a claim would answer, found without claiming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerView {
+    /// Nobody claimed the process state yet.
+    Unclaimed,
+    /// This process owns it.
+    Own,
+    /// Another process (the parent) owned it and was idle: a claim would take
+    /// it over.
+    Inheritable,
+    /// Another process owned it and was busy or done: a claim would return
+    /// [`Error::Forked`].
+    Refused,
+}
+
 /// Counts a thread inside a locked step of [`Owner`] until dropped.
 pub(crate) struct Active<'a>(&'a AtomicUsize);
 
@@ -535,6 +550,53 @@ impl Owner {
                 });
             }
         }
+    }
+
+    /// What [`claim`](Owner::claim) would answer, without storing anything
+    /// in the owner. Chooses no cell, installs nothing and arms no token.
+    pub(crate) fn view(&self) -> OwnerView {
+        self.view_with(|| GUARD.seen())
+    }
+
+    /// The reads of [`claim_with`](Owner::claim_with) in the same order,
+    /// without the setup and the compare and exchange.
+    ///
+    /// No cell is chosen here, and before a cell is chosen the mode is
+    /// unknown. A process whose pid cannot be read therefore sees
+    /// `Unclaimed` before the first claim, and that claim returns
+    /// [`Error::Forked`] if it then chooses plain mode.
+    fn view_with(&self, seen: impl Fn() -> Seen) -> OwnerView {
+        loop {
+            let owner = self.load_id();
+            let now = seen();
+            if owner != 0 && is_own(owner, now) {
+                return OwnerView::Own;
+            }
+            if self.busy() {
+                // Same reread as in claim_with: a thread of this process may
+                // have taken the state over and raised a flag since the
+                // first load.
+                if self.id.load(Ordering::SeqCst) != owner {
+                    continue;
+                }
+                return OwnerView::Refused;
+            }
+            // What a claim would do next: plain mode without a pid refuses.
+            if now.pid == 0 && matches!(now.chosen, Some(c) if c.by_pid) {
+                return OwnerView::Refused;
+            }
+            return if owner == 0 {
+                OwnerView::Unclaimed
+            } else {
+                OwnerView::Inheritable
+            };
+        }
+    }
+
+    /// A thread is inside `init` (waiting for the init lock, holding it, or
+    /// on its way out).
+    pub(crate) fn init_running(&self) -> bool {
+        self.init_active.load(Ordering::SeqCst) != 0
     }
 
     fn busy(&self) -> bool {
@@ -942,6 +1004,21 @@ mod tests {
             )
             .map(|_| ())
         }
+
+        /// View as `me`, sampled like `claim_as`: plain mode with the token
+        /// and pid of `me`.
+        fn view_as(&self, me: Ident) -> OwnerView {
+            static CELL: AtomicU64 = AtomicU64::new(0);
+            let chosen = Chosen {
+                cell: &CELL,
+                by_pid: true,
+            };
+            self.view_with(|| Seen {
+                chosen: Some(chosen),
+                token: me >> 32,
+                pid: pid_of(me),
+            })
+        }
     }
 
     fn forked<T>(r: Result<T>, created: u32, current: u32) -> bool {
@@ -1124,6 +1201,37 @@ mod tests {
         assert_eq!(o.id.load(Ordering::SeqCst), id(400));
     }
 
+    #[test]
+    fn owner_view_follows_claim_rules() {
+        let o = Owner::new();
+        assert_eq!(o.view_as(id(100)), OwnerView::Unclaimed);
+        assert_eq!(o.id.load(Ordering::SeqCst), 0, "a view stores nothing");
+        assert!(o.claim_as(id(100)).is_ok());
+        assert_eq!(o.view_as(id(100)), OwnerView::Own);
+        assert_eq!(o.view_as(id(200)), OwnerView::Inheritable);
+        assert_eq!(o.id.load(Ordering::SeqCst), id(100));
+        {
+            let _l = o.enter_loader();
+            assert_eq!(o.view_as(id(200)), OwnerView::Refused);
+            assert_eq!(o.view_as(id(100)), OwnerView::Own);
+        }
+        {
+            let _a = o.enter_init();
+            assert!(o.init_running());
+            assert_eq!(o.view_as(id(200)), OwnerView::Refused);
+        }
+        assert!(!o.init_running());
+        assert_eq!(o.view_as(id(200)), OwnerView::Inheritable);
+        o.mark_init_done();
+        assert_eq!(o.view_as(id(200)), OwnerView::Refused);
+        assert_eq!(o.view_as(id(100)), OwnerView::Own);
+        assert_eq!(
+            o.id.load(Ordering::SeqCst),
+            id(100),
+            "views never change the owner"
+        );
+    }
+
     /// A parent that is PID 1 of its namespace and its first child in a new
     /// PID namespace both see pid 1; only the token tells them apart.
     #[test]
@@ -1181,8 +1289,12 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     let mut refused = 0;
+                    let mut viewed_refused = 0;
                     for o in owners.iter() {
                         barrier.wait();
+                        if o.view_as(child) == OwnerView::Refused {
+                            viewed_refused += 1;
+                        }
                         if o.claim_as(child).is_err() {
                             refused += 1;
                         }
@@ -1190,12 +1302,18 @@ mod tests {
                         // Hold the counter until both threads have claimed.
                         barrier.wait();
                     }
-                    refused
+                    (refused, viewed_refused)
                 })
             })
             .collect();
-        let refused: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
+        let counts: Vec<(usize, usize)> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        let refused: usize = counts.iter().map(|c| c.0).sum();
+        let viewed_refused: usize = counts.iter().map(|c| c.1).sum();
         assert_eq!(refused, 0, "spurious Forked in the owning process");
+        assert_eq!(
+            viewed_refused, 0,
+            "spurious Refused view in the owning process"
+        );
         assert!(owners.iter().all(|o| o.id.load(Ordering::SeqCst) == child));
     }
 

@@ -605,6 +605,22 @@ impl MockCtl {
         unsafe { f(c.as_ptr(), ms) }
     }
 
+    /// Hold the next calls of `op` inside the mock until `set_hold(op, false)`.
+    pub fn set_hold(&self, op: &str, on: bool) {
+        let f: unsafe extern "C" fn(*const libc::c_char, libc::c_int) = self.sym("mock_set_hold");
+        let c = std::ffi::CString::new(op).unwrap();
+        // SAFETY: NUL-terminated name.
+        unsafe { f(c.as_ptr(), libc::c_int::from(on)) }
+    }
+
+    /// True while a call of `op` waits in a hold.
+    pub fn held(&self, op: &str) -> bool {
+        let f: unsafe extern "C" fn(*const libc::c_char) -> libc::c_int = self.sym("mock_held");
+        let c = std::ffi::CString::new(op).unwrap();
+        // SAFETY: NUL-terminated name.
+        unsafe { f(c.as_ptr()) != 0 }
+    }
+
     pub fn live_objects(&self) -> i64 {
         let f: unsafe extern "C" fn() -> i64 = self.sym("mock_live_objects");
         // SAFETY: no arguments.

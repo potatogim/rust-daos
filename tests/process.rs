@@ -17,6 +17,12 @@ fn is_forked<T>(r: Result<T, Error>) -> bool {
     matches!(r, Err(Error::Forked { .. }))
 }
 
+/// A process that used only the in-memory backend never initialised DAOS,
+/// and neither has its child.
+fn not_initialized() -> bool {
+    matches!(daos::init_state(), daos::InitState::NotInitialized)
+}
+
 fn fork_refuses_inherited_handles() {
     let mem = Arc::new(MemDfs::new());
     let dfs = Dfs::connect_mock(mem.clone()).unwrap();
@@ -36,7 +42,7 @@ fn fork_refuses_inherited_handles() {
             "dfs_read",
         ];
         let before: Vec<u64> = ops.iter().map(|o| m.calls(o)).collect();
-        let mut ok = true;
+        let mut ok = not_initialized();
         ok &= is_forked(Dfs::connect_mock(m.clone()));
         ok &= is_forked(dfs.metadata("/f"));
         ok &= is_forked(dfs.create_dir("/d"));
@@ -76,7 +82,9 @@ fn fork_child_with_parent_thread_inside_a_call() {
     let d = dfs.clone();
     let code = fork_and_wait(move || {
         let start = std::time::Instant::now();
-        let ok = is_forked(d.metadata("/f")) && is_forked(d.close(Duration::from_secs(5)));
+        let ok = not_initialized()
+            && is_forked(d.metadata("/f"))
+            && is_forked(d.close(Duration::from_secs(5)));
         drop(d);
         i32::from(!(ok && start.elapsed() < Duration::from_millis(500)))
     });
@@ -90,7 +98,8 @@ fn fork_before_connect_is_fine() {
         let mem = Arc::new(MemDfs::new());
         let dfs = Dfs::connect_mock(mem).unwrap();
         dfs.write("/x", b"1").unwrap();
-        i32::from(dfs.read("/x").unwrap() != b"1")
+        let ok = dfs.read("/x").unwrap() == b"1" && not_initialized();
+        i32::from(!ok)
     });
     assert_eq!(code, 0);
 }
@@ -127,7 +136,7 @@ fn fork_refuses_libdaos_handles() {
             "daos_tx_open",
         ];
         let before: Vec<u64> = ops.iter().map(|o| m.calls(o)).collect();
-        let mut ok = true;
+        let mut ok = not_initialized();
         ok &= is_forked(pool.query());
         ok &= is_forked(c.query());
         ok &= is_forked(c.tx(daos::tx::TxMode::ReadWrite));
@@ -179,7 +188,9 @@ fn fork_child_does_not_hang_on_registry_or_allocator_locks() {
     let hold = mem.hold_registry_lock();
     let code = fork_and_wait(|| {
         let start = std::time::Instant::now();
-        let ok = is_forked(next(&ids)) && is_forked(pool.destroy_container("other", false));
+        let ok = not_initialized()
+            && is_forked(next(&ids))
+            && is_forked(pool.destroy_container("other", false));
         i32::from(!(ok && start.elapsed() < Duration::from_millis(500)))
     });
     drop(hold);
@@ -198,6 +209,9 @@ fn fork_after_mock_use_reaches_the_loader() {
     dfs.write("/x", b"1").unwrap();
     std::env::set_var(daos::LIBDFS_ENV, "/nonexistent/dir/libdfs.so");
     let code = fork_and_wait(|| {
+        if !not_initialized() {
+            return 2;
+        }
         i32::from(!matches!(
             daos::library_info(),
             Err(Error::LibraryNotFound { .. })
@@ -220,6 +234,9 @@ fn dir_with(dfs: &Dfs, dir: &str, n: usize) {
 
 /// The child part of the iterator cases: `Forked` once, then `None`.
 fn refused_once_then_none(iter: &mut daos::ReadDir) -> i32 {
+    if !not_initialized() {
+        return 3;
+    }
     if !matches!(iter.next(), Some(Err(Error::Forked { .. }))) {
         return 1;
     }
@@ -256,7 +273,7 @@ fn raw_clone_child_is_refused_on_every_call() {
     let mut iter = dfs.read_dir("/d").unwrap();
     assert!(matches!(iter.next(), Some(Ok(_))));
     let code = raw_clone_and_wait(|| {
-        let mut ok = true;
+        let mut ok = not_initialized();
         ok &= is_forked(file.size());
         ok &= is_forked(file.read_at(&mut [0u8; 3], 0));
         ok &= is_forked(dfs.metadata("/f"));
@@ -316,8 +333,30 @@ fn fork_child_of_a_failed_iterator_gets_none() {
     mem.fail_next("dfs_iterate", libc::EIO);
     let mut iter = dfs.read_dir("/e").unwrap();
     assert!(iter.next().unwrap().is_err());
-    assert_eq!(fork_and_wait(|| i32::from(iter.next().is_some())), 0);
+    assert_eq!(
+        fork_and_wait(|| i32::from(!not_initialized() || iter.next().is_some())),
+        0
+    );
     assert!(iter.next().is_none());
+}
+
+/// A process that only used the in-memory backend never initialised; neither
+/// has a fork child of it, and asking does not wait.
+fn init_state_without_init_and_in_a_fork_child() {
+    let mem = Arc::new(MemDfs::new());
+    let dfs = Dfs::connect_mock(mem).unwrap();
+    dfs.write("/f", b"x").unwrap();
+    assert!(matches!(
+        daos::init_state(),
+        daos::InitState::NotInitialized
+    ));
+    let code = fork_and_wait(|| {
+        let start = std::time::Instant::now();
+        let ok = matches!(daos::init_state(), daos::InitState::NotInitialized);
+        let quick = start.elapsed() < Duration::from_secs(2);
+        i32::from(!(ok && quick))
+    });
+    assert_eq!(code, 0);
 }
 
 fn main() {
@@ -351,6 +390,10 @@ fn main() {
         case(
             "fork_child_of_a_failed_iterator_gets_none",
             fork_child_of_a_failed_iterator_gets_none,
+        ),
+        case(
+            "init_state_without_init_and_in_a_fork_child",
+            init_state_without_init_and_in_a_fork_child,
         ),
     ];
     #[cfg(all(
