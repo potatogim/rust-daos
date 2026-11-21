@@ -725,10 +725,13 @@ fn manual_evicted_pool_handles() {
     // Children first.
     println!("object close: {:?}", kv.close());
     drop(dfs);
+    println!("open before Container::close: {:?}", daos::stats().open);
     let rc = cont.close(T);
     println!("first Container::close: {rc:?}");
+    println!("open after Container::close: {:?}", daos::stats().open);
     let rp = pool.close(T);
     println!("first Pool::close: {rp:?}");
+    println!("open after Pool::close: {:?}", daos::stats().open);
     assert!(rc.is_ok() && rp.is_ok(), "{rc:?} {rp:?}");
 }
 

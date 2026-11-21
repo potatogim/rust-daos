@@ -52,6 +52,17 @@ pub(crate) struct HelperStats {
 }
 
 impl HelperStats {
+    /// How long the running job runs; `None` while no job runs.
+    pub(crate) fn busy(&self) -> Option<std::time::Duration> {
+        match self.busy_since.load(Ordering::SeqCst) {
+            0 => None,
+            v => {
+                let started = self.base + std::time::Duration::from_nanos(v - 1);
+                Some(Instant::now().saturating_duration_since(started))
+            }
+        }
+    }
+
     fn mark_busy(&self) {
         let n = Instant::now()
             .saturating_duration_since(self.base)

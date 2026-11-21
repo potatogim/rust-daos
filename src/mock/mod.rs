@@ -494,6 +494,11 @@ impl MemDfs {
         crate::shutdown::close_all_on(&self.registry, self.stamp, timeout, true)
     }
 
+    /// [`stats`](crate::stats) for this backend. Takes no lock.
+    pub fn stats(&self) -> crate::Stats {
+        crate::stats::stats_of(&self.registry, self.stamp)
+    }
+
     /// The servers forget every open pool handle and the container handles
     /// opened on them, as after a pool eviction. The local records stay:
     /// afterwards data and query calls with such a handle return

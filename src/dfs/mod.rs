@@ -385,6 +385,8 @@ pub(crate) struct Mount {
     retired: std::sync::atomic::AtomicBool,
     /// The record of the container handle this mount uses.
     pub(crate) native: Arc<Native>,
+    /// The counters of the registry that made this mount.
+    gauges: Arc<crate::stats::Gauges>,
 }
 
 impl Mount {
@@ -433,7 +435,9 @@ impl Mount {
         if self.stamp.check_cold().is_err() {
             return;
         }
-        self.retired.store(true, Ordering::SeqCst);
+        if !self.retired.swap(true, Ordering::SeqCst) {
+            crate::stats::Gauges::up(&self.gauges.retired_mounts);
+        }
         let registry = self.backend.registry();
         let mut inner = registry.lock();
         inner.mounts.retain(|_, w| !w.ptr_eq(&self.view));
@@ -571,6 +575,7 @@ impl Mount {
         if rc == 0 {
             self.native.mounts.fetch_sub(1, Ordering::SeqCst);
             self.native.unmounted.fetch_add(1, Ordering::SeqCst);
+            crate::stats::Gauges::down(&self.gauges.open_mounts);
         }
         if rc != 0 {
             // The dfs_t may still use the container handle: the lease and
@@ -1160,9 +1165,11 @@ fn new_mount(
             generation: crate::conn::next_generation(),
             retired: std::sync::atomic::AtomicBool::new(false),
             native: Arc::clone(&cont.native),
+            gauges: Arc::clone(&cont.gauges),
         }),
     });
     cont.native.mounts.fetch_add(1, Ordering::SeqCst);
+    crate::stats::Gauges::up(&cont.gauges.open_mounts);
     {
         let mut list = cont.mounts.lock().unwrap_or_else(|e| e.into_inner());
         list.push(Arc::clone(&m.core));

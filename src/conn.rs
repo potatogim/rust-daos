@@ -131,6 +131,7 @@ use crate::error::{Error, Result};
 use crate::fork::Stamp;
 use crate::gate::{Check, Deadline, Final, Gate, Gated, Last, Pass};
 use crate::helper::Helper;
+use crate::stats::Gauges;
 use crate::sys::api::{Group, Raw};
 use crate::sys::{self, daos_handle_t};
 use crate::uuid::Uuid;
@@ -402,9 +403,11 @@ impl Drop for Leading<'_> {
 
 /// Lead a new round of `slot` with `lead`, or join the round that runs and
 /// return its result, with the round; a thread that joins leaves `offer`
-/// with the round first. No lock is held while `lead` runs.
+/// with the round first. No lock is held while `lead` runs. A round led is
+/// counted in `gauges`.
 fn run_round(
     slot: &ProbeSlot,
+    gauges: &Gauges,
     offer: Option<(u64, Result<Health>)>,
     lead: impl FnOnce(&Round) -> Result<Health>,
 ) -> (Result<Health>, Arc<Round>) {
@@ -428,6 +431,7 @@ fn run_round(
         crate::gate::testing::run("ProbeJoined", 0, &());
         return (round.wait(), round);
     }
+    gauges.probes.fetch_add(1, Ordering::SeqCst);
     let mut leading = Leading {
         slot,
         round: Arc::clone(&round),
@@ -602,6 +606,8 @@ pub(crate) struct PoolConn {
     /// The probe round of this connection. Dropped only in the process
     /// that made the connection.
     slot: ManuallyDrop<ProbeSlot>,
+    /// The counters of the registry that made this connection.
+    pub(crate) gauges: Arc<Gauges>,
 }
 
 impl PoolConn {
@@ -611,6 +617,7 @@ impl PoolConn {
         sys_name: Option<&str>,
         access: Access,
         stamp: Stamp,
+        gauges: Arc<Gauges>,
     ) -> Result<PoolConn> {
         let c_name = cstring(name, "pool names must not contain NUL")?;
         let c_sys = sys_name
@@ -636,10 +643,12 @@ impl PoolConn {
             return Err(Error::daos_at("daos_pool_connect", rc, name));
         }
         let native = Arc::new(Native::new(name, None, None));
+        Gauges::up(&gauges.open_pools);
         Ok(PoolConn {
             life: Arc::clone(&native.life),
             native,
             slot: ManuallyDrop::new(ProbeSlot::default()),
+            gauges,
             backend,
             poh,
             name: name.to_string(),
@@ -702,6 +711,7 @@ impl PoolConn {
             return Err(Error::daos_at("daos_pool_disconnect", rc, &self.name));
         }
         self.life.store(life::CLOSED, Ordering::SeqCst);
+        Gauges::down(&self.gauges.open_pools);
         Ok(())
     }
 
@@ -735,7 +745,7 @@ impl PoolConn {
     pub(crate) fn probe(this: &Arc<PoolConn>) -> Result<Health> {
         // Before any lock: this may be a fork child.
         this.stamp.check_cold()?;
-        let (result, _) = run_round(&this.slot, None, |_| {
+        let (result, _) = run_round(&this.slot, &this.gauges, None, |_| {
             require(this.backend.as_ref(), Group::PoolCont)?;
             let (rc, seq) = {
                 let _pass = this.enter()?;
@@ -762,6 +772,7 @@ impl PoolConn {
                 }
                 rc if Error::daos("daos_pool_query", rc).is_no_handle() => {
                     PoolConn::retire(this);
+                    this.gauges.probes_gone.fetch_add(1, Ordering::SeqCst);
                     Ok(Health::PoolHandleGone)
                 }
                 rc => Err(Error::daos_at("daos_pool_query", rc, &this.name)),
@@ -777,7 +788,9 @@ impl PoolConn {
         if this.stamp.check_cold().is_err() {
             return;
         }
-        this.native.retire();
+        if this.native.retire() {
+            Gauges::up(&this.gauges.retired_pools);
+        }
         let registry = this.backend.registry();
         let mut inner = registry.lock();
         inner
@@ -1185,6 +1198,8 @@ pub(crate) struct ContConn {
     /// The probe round of this connection. Dropped only in the process
     /// that made the connection.
     slot: ManuallyDrop<ProbeSlot>,
+    /// The counters of the registry that made this connection.
+    pub(crate) gauges: Arc<Gauges>,
 }
 
 impl ContConn {
@@ -1222,7 +1237,10 @@ impl ContConn {
             Some(name),
             Some(Arc::clone(&pool.native)),
         ));
+        let gauges = Arc::clone(&pool.gauges);
+        Gauges::up(&gauges.open_conts);
         Ok(ContConn {
+            gauges,
             #[cfg(all(test, feature = "mock"))]
             _dropped: crate::gate::testing::DropPoint("ContDropReturned"),
             backend,
@@ -1325,7 +1343,7 @@ impl ContConn {
             let generation = this.native.parent.as_ref()?.generation;
             q.probed(generation).map(|found| (generation, found))
         });
-        let (result, round) = run_round(&this.slot, offer, |round| {
+        let (result, round) = run_round(&this.slot, &this.gauges, offer, |round| {
             ContConn::lead_probe(this, req, round)
         });
         if let Some(req) = req {
@@ -1397,6 +1415,7 @@ impl ContConn {
             return Ok(Health::PoolHandleGone);
         }
         ContConn::retire(this);
+        this.gauges.probes_gone.fetch_add(1, Ordering::SeqCst);
         Ok(Health::ContainerHandleGone)
     }
 
@@ -1408,7 +1427,9 @@ impl ContConn {
         if this.stamp.check_cold().is_err() {
             return;
         }
-        this.native.retire();
+        if this.native.retire() {
+            Gauges::up(&this.gauges.retired_conts);
+        }
         let registry = this.backend.registry();
         let mut inner = registry.lock();
         inner
@@ -1475,6 +1496,7 @@ impl ContConn {
             Err(Error::daos_at("daos_cont_close", rc, self.target()))
         } else {
             self.life.store(life::CLOSED, Ordering::SeqCst);
+            Gauges::down(&self.gauges.open_conts);
             Ok(())
         };
         let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -2107,6 +2129,8 @@ pub(crate) struct Registry {
     helper: OnceLock<Helper>,
     inner: Mutex<RegistryInner>,
     pub(crate) changed: Condvar,
+    /// The counters of `crate::stats`.
+    pub(crate) gauges: Arc<Gauges>,
     /// Starts of the helper thread that fail on purpose.
     #[cfg(all(test, feature = "mock"))]
     pub(crate) helper_fails: Arc<AtomicUsize>,
@@ -2150,6 +2174,11 @@ impl Registry {
             )
         });
         (!h.stamp().is_foreign()).then_some(h)
+    }
+
+    /// The helper, if one was made; never makes one and never waits.
+    pub(crate) fn helper_if_made(&self) -> Option<&Helper> {
+        self.helper.get()
     }
 
     /// The helper, if one was made.
@@ -2406,7 +2435,15 @@ impl Registry {
             Link::below_pool,
             || {
                 let stamp = Stamp::fresh()?;
-                PoolConn::connect(backend.clone(), name, sys_name, access, stamp).map(Arc::new)
+                PoolConn::connect(
+                    backend.clone(),
+                    name,
+                    sys_name,
+                    access,
+                    stamp,
+                    Arc::clone(&self.gauges),
+                )
+                .map(Arc::new)
             },
             |r, p| r.record(&p.native, Weakly::Pool(Arc::downgrade(p))),
             |r, p| {

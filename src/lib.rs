@@ -173,6 +173,7 @@ pub mod path;
 pub mod pool;
 mod runtime;
 mod shutdown;
+mod stats;
 mod sys;
 pub mod tx;
 mod uuid;
@@ -205,5 +206,6 @@ pub use runtime::{
     LibraryInfo, MrCacheState, DEFAULT_LIBDFS, LIBDFS_ENV,
 };
 pub use shutdown::{close_all, shutdown, CloseReport, Remaining};
+pub use stats::{stats, OpenCounts, Stats};
 pub use tx::Tx;
 pub use uuid::Uuid;

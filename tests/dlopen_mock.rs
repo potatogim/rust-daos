@@ -1652,6 +1652,24 @@ fn close_all_before_init_and_in_a_child() {
     dfs.write("/parent", b"1").unwrap();
 }
 
+fn stats_before_init_are_zero() {
+    let s = daos::stats();
+    assert_eq!(s.open, daos::OpenCounts::default());
+    assert_eq!(s.retired, daos::OpenCounts::default());
+    assert_eq!((s.probes, s.probes_gone, s.helper_panics), (0, 0, 0));
+    assert!(s.helper_busy.is_none());
+    assert!(matches!(
+        daos::init_state(),
+        daos::InitState::NotInitialized
+    ));
+    init_mock(MockVariant::Full);
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    let s = daos::stats();
+    assert_eq!((s.open.pools, s.open.containers, s.open.mounts), (1, 1, 1));
+    drop(dfs);
+    assert_eq!(daos::stats().open, daos::OpenCounts::default());
+}
+
 fn child_of_a_parent_that_only_loaded_the_library() {
     std::env::set_var(daos::LIBDFS_ENV, mock_lib(MockVariant::Full));
     daos::library_info().unwrap();
@@ -1697,6 +1715,7 @@ fn main() {
             "child_of_a_parent_that_only_loaded_the_library",
             child_of_a_parent_that_only_loaded_the_library,
         ),
+        case("stats_before_init_are_zero", stats_before_init_are_zero),
         case("libdaos_walk_and_close_order", libdaos_walk_and_close_order),
         case("libdaos_lazy_missing_group", libdaos_lazy_missing_group),
         case("libdaos_key2big_rules", libdaos_key2big_rules),

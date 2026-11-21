@@ -77,6 +77,13 @@ minor-version change and are listed here.
   scope `Local`, not transient), also when they began before the call.
   `mock::MemDfs::close_all` and `shutdown` do the same for one in-memory
   backend.
+- `daos::stats()` returns `Stats`: open pool and container handles and DFS
+  mounts (`OpenCounts`, following the native results), own-flag
+  retirements per level, probe rounds led and rounds that found their
+  handle gone, how long the helper thread has run its job, and panics of
+  `close_all` closes. It reads atomics only, takes no lock and claims
+  nothing; all zero before `init`. `mock::MemDfs::stats()` for one
+  in-memory backend.
 - `mock::MemDfs::evict_pool_handles`, `evict_container_handles` and
   `evict_object_handles` (feature `mock`): the servers forget the open
   handles while their local records stay, as after an eviction.

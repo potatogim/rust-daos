@@ -147,6 +147,7 @@ cargo run --example kv -- tank objects
 | `Container::kv`, `Kv::put`, `get`, `get_into`, `remove`, `keys` | Key-value objects (`daos::kv`). |
 | `Container::array_create`, `array_open`, `Array::write_at`, `read_at`, `size`, `punch` | Arrays (`daos::array`). |
 | `Container::tx`, `transaction`, `snapshot_tx`, `Tx::commit` | Transactions (`daos::tx`). |
+| `close_all`, `shutdown`, `stats` | Close every handle, refuse new connects for good, read counters (see "Closing everything"). |
 | `generation`, `is_retired`, `retire` on `Dfs`, `Container`, `Pool`; `probe` on `Dfs`, `Container` | Find a handle the servers forgot and stop sharing it (see "When the servers forget a handle"). |
 
 Paths are absolute inside the container and are given as `&str` (UTF-8);
@@ -424,6 +425,11 @@ starts, which keeps one busy handle from using the whole timeout; it does
 not help against a native call that hangs. A started close of a container
 includes the disconnect of its pool when it held the pool's last reference.
 `Duration::ZERO` closes nothing and only reports.
+
+`daos::stats()` reads counters without a lock: open handles and mounts,
+retirements, probe rounds, and the helper thread (how long its job runs,
+panics of its closes). The fields are separate atomic reads, not one
+snapshot.
 
 The closes run on one helper thread per backend ("daos-helper"), started at
 the first call. When it cannot be started, the call returns at once with
