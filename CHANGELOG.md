@@ -53,6 +53,9 @@ minor-version change and are listed here.
 - `Error::Busy::async_in_flight`: work that was admitted while the handle
   was open and finishes on another thread still holds it. 0 until such work
   exists.
+- `mock::MemDfs::evict_pool_handles`, `evict_container_handles` and
+  `evict_object_handles` (feature `mock`): the servers forget the open
+  handles while their local records stay, as after an eviction.
 
 ### Changed
 - `InitReport::warnings` decides with the number rule of libdaos. A

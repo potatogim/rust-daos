@@ -89,6 +89,8 @@ const DER_TX_RESTART: c_int = 2025;
 
 pub(super) struct TxHandle {
     pub(super) cont: [u8; 16],
+    /// The container handle it was opened with.
+    pub(super) coh: u64,
     pub(super) status: TxStatus,
     pub(super) read_only: bool,
     pub(super) snapshot: Option<u64>,
@@ -148,7 +150,12 @@ fn le_u64(k: &[u8]) -> u64 {
 
 impl DaosInner {
     fn obj_handle(&self, oh: daos_handle_t) -> Result<&ObjHandle, c_int> {
-        self.objs.handles.get(&oh.cookie).ok_or(-DER_NO_HDL)
+        let h = self.objs.handles.get(&oh.cookie).ok_or(-DER_NO_HDL)?;
+        // An object of a container handle the servers forgot.
+        if !self.cont_live(h.coh) {
+            return Err(-DER_NO_HDL);
+        }
+        Ok(h)
     }
 
     /// Check a transaction handle for an object handle; returns
@@ -221,8 +228,17 @@ impl DaosInner {
         o
     }
 
+    /// The container of a handle the servers know.
     pub(super) fn cont_uuid(&self, coh: daos_handle_t) -> Result<[u8; 16], c_int> {
+        if !self.cont_live(coh.cookie) {
+            return Err(-DER_NO_HDL);
+        }
         Ok(self.conts.get(&coh.cookie).ok_or(-DER_NO_HDL)?.container)
+    }
+
+    /// The local record of a container handle exists.
+    pub(super) fn cont_known(&self, coh: daos_handle_t) -> bool {
+        self.conts.contains_key(&coh.cookie)
     }
 
     pub(super) fn obj_open(
@@ -234,6 +250,9 @@ impl DaosInner {
         kind: ObjKind,
         attr: Option<(u64, u64)>,
     ) -> c_int {
+        if !self.cont_live(coh.cookie) {
+            return -DER_NO_HDL;
+        }
         let (cont, cont_ro) = match self.conts.get(&coh.cookie) {
             None => return -DER_NO_HDL,
             Some(c) => (c.container, c.read_only),
@@ -1048,6 +1067,7 @@ impl DaosInner {
             cookie,
             TxHandle {
                 cont,
+                coh: coh.cookie,
                 status: TxStatus::Open,
                 read_only: flags & sys::DAOS_TF_RDONLY != 0 || snapshot.is_some(),
                 snapshot,
@@ -1061,6 +1081,18 @@ impl DaosInner {
     }
 
     pub(super) fn tx_end(&mut self, th: daos_handle_t, op: &str) -> c_int {
+        // An open transaction with staged writes sends them at the commit:
+        // through a container handle the servers forgot that fails, and
+        // nothing is stored. One without writes is committed locally
+        // (dc_tx_commit in 2.8.1), whatever became of the handle.
+        let sends =
+            self.objs.txs.get(&th.cookie).and_then(|t| {
+                (t.status == TxStatus::Open && !t.writes.is_empty()).then_some(t.coh)
+            });
+        if op == "commit" && sends.is_some_and(|c| !self.cont_live(c)) {
+            self.tx_commit_failed(th, -DER_NO_HDL);
+            return -DER_NO_HDL;
+        }
         let t = match self.objs.txs.get_mut(&th.cookie) {
             Some(t) => t,
             None => return -DER_NO_HDL,

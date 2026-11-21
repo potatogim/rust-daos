@@ -78,6 +78,26 @@
 //! dropping the last reference closes it.
 //!
 //! One DAOS system per process: the first successful connect fixes it.
+//!
+//! # Records, generations and retirement
+//!
+//! Every pool and container connection has a record (`Native`) that outlives
+//! it: its generation, its parent's record, the state of the native handle,
+//! and for a container the number of DFS mounts not unmounted and of
+//! unmounts that succeeded. The registry keeps the record of every native
+//! handle that was opened, next to a weak pointer of its connection, until
+//! the handle reads closed; a handle kept open for good stays listed.
+//! Mounts, containers and pools get a generation number at creation, never
+//! reused.
+//!
+//! A retired connection or mount is not handed to new users. It keeps
+//! working as long as its native handle does, and it is closed as before.
+//! Retired is read up the chain: a mount reads retired when it, its
+//! container or its pool was retired. Retiring removes from the reuse maps
+//! only the entry that points at that very value, so a late retire of an
+//! old generation cannot touch its successor. A child made while its parent
+//! was retired is recorded and returned, but not shared; a retired parent
+//! given by the caller gets no new child ([`Error::Closed`]).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -147,6 +167,76 @@ pub(crate) fn require(backend: &dyn Raw, group: Group) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Records
+
+/// The next generation number. Every pool and container connection and
+/// every mount gets one at creation; numbers are never reused.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// A new generation number.
+pub(crate) fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::SeqCst)
+}
+
+/// What is known about one native pool or container handle. Outlives the
+/// connection; shared by it and by the registry.
+#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+pub(crate) struct Native {
+    /// The generation of the connection.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) generation: u64,
+    /// Pool string of the key.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) pool: String,
+    /// Container string of the key; `None` for a pool.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) cont: Option<String>,
+    /// The record of a container's pool.
+    pub(crate) parent: Option<Arc<Native>>,
+    /// Whether the native handle is open, closing, closed, or kept open for
+    /// good (see [`life`]).
+    pub(crate) life: Arc<AtomicU8>,
+    /// Containers: DFS mounts of this handle that are not unmounted.
+    pub(crate) mounts: AtomicUsize,
+    /// Containers: unmounts of this handle that succeeded, ever.
+    pub(crate) unmounted: AtomicU64,
+    /// Set once: the connection is no longer shared.
+    retired: AtomicBool,
+}
+
+impl Native {
+    fn new(pool: &str, cont: Option<&str>, parent: Option<Arc<Native>>) -> Native {
+        Native {
+            generation: next_generation(),
+            pool: pool.to_string(),
+            cont: cont.map(str::to_string),
+            parent,
+            life: Arc::new(AtomicU8::new(life::OPEN)),
+            mounts: AtomicUsize::new(0),
+            unmounted: AtomicU64::new(0),
+            retired: AtomicBool::new(false),
+        }
+    }
+
+    /// Set the own retired flag; true the first time.
+    pub(crate) fn retire(&self) -> bool {
+        !self.retired.swap(true, Ordering::SeqCst)
+    }
+
+    /// The own retired flag or the parent's.
+    pub(crate) fn chain_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+            || self.parent.as_ref().is_some_and(|p| p.chain_retired())
+    }
+
+    /// The native handle is closed.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.life.load(Ordering::SeqCst) == life::CLOSED
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Pool connection
 
 /// One pool handle. Disconnected when the last `Arc` goes (quietly), or by
@@ -164,6 +254,11 @@ pub(crate) struct PoolConn {
     pub(crate) conts: AtomicUsize,
     /// Set once the handle was disconnected (or must not be touched).
     done: AtomicBool,
+    /// The record of the native handle.
+    pub(crate) native: Arc<Native>,
+    /// Whether the native handle is open, closing, closed, or kept open for
+    /// good: the same value as `native.life`.
+    pub(crate) life: Arc<AtomicU8>,
 }
 
 impl PoolConn {
@@ -197,7 +292,10 @@ impl PoolConn {
         if rc != 0 {
             return Err(Error::daos_at("daos_pool_connect", rc, name));
         }
+        let native = Arc::new(Native::new(name, None, None));
         Ok(PoolConn {
+            life: Arc::clone(&native.life),
+            native,
             backend,
             poh,
             name: name.to_string(),
@@ -234,6 +332,7 @@ impl PoolConn {
         if self.done.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        self.life.store(life::CLOSING, Ordering::SeqCst);
         // SAFETY: a handle from daos_pool_connect, disconnected once (guarded
         // by `done`); every container of this pool released its lease first.
         let rc = unsafe {
@@ -241,9 +340,42 @@ impl PoolConn {
                 .daos_pool_disconnect(self.poh, std::ptr::null_mut())
         };
         if rc != 0 {
+            // The handle may still be open in libdaos.
+            self.life.store(life::KEPT, Ordering::SeqCst);
             return Err(Error::daos_at("daos_pool_disconnect", rc, &self.name));
         }
+        self.life.store(life::CLOSED, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Mark the handle as left open for good, unless it was disconnected.
+    fn keep(&self) {
+        self.done.store(true, Ordering::SeqCst);
+        let _ =
+            self.life
+                .compare_exchange(life::OPEN, life::KEPT, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// Whether the registry may hand this connection to a new user: usable,
+    /// and its record not retired.
+    fn reusable(&self) -> Result<bool> {
+        Ok(self.usable()? && !self.native.chain_retired())
+    }
+
+    /// Stop sharing this connection: set its own retired flag and remove
+    /// the registry entry that points at this very connection. Nothing is
+    /// closed. In a process that cannot be shown to own it, nothing is done.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) fn retire(this: &Arc<PoolConn>) {
+        if this.stamp.check_cold().is_err() {
+            return;
+        }
+        this.native.retire();
+        let registry = this.backend.registry();
+        let mut inner = registry.lock();
+        inner
+            .pools
+            .retain(|_, w| !std::ptr::eq(w.as_ptr(), Arc::as_ptr(this)));
     }
 
     /// Explicit close: wait up to `timeout` until no operation runs and no
@@ -279,7 +411,7 @@ impl PoolConn {
         #[cfg(test)]
         crate::fork::testing::fault_point("pool_release");
         if let Err(e) = p.stamp.check_cold() {
-            p.done.store(true, Ordering::SeqCst);
+            p.keep();
             return Err(e);
         }
         p.disconnect()
@@ -295,7 +427,10 @@ impl Gated for PoolConn {
 impl Drop for PoolConn {
     fn drop(&mut self) {
         if self.stamp.is_foreign() {
-            return; // fork child: leak, never call libdaos
+            // Fork child, or an owner that cannot be confirmed: leak, never
+            // call libdaos, and record that the handle stays open.
+            self.keep();
+            return;
         }
         let _ = self.disconnect();
     }
@@ -468,6 +603,12 @@ pub(crate) struct ContConn {
     /// The first native transaction of this container that was not closed
     /// (0: none). Set once.
     pub(crate) tx_fault: AtomicU64,
+    /// The record of the native handle; its `life` is the same `Arc` as
+    /// `life` above.
+    pub(crate) native: Arc<Native>,
+    /// The pool connection this container was opened on, compared by
+    /// address under the registry lock.
+    pub(crate) made_on: Weak<PoolConn>,
 }
 
 impl ContConn {
@@ -500,6 +641,11 @@ impl ContConn {
             }
             pool.conts.fetch_add(1, Ordering::SeqCst);
         }
+        let native = Arc::new(Native::new(
+            &pool.name,
+            Some(name),
+            Some(Arc::clone(&pool.native)),
+        ));
         Ok(ContConn {
             #[cfg(all(test, feature = "mock"))]
             _dropped: crate::gate::testing::DropPoint("ContDropReturned"),
@@ -516,8 +662,10 @@ impl ContConn {
             transactions: AtomicUsize::new(0),
             poh: pool.poh,
             pool_name: pool.name.clone(),
+            made_on: Arc::downgrade(&pool),
             pool: Mutex::new(Some(pool)),
-            life: Arc::new(AtomicU8::new(life::OPEN)),
+            life: Arc::clone(&native.life),
+            native,
             tx_fault: AtomicU64::new(0),
         })
     }
@@ -557,6 +705,29 @@ impl ContConn {
     pub(crate) fn enter(&self) -> Result<Pass<'_>> {
         self.stamp.check()?;
         self.gate.enter(false)
+    }
+
+    /// Whether the registry may hand this connection to a new user: usable,
+    /// and no record of its chain retired.
+    fn reusable(&self) -> Result<bool> {
+        Ok(self.usable()? && !self.native.chain_retired())
+    }
+
+    /// Stop sharing this connection: set its own retired flag and remove
+    /// the registry entry that points at this very connection. Nothing is
+    /// closed; the mounts of it read retired through it. In a process that
+    /// cannot be shown to own it, nothing is done.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) fn retire(this: &Arc<ContConn>) {
+        if this.stamp.check_cold().is_err() {
+            return;
+        }
+        this.native.retire();
+        let registry = this.backend.registry();
+        let mut inner = registry.lock();
+        inner
+            .conts
+            .retain(|_, w| !std::ptr::eq(w.as_ptr(), Arc::as_ptr(this)));
     }
 
     /// Record the first native transaction of this connection that was not
@@ -936,6 +1107,21 @@ pub(crate) enum Key {
     Mount(String, String, Access),
 }
 
+/// A connection of the registry's list of native handles.
+#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+pub(crate) enum Weakly {
+    Pool(Weak<PoolConn>),
+    Cont(Weak<ContConn>),
+}
+
+/// One native handle made through the registry: its record, and the
+/// connection while it lives.
+pub(crate) struct Entry {
+    pub(crate) native: Arc<Native>,
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) conn: Weakly,
+}
+
 /// Registry state. Entries are weak: the registry never keeps a connection
 /// alive.
 #[derive(Default)]
@@ -953,6 +1139,10 @@ pub(crate) struct RegistryInner {
     /// `ContConn::life`). Entries that read closed are dropped when a
     /// connection is stored.
     open_conts: Vec<(String, String, Arc<AtomicU8>)>,
+    /// Every pool and container handle made through this registry whose
+    /// native open succeeded, with its record. Pruned at every push: an
+    /// entry whose handle is closed goes; one kept open for good stays.
+    pub(crate) entries: Vec<Entry>,
 }
 
 impl RegistryInner {
@@ -977,6 +1167,16 @@ impl RegistryInner {
             Some((_, n)) => *n += 1,
             None => self.pending_system = Some((sys_key.to_string(), 1)),
         }
+    }
+
+    /// Record a native handle that was opened.
+    fn record(&mut self, native: &Arc<Native>, conn: Weakly) {
+        self.entries
+            .retain(|e| e.native.life.load(Ordering::SeqCst) != life::CLOSED);
+        self.entries.push(Entry {
+            native: Arc::clone(native),
+            conn,
+        });
     }
 
     fn unreserve(&mut self, key: &Key) {
@@ -1105,11 +1305,14 @@ impl Registry {
     }
 
     /// Return the live entry for `key` (found with `lookup`) or create it with
-    /// `create` without holding the lock, then record it with `store`.
+    /// `create` without holding the lock, then record the new value with
+    /// `record` and publish it with `store`, both under the lock. `store`
+    /// skips the publication of a value whose chain of records is retired.
     ///
     /// An error of `lookup` (a cached entry whose process check fails) is
     /// returned before anything is reserved: such an entry is neither used
     /// nor replaced by a second connection.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn acquire<T>(
         &self,
         key: Key,
@@ -1117,6 +1320,7 @@ impl Registry {
         lookup: impl Fn(&RegistryInner) -> Option<Arc<T>>,
         usable: impl Fn(&T) -> Result<bool>,
         create: impl FnOnce() -> Result<Arc<T>>,
+        record: impl FnOnce(&mut RegistryInner, &Arc<T>),
         store: impl FnOnce(&mut RegistryInner, &Arc<T>),
     ) -> Result<Arc<T>> {
         // Entries found but not used: dropped only after the lock is
@@ -1171,6 +1375,7 @@ impl Registry {
         inner.unreserve(&key);
         if let Ok(v) = &result {
             inner.system.get_or_insert_with(|| sys_key.to_string());
+            record(&mut inner, v);
             store(&mut inner, v);
         }
         drop(inner);
@@ -1234,12 +1439,16 @@ impl Registry {
             Key::Pool(name.to_string(), access),
             &sys_key,
             |r| r.pools.get(&map_key).and_then(Weak::upgrade),
-            PoolConn::usable,
+            PoolConn::reusable,
             || {
                 let stamp = Stamp::fresh()?;
                 PoolConn::connect(backend.clone(), name, sys_name, access, stamp).map(Arc::new)
             },
+            |r, p| r.record(&p.native, Weakly::Pool(Arc::downgrade(p))),
             |r, p| {
+                if p.native.chain_retired() {
+                    return;
+                }
                 r.pools.retain(|_, w| w.strong_count() > 0);
                 r.pools.insert(map_key.clone(), Arc::downgrade(p));
             },
@@ -1262,9 +1471,16 @@ impl Registry {
 
     /// The shared container connection for `cont` on an existing pool
     /// connection (whose name and access mode make the key).
+    ///
+    /// A pool whose record is retired gets no new container
+    /// ([`Error::Closed`]). A cached container is shared only when it was
+    /// made on this very pool connection.
     pub(crate) fn container_on(&self, pool: &Arc<PoolConn>, cont: &str) -> Result<Arc<ContConn>> {
         if cont.is_empty() {
             return Err(Error::InvalidArgument("container is empty"));
+        }
+        if pool.native.chain_retired() {
+            return Err(Error::Closed);
         }
         let sys_key = system_key(pool.sys_name.as_deref());
         let map_key = (pool.name.clone(), cont.to_string(), pool.access);
@@ -1272,18 +1488,24 @@ impl Registry {
             Key::Cont(pool.name.clone(), cont.to_string(), pool.access),
             &sys_key,
             |r| r.conts.get(&map_key).and_then(Weak::upgrade),
-            ContConn::usable,
+            |c| Ok(c.reusable()? && std::ptr::eq(c.made_on.as_ptr(), Arc::as_ptr(pool))),
             || {
                 let stamp = Stamp::fresh()?;
                 ContConn::open(pool.clone(), cont, stamp).map(Arc::new)
             },
             |r, c| {
-                r.conts.retain(|_, w| w.strong_count() > 0);
-                r.conts.insert(map_key.clone(), Arc::downgrade(c));
+                r.record(&c.native, Weakly::Cont(Arc::downgrade(c)));
                 r.open_conts
                     .retain(|e| e.2.load(Ordering::SeqCst) != life::CLOSED);
                 r.open_conts
                     .push((c.pool_name.clone(), c.name.clone(), Arc::clone(&c.life)));
+            },
+            |r, c| {
+                if c.native.chain_retired() {
+                    return;
+                }
+                r.conts.retain(|_, w| w.strong_count() > 0);
+                r.conts.insert(map_key.clone(), Arc::downgrade(c));
             },
         )
     }
@@ -3094,5 +3316,295 @@ mod close_tests {
             other => panic!("{other:?}"),
         }
         worker.join().unwrap();
+    }
+}
+
+/// Generations, records and retirement, through the crate-private calls.
+#[cfg(all(test, feature = "mock"))]
+mod registry_tests {
+    use super::support::*;
+    use super::*;
+    use crate::cont::{Container, ContainerOptions};
+    use crate::mock::MemDfs;
+    use crate::pool::PoolOptions;
+    use crate::{Dfs, Pool};
+
+    const T1: Duration = Duration::from_secs(1);
+
+    fn pool_of(mem: &Arc<MemDfs>) -> Pool {
+        Pool::connect_mock(mem.clone(), &PoolOptions::new("mock")).unwrap()
+    }
+
+    fn gen_pool(p: &Pool) -> u64 {
+        p.conn.native.generation
+    }
+
+    fn gen_cont(c: &Container) -> u64 {
+        c.conn.native.generation
+    }
+
+    fn gen_mount(d: &Dfs) -> u64 {
+        core(d).generation
+    }
+
+    fn retired_mount(d: &Dfs) -> bool {
+        core(d).chain_retired()
+    }
+
+    fn retired_cont(c: &Container) -> bool {
+        c.conn.native.chain_retired()
+    }
+
+    fn retired_pool(p: &Pool) -> bool {
+        p.conn.native.chain_retired()
+    }
+
+    #[test]
+    fn generations_are_distinct_and_stable() {
+        let f = fixture();
+        let d = f.mount();
+        let pool = f.cont.pool().unwrap();
+        let (p, c, m) = (gen_pool(&pool), gen_cont(&f.cont), gen_mount(&d));
+        assert!(p != c && c != m && p != m, "{p} {c} {m}");
+        assert_eq!(gen_pool(&pool.clone()), p);
+        assert_eq!(gen_cont(&f.cont.clone()), c);
+        assert_eq!(gen_mount(&d.clone()), m);
+        assert_eq!(gen_pool(&pool_of(&f.mem)), p);
+        let again =
+            Container::open_mock(f.mem.clone(), &ContainerOptions::new("mock", "mock")).unwrap();
+        assert_eq!(gen_cont(&again), c);
+        assert_eq!(gen_mount(&Dfs::connect_mock(f.mem.clone()).unwrap()), m);
+        assert_eq!(gen_mount(&f.mount()), m);
+    }
+
+    #[test]
+    fn retired_mount_is_not_reused_and_keeps_working() {
+        let f = fixture();
+        let d1 = f.mount();
+        core(&d1).retire();
+        assert!(retired_mount(&d1));
+        d1.write("/a", b"1").unwrap();
+        assert_eq!(d1.read("/a").unwrap(), b"1");
+        let d2 = f.mount();
+        assert_ne!(gen_mount(&d2), gen_mount(&d1));
+        assert!(!retired_mount(&d2));
+        assert!(!retired_cont(&f.cont));
+        assert!(!retired_pool(&f.cont.pool().unwrap()));
+        assert_eq!(f.calls("dfs_mount"), 2);
+        assert_eq!(d2.read("/a").unwrap(), b"1");
+    }
+
+    #[test]
+    fn retiring_a_container_covers_its_mounts_only() {
+        testing_clear();
+        let mem = Arc::new(MemDfs::new());
+        let pool = pool_of(&mem);
+        let a = pool.open_container("a").unwrap();
+        let b = pool.open_container("b").unwrap();
+        let (ma, mb) = (a.mount_dfs().unwrap(), b.mount_dfs().unwrap());
+        ContConn::retire(&a.conn);
+        assert!(retired_cont(&a) && retired_mount(&ma));
+        assert!(!retired_cont(&b) && !retired_mount(&mb) && !retired_pool(&pool));
+        let a2 = pool.open_container("a").unwrap();
+        assert_ne!(gen_cont(&a2), gen_cont(&a));
+        assert_eq!(
+            a2.conn.native.parent.as_ref().unwrap().generation,
+            gen_pool(&pool)
+        );
+        let mounts = mem.calls("dfs_mount");
+        assert!(matches!(a.mount_dfs(), Err(Error::Closed)));
+        assert_eq!(mem.calls("dfs_mount"), mounts);
+        // The retired container and its mount still work.
+        ma.write("/x", b"2").unwrap();
+        assert_eq!(mb.read("/x").unwrap(), b"2");
+        a.query().unwrap();
+    }
+
+    #[test]
+    fn retiring_a_pool_covers_everything_below() {
+        testing_clear();
+        let mem = Arc::new(MemDfs::new());
+        let pool = pool_of(&mem);
+        let a = pool.open_container("a").unwrap();
+        let b = pool.open_container("b").unwrap();
+        let (ma, mb) = (a.mount_dfs().unwrap(), b.mount_dfs().unwrap());
+        PoolConn::retire(&pool.conn);
+        for r in [
+            retired_pool(&pool),
+            retired_cont(&a),
+            retired_cont(&b),
+            retired_mount(&ma),
+            retired_mount(&mb),
+        ] {
+            assert!(r);
+        }
+        let p2 = pool_of(&mem);
+        assert_ne!(gen_pool(&p2), gen_pool(&pool));
+        assert!(!retired_pool(&p2));
+        let opens = mem.calls("daos_cont_open2");
+        assert!(matches!(pool.open_container("a"), Err(Error::Closed)));
+        assert!(matches!(pool.open_container("c"), Err(Error::Closed)));
+        assert_eq!(mem.calls("daos_cont_open2"), opens);
+        pool.query().unwrap();
+        let a2 = p2.open_container("a").unwrap();
+        assert_ne!(gen_cont(&a2), gen_cont(&a));
+    }
+
+    #[test]
+    fn repeated_retire_of_an_old_mount_leaves_the_new_one() {
+        let f = fixture();
+        let d1 = f.mount();
+        core(&d1).retire();
+        let d2 = f.mount();
+        core(&d1).retire();
+        let d3 = f.mount();
+        assert!(Arc::ptr_eq(&d3.mount, &d2.mount));
+        assert!(!retired_mount(&d2));
+        assert_eq!(f.calls("dfs_mount"), 2);
+    }
+
+    #[test]
+    fn repeated_retire_of_an_old_parent_leaves_its_successor() {
+        let f = fixture();
+        let opts = ContainerOptions::new("mock", "mock");
+        let c1 = f.cont.clone();
+        ContConn::retire(&c1.conn);
+        let c2 = Container::open_mock(f.mem.clone(), &opts).unwrap();
+        assert!(!Arc::ptr_eq(&c1.conn, &c2.conn));
+        let m2 = c2.mount_dfs().unwrap();
+        ContConn::retire(&c1.conn);
+        let again = Container::open_mock(f.mem.clone(), &opts).unwrap();
+        assert!(Arc::ptr_eq(&again.conn, &c2.conn));
+        assert!(Arc::ptr_eq(&c2.mount_dfs().unwrap().mount, &m2.mount));
+        assert!(!retired_cont(&c2));
+        assert!(!retired_mount(&m2));
+    }
+
+    #[test]
+    fn container_is_reused_only_on_its_own_pool() {
+        testing_clear();
+        let mem = Arc::new(MemDfs::new());
+        mem.ensure_init().unwrap();
+        let backend: Arc<dyn Raw> = mem.clone();
+        let registry = backend.registry();
+        let p1 = registry
+            .pool(&backend, "p", None, Access::ReadWrite)
+            .unwrap();
+        let c = registry.container_on(&p1, "c").unwrap();
+        // A second usable pool connection of the key, made by hand.
+        registry.lock().pools.clear();
+        let p2 = registry
+            .pool(&backend, "p", None, Access::ReadWrite)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&p1, &p2));
+        assert!(registry
+            .lock()
+            .conts
+            .values()
+            .any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&c))));
+        std::thread::scope(|s| {
+            // Another thread holds the pool lease mutex of C.
+            let (held_tx, held_rx) = signal();
+            let (go_tx, go_rx) = signal();
+            let lease = &c.pool;
+            s.spawn(move || {
+                let g = lease.lock().unwrap();
+                held_tx.send(()).unwrap();
+                wait(&go_rx);
+                drop(g);
+            });
+            wait(&held_rx);
+            let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+            let (reg, p2c) = (registry, p2.clone());
+            s.spawn(move || done_tx.send(reg.container_on(&p2c, "c")).unwrap());
+            let c2 = done_rx
+                .recv_timeout(LIMIT)
+                .expect("the lookup waited for the lease mutex")
+                .unwrap();
+            go_tx.send(()).unwrap();
+            assert!(!Arc::ptr_eq(&c2, &c));
+            assert_ne!(c2.native.generation, c.native.generation);
+            assert!(std::ptr::eq(c2.made_on.as_ptr(), Arc::as_ptr(&p2)));
+        });
+    }
+
+    #[test]
+    fn child_made_under_a_parent_retired_meanwhile() {
+        // A mount made while its container is retired.
+        let f = fixture();
+        let pause = f.mem.pause_next("dfs_mount");
+        let cont = f.cont.clone();
+        let t = std::thread::spawn(move || cont.mount_dfs());
+        assert!(pause.wait_entered(LIMIT));
+        ContConn::retire(f.conn());
+        pause.release();
+        let d = t.join().unwrap().unwrap();
+        assert!(retired_mount(&d));
+        let view = Arc::downgrade(&d.mount);
+        assert!(f
+            .mem
+            .registry()
+            .lock()
+            .mounts
+            .values()
+            .all(|w| !w.ptr_eq(&view)));
+        assert_eq!(f.conn().native.mounts.load(Ordering::SeqCst), 1);
+        d.write("/m", b"3").unwrap();
+        drop(d);
+        assert_eq!(f.conn().native.mounts.load(Ordering::SeqCst), 0);
+        assert_eq!(f.conn().native.unmounted.load(Ordering::SeqCst), 1);
+
+        // A container opened while its pool is retired.
+        testing_clear();
+        let mem = Arc::new(MemDfs::new());
+        let pool = pool_of(&mem);
+        let pause = mem.pause_next("daos_cont_open2");
+        let p = pool.clone();
+        let t = std::thread::spawn(move || p.open_container("x"));
+        assert!(pause.wait_entered(LIMIT));
+        PoolConn::retire(&pool.conn);
+        pause.release();
+        let x = t.join().unwrap().unwrap();
+        assert!(retired_cont(&x));
+        {
+            let inner = mem.registry().lock();
+            assert!(inner.entries.iter().any(|e| match &e.conn {
+                Weakly::Cont(w) => {
+                    std::ptr::eq(w.as_ptr(), Arc::as_ptr(&x.conn))
+                        && Arc::ptr_eq(&e.native, &x.conn.native)
+                        && e.native.cont.as_deref() == Some("x")
+                        && e.native.pool == "mock"
+                }
+                Weakly::Pool(_) => false,
+            }));
+            assert!(inner.entries.iter().any(|e| match &e.conn {
+                Weakly::Pool(w) => std::ptr::eq(w.as_ptr(), Arc::as_ptr(&pool.conn)),
+                Weakly::Cont(_) => false,
+            }));
+            assert!(inner
+                .open_conts
+                .iter()
+                .any(|(_, c, l)| c == "x" && Arc::ptr_eq(l, &x.conn.life)));
+            assert!(inner
+                .conts
+                .values()
+                .all(|w| !std::ptr::eq(w.as_ptr(), Arc::as_ptr(&x.conn))));
+        }
+        // The old views go; the new container keeps its handle open.
+        assert!(matches!(pool.close(T1), Err(Error::Busy { .. })));
+        drop(pool);
+        let p2 = pool_of(&mem);
+        assert!(matches!(
+            p2.destroy_container("x", true),
+            Err(Error::Busy { .. })
+        ));
+        assert_eq!(mem.calls("daos_cont_destroy2"), 0);
+        x.close(T1).unwrap();
+        assert!(x.conn.native.is_closed());
+        p2.destroy_container("x", true).unwrap();
+    }
+
+    fn testing_clear() {
+        crate::gate::testing::clear();
     }
 }

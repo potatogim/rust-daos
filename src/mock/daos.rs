@@ -33,6 +33,8 @@ pub(super) const POOL_UUID: [u8; 16] = [
 pub(super) struct MemPool {
     pub(super) read_only: bool,
     pub(super) conts: usize,
+    /// The servers forgot this handle; the local record remains.
+    pub(super) evicted: bool,
 }
 
 pub(super) struct MemContHandle {
@@ -41,6 +43,8 @@ pub(super) struct MemContHandle {
     pub(super) read_only: bool,
     /// Mounts and objects using this handle.
     pub(super) users: usize,
+    /// The servers forgot this handle; the local record remains.
+    pub(super) evicted: bool,
 }
 
 pub(super) struct MemContainer {
@@ -112,7 +116,22 @@ impl DaosInner {
         Ok(self.containers.len() - 1)
     }
 
+    /// The servers know pool handle `cookie`.
+    pub(super) fn pool_live(&self, cookie: u64) -> bool {
+        self.pools.get(&cookie).is_some_and(|p| !p.evicted)
+    }
+
+    /// The servers know container handle `cookie` and its pool handle.
+    pub(super) fn cont_live(&self, cookie: u64) -> bool {
+        self.conts
+            .get(&cookie)
+            .is_some_and(|h| !h.evicted && self.pool_live(h.pool))
+    }
+
     pub(super) fn container_of(&mut self, coh: daos_handle_t) -> Result<&mut MemContainer, c_int> {
+        if !self.cont_live(coh.cookie) {
+            return Err(-DER_NO_HDL);
+        }
         let uuid = self.conts.get(&coh.cookie).ok_or(-DER_NO_HDL)?.container;
         self.containers
             .iter_mut()
@@ -193,6 +212,7 @@ impl Daos {
             MemPool {
                 read_only: flags & sys::DAOS_PC_RW == 0,
                 conts: 0,
+                evicted: false,
             },
         );
         // SAFETY: out-pointers from the caller.
@@ -232,8 +252,8 @@ impl Daos {
         };
         let mut d = self.lock();
         let pool_ro = match d.pools.get(&poh.cookie) {
-            None => return -DER_NO_HDL,
-            Some(p) => p.read_only,
+            Some(p) if !p.evicted => p.read_only,
+            _ => return -DER_NO_HDL,
         };
         if pool_ro && flags & sys::DAOS_COO_RW != 0 {
             return -DER_NO_PERM;
@@ -252,6 +272,7 @@ impl Daos {
                 container: uuid,
                 read_only: flags & sys::DAOS_COO_RW == 0,
                 users: 0,
+                evicted: false,
             },
         );
         d.pools.get_mut(&poh.cookie).expect("checked above").conts += 1;
@@ -295,6 +316,11 @@ impl Daos {
             None => return Err(-DER_NO_HDL),
             Some(c) => (c.pool, c.container, c.read_only),
         };
+        // A new user needs a handle the servers know; giving one back works
+        // on the local record.
+        if delta >= 0 && !d.cont_live(coh.cookie) {
+            return Err(-DER_NO_HDL);
+        }
         if let Some(poh) = poh {
             if pool != poh.cookie || !d.pools.contains_key(&poh.cookie) {
                 return Err(-DER_NO_HDL);
@@ -324,6 +350,7 @@ impl Daos {
         let mut d = self.lock();
         match d.pools.get(&poh.cookie) {
             None => return -DER_NO_HDL,
+            Some(p) if p.evicted => return -DER_NO_HDL,
             Some(p) if p.read_only => return -DER_NO_PERM,
             Some(_) => {}
         }
@@ -400,7 +427,7 @@ impl Daos {
             None => return -DER_INVAL,
         };
         let mut d = self.lock();
-        if !d.pools.contains_key(&poh.cookie) {
+        if !d.pool_live(poh.cookie) {
             return -DER_NO_HDL;
         }
         let i = match d.find(name) {
@@ -587,6 +614,35 @@ impl Daos {
         0
     }
 
+    /// The servers forget every open pool handle, and with it the container
+    /// handles opened on it. The local records stay.
+    pub(super) fn evict_pools(&self) {
+        for p in self.lock().pools.values_mut() {
+            p.evicted = true;
+        }
+    }
+
+    /// The servers forget every open container handle. The local records
+    /// stay.
+    pub(super) fn evict_conts(&self) {
+        for h in self.lock().conts.values_mut() {
+            h.evicted = true;
+        }
+    }
+
+    /// The local record of every open object, KV and array handle goes, as
+    /// if it was closed behind the caller; the user count of its container
+    /// handle goes down once per handle.
+    pub(super) fn evict_objects(&self) {
+        let mut d = self.lock();
+        let gone: Vec<u64> = d.objs.handles.drain().map(|(_, h)| h.coh).collect();
+        for coh in gone {
+            if let Some(c) = d.conts.get_mut(&coh) {
+                c.users = c.users.saturating_sub(1);
+            }
+        }
+    }
+
     pub(super) unsafe fn list_cont(
         &self,
         poh: daos_handle_t,
@@ -594,7 +650,7 @@ impl Daos {
         cbuf: *mut sys::daos_pool_cont_info,
     ) -> c_int {
         let d = self.lock();
-        if !d.pools.contains_key(&poh.cookie) {
+        if !d.pool_live(poh.cookie) {
             return -DER_NO_HDL;
         }
         if ncont.is_null() {

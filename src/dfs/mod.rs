@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use crate::conn::{state, Access, ContConn, Key, Registry};
+use crate::conn::{state, Access, ContConn, Key, Native, Registry};
 use crate::error::{Error, Result};
 use crate::fork::Stamp;
 use crate::gate::{Check, Deadline, Final, Gate, Gated, Pass};
@@ -326,6 +326,13 @@ pub(crate) struct Mount {
     /// The connection this mount was made on, compared by address only and
     /// never upgraded: a check that takes no lock.
     made_on: Weak<ContConn>,
+    /// The generation of this mount.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) generation: u64,
+    /// Set once: the mount is no longer shared.
+    retired: std::sync::atomic::AtomicBool,
+    /// The record of the container handle this mount uses.
+    pub(crate) native: Arc<Native>,
 }
 
 impl Mount {
@@ -359,6 +366,32 @@ impl Mount {
     /// The packed state (see `crate::conn::state`).
     pub(crate) fn state(&self) -> u64 {
         self.state.load(Ordering::SeqCst)
+    }
+
+    /// The own retired flag, or a retired record of the container or the
+    /// pool.
+    pub(crate) fn chain_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst) || self.native.chain_retired()
+    }
+
+    /// Stop sharing this mount: set its own retired flag and remove the
+    /// registry entry that points at this very mount. Nothing is closed. In
+    /// a process that cannot be shown to own it, nothing is done.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) fn retire(&self) {
+        if self.stamp.check_cold().is_err() {
+            return;
+        }
+        self.retired.store(true, Ordering::SeqCst);
+        let registry = self.backend.registry();
+        let mut inner = registry.lock();
+        inner.mounts.retain(|_, w| !w.ptr_eq(&self.view));
+    }
+
+    /// Whether the registry may hand this mount to a new user: open, and
+    /// not retired along its chain.
+    fn reusable(&self) -> Result<bool> {
+        Ok(self.live()? && !self.chain_retired())
     }
 
     /// The mount gate.
@@ -484,6 +517,10 @@ impl Mount {
         // unmounted at most once (the exchange to unmounting has one winner,
         // and a failed unmount is never tried again).
         let rc = unsafe { self.backend.dfs_umount(self.raw.0) };
+        if rc == 0 {
+            self.native.mounts.fetch_sub(1, Ordering::SeqCst);
+            self.native.unmounted.fetch_add(1, Ordering::SeqCst);
+        }
         if rc != 0 {
             // The dfs_t may still use the container handle: the lease and
             // the list entry stay.
@@ -885,7 +922,7 @@ pub(crate) fn mount(
             let key = (opts.pool.clone(), opts.container.clone(), access);
             r.mounts.get(&key).and_then(Weak::upgrade)
         },
-        |m| m.live(),
+        |m| m.reusable(),
         || {
             let attempt = || {
                 let cont =
@@ -900,6 +937,7 @@ pub(crate) fn mount(
                 r => r,
             }
         },
+        |_, _| {},
         store_mount,
     )
 }
@@ -911,24 +949,19 @@ pub(crate) fn mount_on(
     options: &MountOptions,
 ) -> Result<Arc<MountRef>> {
     let registry = cont.backend.registry();
+    // A container whose chain is retired gets no new mount.
+    if cont.native.chain_retired() {
+        return Err(Error::Closed);
+    }
     let sys_key = crate::conn::system_key(sys_name.as_deref());
     let key = (cont.pool_name.clone(), cont.name.clone(), cont.access);
     registry.acquire::<MountRef>(
         Key::Mount(key.0.clone(), key.1.clone(), key.2),
         &sys_key,
         |r| r.mounts.get(&key).and_then(Weak::upgrade),
-        |m| {
-            if !m.live()? {
-                return Ok(false);
-            }
-            // A live mount of another connection under the same key: this
-            // connection is closing or closed, since a usable one would be
-            // the registry's entry.
-            if !std::ptr::eq(m.made_on.as_ptr(), Arc::as_ptr(cont)) {
-                return Err(Error::Closed);
-            }
-            Ok(true)
-        },
+        // A live mount of another connection under the same key is not
+        // shared: the mount made here, if any, is this connection's own.
+        |m| Ok(m.reusable()? && std::ptr::eq(m.made_on.as_ptr(), Arc::as_ptr(cont))),
         || {
             if !cont.usable()? {
                 return Err(Error::Closed);
@@ -941,11 +974,17 @@ pub(crate) fn mount_on(
                 stamp,
             )
         },
+        |_, _| {},
         store_mount,
     )
 }
 
+/// Publish a new mount, unless its chain is retired: such a mount works
+/// and is returned, but is not shared.
 fn store_mount(r: &mut crate::conn::RegistryInner, m: &Arc<MountRef>) {
+    if m.chain_retired() {
+        return;
+    }
     r.mounts.retain(|_, w| w.strong_count() > 0);
     r.mounts.insert(
         (m.pool.clone(), m.container.clone(), m.access()),
@@ -997,8 +1036,12 @@ fn new_mount(
             view: view.clone(),
             cont: Mutex::new(Some(cont.clone())),
             made_on: Arc::downgrade(&cont),
+            generation: crate::conn::next_generation(),
+            retired: std::sync::atomic::AtomicBool::new(false),
+            native: Arc::clone(&cont.native),
         }),
     });
+    cont.native.mounts.fetch_add(1, Ordering::SeqCst);
     {
         let mut list = cont.mounts.lock().unwrap_or_else(|e| e.into_inner());
         list.push(Arc::clone(&m.core));

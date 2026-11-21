@@ -1074,6 +1074,36 @@ fn dfs_connect_during_pending_container_close() {
     assert_eq!(mem.open_container_handles(), 0);
 }
 
+/// A commit through a container handle that the servers forgot fails, and
+/// the staged writes are not stored.
+#[test]
+fn commit_after_the_container_handle_is_gone_stores_nothing() {
+    let mem = backend();
+    let c = cont(&mem, "txgone");
+    let id = oid(&c, ObjectType::KvHashed);
+    let kv = c.kv(id, OpenMode::ReadWrite).unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    kv.put(Some(&tx), "k", b"1").unwrap();
+    mem.evict_container_handles();
+    assert!(tx.commit().unwrap_err().is_no_handle());
+    // A handle opened after the eviction reads the container.
+    let opts = ContainerOptions::new("pool", "txgone").access(Access::ReadOnly);
+    let seen = Container::open_mock(mem.clone(), &opts).unwrap();
+    let ro = seen.kv(id, OpenMode::ReadOnly).unwrap();
+    assert_eq!(ro.get(None, "k").unwrap(), None);
+}
+
+/// A transaction without a write has nothing to send: its commit succeeds
+/// also after the servers forgot the container handle.
+#[test]
+fn commit_without_writes_succeeds_after_the_container_handle_is_gone() {
+    let mem = backend();
+    let c = cont(&mem, "txempty");
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    mem.evict_container_handles();
+    tx.commit().unwrap();
+}
+
 /// libdaos state rules (abort only while open, restart only after a
 /// restart error, close always): `close` and `abort` after a restart error
 /// or a failed commit succeed without a `daos_tx_abort` call.

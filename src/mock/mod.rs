@@ -384,6 +384,43 @@ impl MemDfs {
         }
     }
 
+    /// The servers forget every open pool handle and the container handles
+    /// opened on them, as after a pool eviction. The local records stay:
+    /// afterwards data and query calls with such a handle return
+    /// `-DER_NO_HDL` and DFS calls on a mount over it `EINVAL`, while
+    /// `dfs_umount` returns 0, `daos_cont_close` returns `-DER_BUSY` as long
+    /// as objects of the container are open (else 0), and
+    /// `daos_pool_disconnect` returns `-DER_BUSY` as long as containers of
+    /// the pool are open (else 0). Handles opened afterwards are not
+    /// affected. Does nothing in a fork child.
+    pub fn evict_pool_handles(&self) {
+        if self.stamp.check_cold().is_err() {
+            return;
+        }
+        self.daos.evict_pools();
+    }
+
+    /// The servers forget every open container handle, with the same
+    /// consequences as [`MemDfs::evict_pool_handles`] for the containers.
+    /// Does nothing in a fork child.
+    pub fn evict_container_handles(&self) {
+        if self.stamp.check_cold().is_err() {
+            return;
+        }
+        self.daos.evict_conts();
+    }
+
+    /// The local record of every open object, KV and array handle goes, as
+    /// if each was closed behind the crate. Calls with these handles return
+    /// `-DER_NO_HDL`, their close included, and they no longer keep their
+    /// container handle busy. Does nothing in a fork child.
+    pub fn evict_object_handles(&self) {
+        if self.stamp.check_cold().is_err() {
+            return;
+        }
+        self.daos.evict_objects();
+    }
+
     /// Objects opened (`dfs_open`, `dfs_lookup`) and not yet released.
     pub fn open_objects(&self) -> usize {
         self.objects.load(Ordering::SeqCst)
@@ -560,12 +597,18 @@ impl MemDfs {
         }
     }
 
-    unsafe fn mount_ro(dfs: *mut dfs_t) -> std::result::Result<bool, c_int> {
+    /// Whether the mount is read-only. `EINVAL`, as libdfs gives it, when
+    /// the servers forgot the container or pool handle under the mount.
+    unsafe fn mount_ro(&self, dfs: *mut dfs_t) -> std::result::Result<bool, c_int> {
         if dfs.is_null() {
             return Err(libc::EINVAL);
         }
         // SAFETY: the caller passes a pointer this backend created.
-        Ok(unsafe { (*(dfs as *const MemMount)).read_only })
+        let m = unsafe { &*(dfs as *const MemMount) };
+        if !self.daos.lock().cont_live(m.coh) {
+            return Err(libc::EINVAL);
+        }
+        Ok(m.read_only)
     }
 
     unsafe fn name_of<'a>(name: *const c_char) -> std::result::Result<&'a [u8], c_int> {
@@ -702,7 +745,7 @@ unsafe impl Raw for MemDfs {
         if !ranks.is_null() || !pool_prop.is_null() || info.is_null() {
             return -daos::DER_INVAL;
         }
-        if !self.daos.lock().pools.contains_key(&poh.cookie) {
+        if !self.daos.lock().pool_live(poh.cookie) {
             return -daos::DER_NO_HDL;
         }
         // SAFETY: out-pointer from the caller.
@@ -732,7 +775,7 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter("daos_pool_query_target") {
             return rc;
         }
-        if !self.daos.lock().pools.contains_key(&poh.cookie) {
+        if !self.daos.lock().pool_live(poh.cookie) {
             return -daos::DER_NO_HDL;
         }
         if tgt >= 8 || rank != 0 || info.is_null() {
@@ -966,7 +1009,8 @@ unsafe impl Raw for MemDfs {
         if oid.is_null() || otype > 14 || otype == 1 {
             return -daos::DER_INVAL;
         }
-        if self.daos.lock().cont_uuid(coh).is_err() {
+        // A local call: it needs the local record only.
+        if !self.daos.lock().cont_known(coh) {
             return -daos::DER_NO_HDL;
         }
         // OC_UNKNOWN: S1 by default, RP_2G1 with the replication hint.
@@ -1643,7 +1687,7 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter("dfs_lookup") {
             return rc;
         }
-        let ro = tri!(unsafe { Self::mount_ro(dfs) });
+        let ro = tri!(unsafe { self.mount_ro(dfs) });
         if ro && flags & libc::O_ACCMODE != libc::O_RDONLY {
             return libc::EPERM;
         }
@@ -1699,7 +1743,7 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter("dfs_open") {
             return rc;
         }
-        let ro = tri!(unsafe { Self::mount_ro(dfs) });
+        let ro = tri!(unsafe { self.mount_ro(dfs) });
         if flags & libc::O_APPEND != 0 {
             return libc::ENOTSUP;
         }
@@ -1781,7 +1825,7 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter("dfs_read") {
             return rc;
         }
-        tri!(unsafe { Self::mount_ro(dfs) });
+        tri!(unsafe { self.mount_ro(dfs) });
         if sgl.is_null() || read_size.is_null() {
             return libc::EINVAL;
         }
@@ -1834,7 +1878,7 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter("dfs_write") {
             return rc;
         }
-        if tri!(unsafe { Self::mount_ro(dfs) }) {
+        if tri!(unsafe { self.mount_ro(dfs) }) {
             return libc::EPERM;
         }
         if sgl.is_null() {
@@ -1880,7 +1924,7 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter("dfs_get_size") {
             return rc;
         }
-        tri!(unsafe { Self::mount_ro(dfs) });
+        tri!(unsafe { self.mount_ro(dfs) });
         if size.is_null() {
             return libc::EINVAL;
         }
@@ -1904,7 +1948,7 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter("dfs_iterate") {
             return rc;
         }
-        tri!(unsafe { Self::mount_ro(dfs) });
+        tri!(unsafe { self.mount_ro(dfs) });
         if nr.is_null() || anchor.is_null() {
             return libc::EINVAL;
         }
@@ -1987,7 +2031,7 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter("dfs_mkdir") {
             return rc;
         }
-        if tri!(unsafe { Self::mount_ro(dfs) }) {
+        if tri!(unsafe { self.mount_ro(dfs) }) {
             return libc::EPERM;
         }
         let mut st = self.state.lock().unwrap();
@@ -2022,7 +2066,7 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter("dfs_remove") {
             return rc;
         }
-        if tri!(unsafe { Self::mount_ro(dfs) }) {
+        if tri!(unsafe { self.mount_ro(dfs) }) {
             return libc::EPERM;
         }
         let mut st = self.state.lock().unwrap();
@@ -2061,7 +2105,7 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter("dfs_stat") {
             return rc;
         }
-        tri!(unsafe { Self::mount_ro(dfs) });
+        tri!(unsafe { self.mount_ro(dfs) });
         if stbuf.is_null() {
             return libc::EINVAL;
         }
@@ -2085,7 +2129,7 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter("dfs_ostat") {
             return rc;
         }
-        tri!(unsafe { Self::mount_ro(dfs) });
+        tri!(unsafe { self.mount_ro(dfs) });
         if stbuf.is_null() {
             return libc::EINVAL;
         }
