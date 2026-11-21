@@ -12,10 +12,18 @@
 //! While a close waits for the gate, new operations are refused with
 //! [`Error::Closed`]; a close that ends with an error leaves the gate open
 //! again once the last waiting close has returned.
+//!
+//! Work that is admitted by an operation but ends on another thread holds a
+//! [`Lease`]: issued from the pass of that operation while it still holds
+//! the gate shared, it keeps the gate from being taken for a close after
+//! the pass was given back. A close sees the leases in the same way as the
+//! operations that hold the gate (`Busy` with `async_in_flight`). A lease
+//! owns its owner, so the gate and its handle stay alive until the lease is
+//! dropped.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -132,6 +140,10 @@ pub(crate) struct Gate {
     /// new operations are refused with `Closed`.
     closers: AtomicUsize,
     in_flight: AtomicUsize,
+    /// Leases issued and not dropped (see [`Lease`]). Raised only while the
+    /// issuing pass holds the gate shared, so it reads the same for as long
+    /// as the gate is held exclusively.
+    leases: AtomicUsize,
     /// Sleeps of closes on this gate.
     #[cfg(all(test, feature = "mock"))]
     pub(crate) waits: AtomicUsize,
@@ -144,6 +156,8 @@ pub(crate) struct Gate {
 pub(crate) struct Pass<'a> {
     gate: &'a Gate,
     guard: Option<RwLockReadGuard<'a, bool>>,
+    /// Taken to release a handle; such a pass admits no new work.
+    for_release: bool,
 }
 
 impl Drop for Pass<'_> {
@@ -171,6 +185,78 @@ impl Drop for Closer<'_> {
     }
 }
 
+/// Something that has a close gate.
+pub(crate) trait Gated: Send + Sync + 'static {
+    /// The close gate.
+    fn gate(&self) -> &Gate;
+}
+
+/// Keeps a gate from being taken for a close after the pass that admitted
+/// the work was given back. Owns its owner, so the gate and the handle
+/// behind it stay alive while the lease lives.
+#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+pub(crate) struct Lease<O: Gated> {
+    owner: Arc<O>,
+}
+
+#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+impl<O: Gated> Lease<O> {
+    /// A lease of `owner`'s gate. `None` unless `pass` is a pass of that
+    /// gate that holds its own shared guard and admits new work: a nested
+    /// pass, a pass taken for a release and a pass of another gate issue
+    /// none. The count is raised while that guard is held.
+    pub(crate) fn new(owner: &Arc<O>, pass: &Pass<'_>) -> Option<Lease<O>> {
+        let gate = owner.gate();
+        if !std::ptr::eq(gate, pass.gate) || pass.guard.is_none() || pass.for_release {
+            return None;
+        }
+        gate.leases.fetch_add(1, Ordering::SeqCst);
+        Some(Lease {
+            owner: Arc::clone(owner),
+        })
+    }
+
+    /// The owner of the gate.
+    pub(crate) fn owner(&self) -> &Arc<O> {
+        &self.owner
+    }
+}
+
+impl<O: Gated> Drop for Lease<O> {
+    fn drop(&mut self) {
+        // The count first; the owner goes with the field afterwards.
+        self.owner.gate().leases.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A gate taken exclusively by [`Gate::try_begin`]. Dropped without
+/// [`Begun::commit`], it gives the gate back unchanged.
+pub(crate) struct Begun<'a> {
+    gate: &'a Gate,
+    guard: RwLockWriteGuard<'a, bool>,
+}
+
+impl Begun<'_> {
+    /// Mark the gate closed and run `teardown` while it is still held.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) fn commit<T>(mut self, teardown: impl FnOnce() -> T) -> T {
+        *self.guard = true;
+        self.gate.closed.store(true, Ordering::SeqCst);
+        teardown()
+    }
+}
+
+/// Outcome of [`Gate::try_begin`].
+#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+pub(crate) enum TryBegin<'a> {
+    /// The gate is held exclusively.
+    Begun(Begun<'a>),
+    /// Others hold the gate, or leases are left: the gate's own `Busy`.
+    Busy(Error),
+    /// A close marked the gate closed before.
+    Closed,
+}
+
 impl Default for Gate {
     fn default() -> Self {
         Self::new()
@@ -184,6 +270,7 @@ impl Gate {
             closed: AtomicBool::new(false),
             closers: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
+            leases: AtomicUsize::new(0),
             #[cfg(all(test, feature = "mock"))]
             waits: AtomicUsize::new(0),
             #[cfg(all(test, feature = "mock"))]
@@ -210,6 +297,7 @@ impl Gate {
             return Ok(Pass {
                 gate: self,
                 guard: None,
+                for_release,
             });
         }
         let closing = || !for_release && self.closers.load(Ordering::SeqCst) > 0;
@@ -227,7 +315,28 @@ impl Gate {
         Ok(Pass {
             gate: self,
             guard: Some(guard),
+            for_release,
         })
+    }
+
+    /// Leases of this gate that are not dropped.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) fn leases(&self) -> usize {
+        self.leases.load(Ordering::SeqCst)
+    }
+
+    /// One try of the gate for a close, without waiting and without
+    /// refusing new operations: [`TryBegin::Begun`] holds the gate
+    /// exclusively until it is committed or dropped, [`TryBegin::Busy`]
+    /// carries the gate's own `Busy`, [`TryBegin::Closed`] means a close got
+    /// there first.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) fn try_begin(&self) -> TryBegin<'_> {
+        match self.try_take() {
+            Some(guard) if *guard => TryBegin::Closed,
+            Some(guard) => TryBegin::Begun(Begun { gate: self, guard }),
+            None => TryBegin::Busy(self.busy()),
+        }
     }
 
     /// True once a close has marked the gate closed. Never waits: a close
@@ -300,19 +409,31 @@ impl Gate {
         )
     }
 
-    /// The exclusive guard, if no one holds the gate. A poisoned lock is
-    /// taken as it is: the flag it guards is a plain `bool`.
+    /// The exclusive guard, if no one holds the gate and no lease is
+    /// left. A poisoned lock is taken as it is: the flag it guards is a
+    /// plain `bool`. The leases are read with the guard held: no pass
+    /// exists then, so no lease can be issued while the guard lives.
     fn try_take(&self) -> Option<RwLockWriteGuard<'_, bool>> {
-        match self.lock.try_write() {
-            Ok(g) => Some(g),
-            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
+        let guard = match self.lock.try_write() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        if self.leases.load(Ordering::SeqCst) > 0 {
+            return None;
         }
+        Some(guard)
     }
 
-    /// The gate's own `Busy`: the operations that hold it now.
+    /// The gate's own `Busy`: the operations that hold it now and the
+    /// leases left.
     fn busy(&self) -> Error {
-        Error::busy(self.in_flight.load(Ordering::SeqCst), 0)
+        Error::Busy {
+            in_flight: self.in_flight.load(Ordering::SeqCst),
+            transactions: 0,
+            open_connections: 0,
+            async_in_flight: self.leases.load(Ordering::SeqCst),
+        }
     }
 
     fn expired(&self, deadline: &Deadline) -> bool {
@@ -370,9 +491,10 @@ impl Gate {
                     if let Some(e) = standing() {
                         return Err(e);
                     }
+                    let busy = self.busy();
                     #[cfg(all(test, feature = "mock"))]
-                    testing::run("GateRoundBlocked", self.key(), &());
-                    Last::Contended(self.busy())
+                    testing::run("GateRoundBlocked", self.key(), &busy);
+                    Last::Contended(busy)
                 }
             };
             if self.expired(&deadline) {
@@ -593,6 +715,220 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), 1, "{notes:?}");
         ids[0]
+    }
+
+    /// A plain owner of a gate.
+    struct Owner {
+        gate: Gate,
+    }
+
+    impl Gated for Owner {
+        fn gate(&self) -> &Gate {
+            &self.gate
+        }
+    }
+
+    fn owner() -> Arc<Owner> {
+        Arc::new(Owner { gate: Gate::new() })
+    }
+
+    /// The counts of a `Busy`: in flight, leases.
+    fn counts(e: &Error) -> (usize, usize) {
+        match e {
+            Error::Busy {
+                in_flight,
+                transactions: 0,
+                open_connections: 0,
+                async_in_flight,
+            } => (*in_flight, *async_in_flight),
+            other => panic!("not the gate's Busy: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lease_keeps_a_gate_from_closing() {
+        let o = owner();
+        let pass = o.gate.enter(false).unwrap();
+        let lease = Lease::new(&o, &pass).unwrap();
+        drop(pass);
+        assert_eq!(o.gate.leases(), 1);
+        match o.gate.try_begin() {
+            TryBegin::Busy(e) => assert_eq!(counts(&e), (0, 1)),
+            _ => panic!("the gate was taken while a lease lives"),
+        }
+        drop(o.gate.enter(false).unwrap());
+        assert!(Arc::ptr_eq(lease.owner(), &o));
+        drop(lease);
+        assert_eq!(o.gate.leases(), 0);
+        assert!(matches!(o.gate.try_begin(), TryBegin::Begun(_)));
+    }
+
+    #[test]
+    fn lease_is_refused_without_an_admitting_guard() {
+        let o = owner();
+        let other = owner();
+
+        // A pass taken for a release.
+        let release = o.gate.enter(true).unwrap();
+        assert!(Lease::new(&o, &release).is_none());
+        // A pass nested in it.
+        let nested = o.gate.enter(false).unwrap();
+        assert!(Lease::new(&o, &nested).is_none());
+        drop(nested);
+        drop(release);
+
+        // A pass of another gate.
+        let pass = other.gate.enter(false).unwrap();
+        assert!(Lease::new(&o, &pass).is_none());
+        drop(pass);
+
+        // A nested pass while its outer pass lives, and after it was
+        // dropped.
+        let outer = o.gate.enter(false).unwrap();
+        let nested = o.gate.enter(false).unwrap();
+        assert!(Lease::new(&o, &nested).is_none());
+        drop(outer);
+        assert!(Lease::new(&o, &nested).is_none());
+        match o.gate.try_begin() {
+            TryBegin::Begun(b) => {
+                assert_eq!(o.gate.leases(), 0);
+                drop(b);
+            }
+            _ => panic!("the gate was not free"),
+        }
+        drop(nested);
+
+        // An ordinary outer pass.
+        let pass = o.gate.enter(false).unwrap();
+        let lease = Lease::new(&o, &pass);
+        assert!(lease.is_some());
+        assert_eq!(o.gate.leases(), 1);
+        drop(pass);
+        drop(lease);
+        assert_eq!(o.gate.leases(), 0);
+        assert_eq!(other.gate.leases(), 0);
+    }
+
+    #[test]
+    fn begun_guard_commit_closes_and_drop_does_not() {
+        let g = Gate::new();
+        match g.try_begin() {
+            TryBegin::Begun(b) => drop(b),
+            _ => panic!("not begun"),
+        }
+        assert!(!g.is_closed());
+        assert!(g.enter(false).is_ok());
+        let r = match g.try_begin() {
+            TryBegin::Begun(b) => b.commit(|| 7),
+            _ => panic!("not begun"),
+        };
+        assert_eq!(r, 7);
+        assert!(g.is_closed());
+        assert!(matches!(g.enter(false), Err(Error::Closed)));
+        assert!(matches!(g.try_begin(), TryBegin::Closed));
+    }
+
+    #[test]
+    fn lease_blocks_the_first_and_the_last_acquire() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // A lease that stays: both acquires are refused.
+        testing::clear();
+        let o = owner();
+        let pass = o.gate.enter(false).unwrap();
+        let lease = Lease::new(&o, &pass).unwrap();
+        drop(pass);
+        let base = Instant::now();
+        let later = base + Duration::from_secs(10);
+        testing::set_clock(Some(base));
+        let blocked = Rc::new(RefCell::new(None));
+        {
+            let blocked = blocked.clone();
+            testing::set("GateRoundBlocked", Some(o.gate.key()), move |a| {
+                let e = a.downcast_ref::<Error>().unwrap().clone();
+                *blocked.borrow_mut() = Some(counts(&e));
+                testing::set_clock(Some(later));
+            });
+        }
+        let reached = Rc::new(RefCell::new(false));
+        {
+            let reached = reached.clone();
+            testing::set("BeforeLastAcquire", Some(o.gate.key()), move |_| {
+                *reached.borrow_mut() = true;
+            });
+        }
+        let calls = RefCell::new(Vec::new());
+        let r = o.gate.close_by(
+            Deadline::after(Duration::from_secs(5)),
+            || None,
+            |_| Check::Ready,
+            |last, last_try| {
+                let contended = matches!(last, Last::Contended(_));
+                calls
+                    .borrow_mut()
+                    .push((contended, last_try, counts(&last.reason())));
+                Final::Retry
+            },
+            || (),
+        );
+        assert_eq!(*blocked.borrow(), Some((0, 1)));
+        assert!(*reached.borrow());
+        assert_eq!(
+            *calls.borrow(),
+            [(true, false, (0, 1)), (true, true, (0, 1))]
+        );
+        match r {
+            Err(e) => assert_eq!(counts(&e), (0, 1)),
+            Ok(_) => panic!("closed while a lease lives"),
+        }
+        assert!(!o.gate.is_closed());
+
+        // The lease goes right before the last acquire: that one closes.
+        testing::clear();
+        testing::set_clock(Some(base));
+        testing::set("GateRoundBlocked", Some(o.gate.key()), move |_| {
+            testing::set_clock(Some(later));
+        });
+        let lease = RefCell::new(Some(lease));
+        testing::set("BeforeLastAcquire", Some(o.gate.key()), move |_| {
+            drop(lease.borrow_mut().take());
+        });
+        let r = o.gate.close_by(
+            Deadline::after(Duration::from_secs(5)),
+            || None,
+            |_| Check::Ready,
+            |_, _| Final::Retry,
+            || 3,
+        );
+        testing::clear();
+        assert_eq!(r.unwrap(), Some(3));
+        assert!(o.gate.is_closed());
+    }
+
+    #[test]
+    fn lease_is_send_and_holds_a_user() {
+        fn send<T: Send>() {}
+        send::<Lease<crate::dfs::MountRef>>();
+        let f = fixture();
+        let dfs = f.mount();
+        let pass = dfs.mount.gate().enter(false).unwrap();
+        let lease = Lease::new(&dfs.mount, &pass).unwrap();
+        drop(pass);
+        let (go_tx, go_rx) = signal();
+        let (moved_tx, moved_rx) = signal();
+        let t = std::thread::spawn(move || {
+            let lease = lease;
+            moved_tx.send(()).unwrap();
+            wait(&go_rx);
+            drop(lease);
+        });
+        wait(&moved_rx);
+        drop(dfs);
+        assert_eq!(f.calls("dfs_umount"), 0);
+        go_tx.send(()).unwrap();
+        t.join().unwrap();
+        assert_eq!(f.calls("dfs_umount"), 1);
     }
 
     #[test]

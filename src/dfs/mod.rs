@@ -37,7 +37,7 @@ use std::time::Duration;
 use crate::conn::{state, Access, ContConn, Key, Registry};
 use crate::error::{Error, Result};
 use crate::fork::Stamp;
-use crate::gate::{Check, Deadline, Final, Gate, Pass};
+use crate::gate::{Check, Deadline, Final, Gate, Gated, Pass};
 use crate::path;
 use crate::sys::api::Raw;
 use crate::sys::{self, dfs_obj_t, dfs_t};
@@ -202,6 +202,13 @@ impl MountRef {
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn core(&self) -> Arc<Mount> {
         Arc::clone(&self.core)
+    }
+}
+
+impl Gated for MountRef {
+    /// The gate of the mount.
+    fn gate(&self) -> &Gate {
+        &self.core.gate
     }
 }
 

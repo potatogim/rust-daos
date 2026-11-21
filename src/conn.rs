@@ -89,7 +89,7 @@ use std::time::Duration;
 use crate::dfs::{CloseHold, Mount, MountRef, Unmount};
 use crate::error::{Error, Result};
 use crate::fork::Stamp;
-use crate::gate::{Check, Deadline, Final, Gate, Last, Pass};
+use crate::gate::{Check, Deadline, Final, Gate, Gated, Last, Pass};
 use crate::sys::api::{Group, Raw};
 use crate::sys::{self, daos_handle_t};
 use crate::uuid::Uuid;
@@ -283,6 +283,12 @@ impl PoolConn {
             return Err(e);
         }
         p.disconnect()
+    }
+}
+
+impl Gated for PoolConn {
+    fn gate(&self) -> &Gate {
+        &self.gate
     }
 }
 
@@ -886,6 +892,12 @@ impl ContConn {
     }
 }
 
+impl Gated for ContConn {
+    fn gate(&self) -> &Gate {
+        &self.gate
+    }
+}
+
 impl Drop for ContConn {
     fn drop(&mut self) {
         #[cfg(all(test, feature = "mock"))]
@@ -1432,6 +1444,7 @@ pub(crate) mod support {
                 in_flight,
                 transactions,
                 open_connections,
+                async_in_flight: 0,
             }) => (*in_flight, *transactions, *open_connections),
             other => panic!("not Busy: {other:?}"),
         }

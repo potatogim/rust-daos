@@ -246,8 +246,9 @@ pub enum Error {
     /// accepted again once the connection or mount is still open and its
     /// last waiting close has returned.
     Closed,
-    /// `close(timeout)` timed out: operations still ran, transactions were
-    /// still open, DFS mounts of a container were still being unmounted,
+    /// `close(timeout)` timed out: operations still ran, work admitted
+    /// before still finished on another thread, transactions were still
+    /// open, DFS mounts of a container were still being unmounted,
     /// another close of the same mount still held it, or (for a pool)
     /// containers of the pool were still open. Also returned by a container
     /// destroy while this process has the container open.
@@ -281,6 +282,9 @@ pub enum Error {
         /// while this process has the container open (or is opening it); 0
         /// otherwise.
         open_connections: usize,
+        /// Work admitted while the handle was open that finishes on another
+        /// thread and still holds the handle; 0 when none.
+        async_in_flight: usize,
     },
     /// [`init`](crate::init) was not called (or did not succeed) before connecting.
     NotInitialized,
@@ -330,6 +334,7 @@ impl Error {
             in_flight,
             transactions,
             open_connections: 0,
+            async_in_flight: 0,
         }
     }
 
@@ -339,6 +344,7 @@ impl Error {
             in_flight: 0,
             transactions: 0,
             open_connections,
+            async_in_flight: 0,
         }
     }
 
@@ -586,11 +592,21 @@ impl fmt::Display for Error {
                 in_flight,
                 transactions,
                 open_connections,
-            } => write!(
-                f,
-                "busy: {in_flight} operations in flight, {transactions} open transactions, \
-                 {open_connections} open connections"
-            ),
+                async_in_flight,
+            } => {
+                write!(
+                    f,
+                    "busy: {in_flight} operations in flight, {transactions} open transactions, \
+                     {open_connections} open connections"
+                )?;
+                if *async_in_flight > 0 {
+                    write!(
+                        f,
+                        ", {async_in_flight} operations finishing on other threads"
+                    )?;
+                }
+                Ok(())
+            }
             Error::NotInitialized => write!(
                 f,
                 "DAOS is not initialised in this process: call unsafe daos::init() first, before \

@@ -50,6 +50,9 @@ minor-version change and are listed here.
   `daos_init`, unless the observed request is `RequestedDisabled`. It checks
   the request this process observed, not what the provider ends up doing.
   The crate still never writes the environment.
+- `Error::Busy::async_in_flight`: work that was admitted while the handle
+  was open and finishes on another thread still holds it. 0 until such work
+  exists.
 
 ### Changed
 - `InitReport::warnings` decides with the number rule of libdaos. A
