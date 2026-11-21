@@ -166,11 +166,13 @@ mod error;
 mod fork;
 mod gate;
 mod handles;
+mod helper;
 pub mod kv;
 pub mod obj;
 pub mod path;
 pub mod pool;
 mod runtime;
+mod shutdown;
 mod sys;
 pub mod tx;
 mod uuid;
@@ -202,5 +204,6 @@ pub use runtime::{
     init, init_report, init_state, is_available, library_info, InitOptions, InitReport, InitState,
     LibraryInfo, MrCacheState, DEFAULT_LIBDFS, LIBDFS_ENV,
 };
+pub use shutdown::{close_all, shutdown, CloseReport, Remaining};
 pub use tx::Tx;
 pub use uuid::Uuid;

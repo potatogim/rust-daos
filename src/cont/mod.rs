@@ -420,8 +420,11 @@ impl Container {
     /// made.
     pub fn mount_dfs_with(&self, options: &MountOptions) -> Result<Dfs> {
         self.conn.stamp.check()?;
+        // Before the pool lease is read: after a shutdown it is gone, and
+        // the caller is told about the shutdown.
+        let req = self.conn.backend.registry().request()?;
         let sys = self.conn.pool()?.sys_name.clone();
-        let mount = crate::dfs::mount_on(&self.conn, sys, options)?;
+        let mount = crate::dfs::mount_on_for(&req, &self.conn, sys, options)?;
         Ok(Dfs { mount })
     }
 
@@ -501,6 +504,11 @@ impl Container {
     /// its pool connection and this process cannot be confirmed as the one
     /// that connected it: the disconnect is skipped, and the container close
     /// already done is not undone.
+    ///
+    /// A connection whose close by [`close_all`](crate::close_all) panicked
+    /// is kept open for good: `close` returns [`Error::Busy`] with all counts
+    /// 0 at once and touches nothing. Such a connection does not close on a
+    /// retry, although [`Error::is_transient`] is true for every `Busy`.
     pub fn close(&self, timeout: Duration) -> Result<()> {
         self.conn.close(timeout)
     }

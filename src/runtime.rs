@@ -305,6 +305,11 @@ static FATAL: OnceLock<Error> = OnceLock::new();
 /// `OWNER.enter_init()` counts the caller.
 static INIT_LOCK: Mutex<()> = Mutex::new(());
 
+/// The published runtime, read without a claim and without a check.
+pub(crate) fn published_runtime() -> Option<&'static Runtime> {
+    RUNTIME.get()
+}
+
 /// The runtime, if [`init`] completed. Checks process ownership and the fork
 /// stamp first.
 pub(crate) fn runtime() -> Result<&'static Runtime> {

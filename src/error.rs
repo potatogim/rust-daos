@@ -248,7 +248,8 @@ pub enum Error {
     ///
     /// Also returned by [`Pool::open_container`](crate::Pool::open_container)
     /// and [`Container::mount_dfs`](crate::Container::mount_dfs) on a
-    /// connection that is retired: it makes no new child.
+    /// connection that is retired or being closed by
+    /// [`close_all`](crate::close_all): it makes no new child.
     Closed,
     /// `close(timeout)` timed out: operations still ran, work admitted
     /// before still finished on another thread, transactions were still
@@ -292,6 +293,14 @@ pub enum Error {
     },
     /// [`init`](crate::init) was not called (or did not succeed) before connecting.
     NotInitialized,
+    /// A connect, open or mount was refused because
+    /// [`close_all`](crate::close_all) is running, or because
+    /// [`shutdown`](crate::shutdown) was called. Also returned to a request
+    /// that began before such a call and finished after it began: a
+    /// connection that request had made is closed again first. Not
+    /// transient: after `shutdown` it stays, and after `close_all` a new
+    /// request must be made.
+    ShuttingDown,
     /// [`init`](crate::init) was called again with a different library path.
     AlreadyInitialized,
     /// The request conflicts with process-wide state fixed by an earlier call.
@@ -305,6 +314,10 @@ pub enum Error {
         requested: String,
     },
 }
+
+/// `what` of the [`Error::Unsupported`] that reports a helper thread that
+/// could not be started.
+pub(crate) const HELPER_THREAD: &str = "the helper thread";
 
 impl Error {
     pub(crate) fn dfs(op: &'static str, errno: i32, path: impl Into<String>) -> Error {
@@ -385,6 +398,7 @@ impl Error {
             | Error::UnsupportedPlatform
             | Error::Unsupported { .. } => io::ErrorKind::Unsupported,
             Error::Closed
+            | Error::ShuttingDown
             | Error::Forked { .. }
             | Error::Busy { .. }
             | Error::NotInitialized
@@ -561,6 +575,9 @@ impl fmt::Display for Error {
                     write!(f, "{op}: the buffer is too small")
                 }
             }
+            Error::Unsupported { what } if *what == HELPER_THREAD => {
+                write!(f, "could not start {what}")
+            }
             Error::Unsupported { what } => write!(f, "not supported by this crate version: {what}"),
             Error::Forked {
                 created_pid,
@@ -592,6 +609,10 @@ impl fmt::Display for Error {
                  before daos::init and initialise in each process."
             ),
             Error::Closed => write!(f, "the mount, pool or container connection was closed"),
+            Error::ShuttingDown => write!(
+                f,
+                "refused: close_all is running or shutdown was called in this process"
+            ),
             Error::Busy {
                 in_flight,
                 transactions,
@@ -846,6 +867,14 @@ pub(crate) mod tests {
         };
         assert_eq!(s.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(Error::Closed.kind(), io::ErrorKind::Other);
+        assert_eq!(Error::ShuttingDown.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            Error::Unsupported {
+                what: HELPER_THREAD
+            }
+            .to_string(),
+            "could not start the helper thread"
+        );
         assert_eq!(
             Error::UnsupportedPlatform.kind(),
             io::ErrorKind::Unsupported
@@ -878,7 +907,7 @@ pub(crate) mod tests {
     const ADDED_AFTER_0_1: &[(i32, &str)] = &[];
 
     /// Variants added after 0.1.0, with their expected bits written by hand.
-    const VARIANTS_ADDED_AFTER_0_1: &[(&str, &str)] = &[];
+    const VARIANTS_ADDED_AFTER_0_1: &[(&str, &str)] = &[("ShuttingDown", "000000")];
 
     /// One subject of the predicate fixture.
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -961,6 +990,7 @@ pub(crate) mod tests {
         Closed: Error::Closed => Error::Closed;
         Busy: Error::Busy { .. } => Error::busy(1, 0);
         NotInitialized: Error::NotInitialized => Error::NotInitialized;
+        ShuttingDown: Error::ShuttingDown => Error::ShuttingDown;
         AlreadyInitialized: Error::AlreadyInitialized => Error::AlreadyInitialized;
         Conflict: Error::Conflict { .. } => Error::Conflict {
             what: "system",

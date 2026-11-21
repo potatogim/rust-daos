@@ -68,9 +68,24 @@
 //! never blocked on, in list order, under the container gate), the mount
 //! list of the connection (tried by a close), then the leaf mutexes (the
 //! container lease of a mount, its handle table and directory cache, the
-//! pool lease of a connection), none of which is held across another lock,
-//! a DAOS call or the drop of a handle. The registry lock is never held across a gate, a
-//! list lock or a DAOS call.
+//! pool lease of a connection, the probe slot of a connection, the result of
+//! a probe round, the helper's queue, the state of a `close_all` call), none
+//! of which is held across another lock, a DAOS call or the drop of a
+//! handle. The registry lock stands apart: it is never held across a gate, a
+//! list lock, a DAOS call, a probe, a wait for a probe round, the drop of a
+//! connection or a wait for the helper thread.
+//!
+//! # Admission
+//!
+//! A public connect, open or mount takes the admission epoch once, at its
+//! first check, and every lookup it causes (nested ones included) checks
+//! that admission is still open with that epoch: at the first look, after a
+//! wait for a reserved key, after a probe, after a failed creation and
+//! before the publication. `close_all` closes admission and raises the
+//! epoch, so a request that began before it gets [`Error::ShuttingDown`];
+//! a value it had created is recorded, then closed again while its key is
+//! still reserved. Outermost creations are counted, so that `close_all` can
+//! wait for them.
 //!
 //! The registry keys pools by `(pool string, access mode)` and containers and
 //! mounts by `(pool string, container string, access mode)`. A request for a
@@ -108,13 +123,14 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError, Weak};
 use std::time::Duration;
 
 use crate::dfs::{BeginUnmount, CloseHold, Mount, MountRef, Unmount};
 use crate::error::{Error, Result};
 use crate::fork::Stamp;
 use crate::gate::{Check, Deadline, Final, Gate, Gated, Last, Pass};
+use crate::helper::Helper;
 use crate::sys::api::{Group, Raw};
 use crate::sys::{self, daos_handle_t};
 use crate::uuid::Uuid;
@@ -210,6 +226,8 @@ pub(crate) struct Native {
     suspect_seq: AtomicU64,
     /// The highest `suspect_seq` a probe found healthy.
     cleared_seq: AtomicU64,
+    /// Who cleans this generation up (see [`cleanup`]).
+    pub(crate) cleanup: AtomicU8,
 }
 
 impl Native {
@@ -225,7 +243,26 @@ impl Native {
             retired: AtomicBool::new(false),
             suspect_seq: AtomicU64::new(0),
             cleared_seq: AtomicU64::new(0),
+            cleanup: AtomicU8::new(cleanup::NORMAL),
         }
+    }
+
+    /// The cleanup state of this record or of its parent is not normal: a
+    /// `close_all` item holds it, or a close of it panicked.
+    pub(crate) fn chain_leaving(&self) -> bool {
+        self.cleanup.load(Ordering::SeqCst) != cleanup::NORMAL
+            || self.parent.as_ref().is_some_and(|p| p.chain_leaving())
+    }
+
+    /// Retired or leaving, own or the parent's: not to be shared, and no
+    /// child is made on it.
+    pub(crate) fn excluded(&self) -> bool {
+        self.chain_retired() || self.chain_leaving()
+    }
+
+    /// A close of this generation panicked.
+    pub(crate) fn unknown(&self) -> bool {
+        self.cleanup.load(Ordering::SeqCst) == cleanup::UNKNOWN
     }
 
     /// Note that a call with this handle returned `-DER_NO_HDL`.
@@ -485,6 +522,8 @@ impl Link {
 /// One public request (a connect, an open or a mount): it is handed to
 /// every lookup it causes, nested ones included.
 pub(crate) struct Request {
+    /// Admission when the request began; used for every check it makes.
+    admit: Admit,
     /// The connections this request has probed, by generation, each with
     /// what was found: none is probed twice by it, also when its mark
     /// stayed after an error.
@@ -492,8 +531,9 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    pub(crate) fn new() -> Request {
+    pub(crate) fn new(admit: Admit) -> Request {
         Request {
+            admit,
             probed: RefCell::new(Vec::new()),
         }
     }
@@ -521,10 +561,10 @@ pub(crate) enum Parent<'a> {
 }
 
 impl Parent<'_> {
-    fn chain_retired(&self) -> bool {
+    fn excluded(&self) -> bool {
         match self {
-            Parent::Pool(p) => p.native.chain_retired(),
-            Parent::Cont(c) => c.native.chain_retired(),
+            Parent::Pool(p) => p.native.excluded(),
+            Parent::Cont(c) => c.native.excluded(),
         }
     }
 
@@ -636,7 +676,20 @@ impl PoolConn {
         if self.done.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        self.life.store(life::CLOSING, Ordering::SeqCst);
+        // A handle kept open for good (a close of it panicked) is never
+        // touched again.
+        if self
+            .life
+            .compare_exchange(
+                life::OPEN,
+                life::CLOSING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return Ok(());
+        }
         // SAFETY: a handle from daos_pool_connect, disconnected once (guarded
         // by `done`); every container of this pool released its lease first.
         let rc = unsafe {
@@ -663,7 +716,7 @@ impl PoolConn {
     /// Whether the registry may hand this connection to a new user: usable,
     /// and its record not retired.
     fn reusable(&self) -> Result<bool> {
-        Ok(self.usable()? && !self.native.chain_retired())
+        Ok(self.usable()? && !self.native.excluded())
     }
 
     /// `e`, unchanged; a `-DER_NO_HDL` marks this connection suspect.
@@ -735,15 +788,27 @@ impl PoolConn {
     /// Explicit close: wait up to `timeout` until no operation runs and no
     /// container connection of this pool is open, then disconnect.
     pub(crate) fn close(&self, timeout: Duration) -> Result<()> {
+        self.close_until(Deadline::after(timeout))
+    }
+
+    /// [`PoolConn::close`] with a deadline. A generation whose close
+    /// panicked gets `Busy` with all counts 0 at once.
+    pub(crate) fn close_until(&self, deadline: Deadline) -> Result<()> {
         self.stamp.check_cold()?;
+        if self.native.unknown() {
+            return Err(Error::busy(0, 0));
+        }
         let precheck = |_| match self.conts.load(Ordering::SeqCst) {
             0 => Check::Ready,
             n => Check::Wait(Error::busy_open(n)),
         };
-        match self
-            .gate
-            .close_when(timeout, precheck, || self.disconnect())?
-        {
+        match self.gate.close_by(
+            deadline,
+            || None,
+            precheck,
+            |last, _| Final::Error(last.reason()),
+            || self.disconnect(),
+        )? {
             None => Ok(()),
             Some(r) => r,
         }
@@ -790,6 +855,13 @@ impl Drop for PoolConn {
         }
         // SAFETY: dropped once, here, and never used again.
         unsafe { ManuallyDrop::drop(&mut self.slot) };
+        // A container handle of this pool is still open (its close failed,
+        // was skipped or panicked): DAOS would refuse the disconnect, and
+        // the handle is kept open for good.
+        if self.conts.load(Ordering::SeqCst) > 0 {
+            self.keep();
+            return;
+        }
         let _ = self.disconnect();
     }
 }
@@ -829,6 +901,16 @@ pub(crate) mod state {
     pub(crate) fn payload(v: u64) -> u32 {
         (v >> 32) as u32
     }
+}
+
+/// Values of `Native::cleanup`.
+pub(crate) mod cleanup {
+    /// Nobody cleans this generation up.
+    pub(crate) const NORMAL: u8 = 0;
+    /// An item of a `close_all` call holds it.
+    pub(crate) const CLEANING: u8 = 1;
+    /// A close of it panicked: nothing closes it again.
+    pub(crate) const UNKNOWN: u8 = 2;
 }
 
 /// Values of `ContConn::life`.
@@ -1203,9 +1285,9 @@ impl ContConn {
     }
 
     /// Whether the registry may hand this connection to a new user: usable,
-    /// and no record of its chain retired.
+    /// and no record of its chain retired or being cleaned up.
     fn reusable(&self) -> Result<bool> {
-        Ok(self.usable()? && !self.native.chain_retired())
+        Ok(self.usable()? && !self.native.excluded())
     }
 
     /// `e`, unchanged; a `-DER_NO_HDL` marks this connection suspect.
@@ -1368,6 +1450,8 @@ impl ContConn {
     /// Close the handle once and give up the pool lease. Returns the first
     /// error.
     fn finish(&self) -> Result<()> {
+        #[cfg(all(test, feature = "mock"))]
+        self.backend.test_point("before daos_cont_close");
         if self
             .life
             .compare_exchange(
@@ -1421,6 +1505,18 @@ impl ContConn {
         let deadline = Deadline::after(timeout);
         #[cfg(all(test, feature = "mock"))]
         crate::gate::testing::note(crate::gate::testing::Note::Made("cont", deadline.id));
+        self.close_until(deadline)
+    }
+
+    /// [`ContConn::close`] with a deadline. A generation whose close
+    /// panicked gets `Busy` with all counts 0 at once, and nothing is
+    /// touched: such a generation is never closed again.
+    pub(crate) fn close_until(&self, deadline: Deadline) -> Result<()> {
+        // Before any lock: this may be a fork child.
+        self.stamp.check_cold()?;
+        if self.native.unknown() {
+            return Err(Error::busy(0, 0));
+        }
         // A standing error this call has seen or made.
         let known: RefCell<Option<Error>> = RefCell::new(None);
         // An error of a teardown this call ran to an unmounted end.
@@ -1719,7 +1815,7 @@ pub(crate) enum Key {
 }
 
 /// A connection of the registry's list of native handles.
-#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+#[derive(Clone)]
 pub(crate) enum Weakly {
     Pool(Weak<PoolConn>),
     Cont(Weak<ContConn>),
@@ -1729,7 +1825,6 @@ pub(crate) enum Weakly {
 /// connection while it lives.
 pub(crate) struct Entry {
     pub(crate) native: Arc<Native>,
-    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
     pub(crate) conn: Weakly,
 }
 
@@ -1741,7 +1836,7 @@ pub(crate) struct RegistryInner {
     system: Option<String>,
     /// System name reserved by connects in progress, with their count.
     pending_system: Option<(String, usize)>,
-    pending: HashSet<Key>,
+    pub(crate) pending: HashSet<Key>,
     pools: HashMap<(String, Access), Weak<PoolConn>>,
     conts: HashMap<(String, String, Access), Weak<ContConn>>,
     pub(crate) mounts: HashMap<(String, String, Access), Weak<MountRef>>,
@@ -1749,14 +1844,40 @@ pub(crate) struct RegistryInner {
     /// this registry whose native handle was not closed yet (see
     /// `ContConn::life`). Entries that read closed are dropped when a
     /// connection is stored.
-    open_conts: Vec<(String, String, Arc<AtomicU8>)>,
+    pub(crate) open_conts: Vec<(String, String, Arc<AtomicU8>)>,
     /// Every pool and container handle made through this registry whose
     /// native open succeeded, with its record. Pruned at every push: an
     /// entry whose handle is closed goes; one kept open for good stays.
     pub(crate) entries: Vec<Entry>,
+    /// `close_all` calls running.
+    pub(crate) closing_all: usize,
+    /// `shutdown` was called: admission stays closed.
+    pub(crate) shut_down: bool,
+    /// Raised every time admission closes.
+    pub(crate) admission_epoch: u64,
+    /// Outermost creations in progress (one per request that reserved a
+    /// key and has not given it back).
+    pub(crate) creating: usize,
+}
+
+/// Proof that admission was open, and when.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Admit {
+    epoch: u64,
 }
 
 impl RegistryInner {
+    /// Admission is open: no `close_all` runs and `shutdown` was not
+    /// called.
+    pub(crate) fn admission_open(&self) -> bool {
+        self.closing_all == 0 && !self.shut_down
+    }
+
+    /// Admission is open now and has not closed since `a` was taken.
+    fn admits(&self, a: Admit) -> bool {
+        self.admission_open() && a.epoch == self.admission_epoch
+    }
+
     fn check_system(&self, sys_key: &str) -> Result<()> {
         let sys = self
             .system
@@ -1880,19 +2001,98 @@ impl Drop for DestroyGuard<'_> {
     }
 }
 
-/// A key reserved by a connect in progress; unreserved on drop unless taken.
+thread_local! {
+    /// Reservations of this thread that are not given back: a nested
+    /// creation (a container for a mount, a pool for a container) is not
+    /// counted in `RegistryInner::creating`.
+    static RESERVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A key reserved by a connect in progress. Given back when dropped, on
+/// every path, an unwind included: the key is unreserved, `creating` is
+/// lowered when this reservation raised it, and waiters are woken. Dropped
+/// only with the registry lock released, since its drop takes it.
 struct Reservation<'a> {
     registry: &'a Registry,
-    key: Option<Key>,
+    key: Key,
+    counted: bool,
 }
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        if let Some(k) = self.key.take() {
-            let mut inner = self.registry.lock();
-            inner.unreserve(&k);
-            drop(inner);
-            self.registry.changed.notify_all();
+        let mut inner = self.registry.lock();
+        inner.unreserve(&self.key);
+        if self.counted {
+            inner.creating -= 1;
+        }
+        drop(inner);
+        let _ = RESERVED.try_with(|r| r.set(r.get().saturating_sub(1)));
+        self.registry.changed.notify_all();
+    }
+}
+
+/// Test hooks of one backend, run on whatever thread reaches them.
+#[cfg(all(test, feature = "mock"))]
+#[derive(Default)]
+pub(crate) struct Hooks {
+    #[allow(clippy::type_complexity)]
+    list: Mutex<
+        Vec<(
+            &'static str,
+            bool,
+            Option<Box<dyn FnMut(&dyn std::any::Any) + Send>>,
+        )>,
+    >,
+}
+
+#[cfg(all(test, feature = "mock"))]
+impl Hooks {
+    /// Run `f` once at the next point `name`.
+    pub(crate) fn set(
+        &self,
+        name: &'static str,
+        f: impl FnMut(&dyn std::any::Any) + Send + 'static,
+    ) {
+        self.list
+            .lock()
+            .unwrap()
+            .push((name, true, Some(Box::new(f))));
+    }
+
+    /// Run `f` at every point `name`.
+    pub(crate) fn record(
+        &self,
+        name: &'static str,
+        f: impl FnMut(&dyn std::any::Any) + Send + 'static,
+    ) {
+        self.list
+            .lock()
+            .unwrap()
+            .push((name, false, Some(Box::new(f))));
+    }
+
+    /// The point `name`: run the first hook set for it, with no lock held.
+    pub(crate) fn run(&self, name: &'static str, arg: &dyn std::any::Any) {
+        let (i, mut f, once) = {
+            let mut list = self.list.lock().unwrap();
+            let Some(i) = list.iter().position(|(n, _, f)| *n == name && f.is_some()) else {
+                return;
+            };
+            let once = list[i].1;
+            let f = list[i].2.take().expect("checked above");
+            if once {
+                list.remove(i);
+            }
+            (i, f, once)
+        };
+        f(arg);
+        if !once {
+            let mut list = self.list.lock().unwrap();
+            if let Some(slot) = list.get_mut(i) {
+                if slot.0 == name && slot.2.is_none() {
+                    slot.2 = Some(f);
+                }
+            }
         }
     }
 }
@@ -1901,8 +2101,17 @@ impl Drop for Reservation<'_> {
 /// backend).
 #[derive(Default)]
 pub(crate) struct Registry {
+    /// The helper thread of this backend, made at the first `close_all`
+    /// of the process it belongs to. First field: in a fork child nothing
+    /// of the registry is freed before the helper's drop has left it.
+    helper: OnceLock<Helper>,
     inner: Mutex<RegistryInner>,
-    changed: Condvar,
+    pub(crate) changed: Condvar,
+    /// Starts of the helper thread that fail on purpose.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) helper_fails: Arc<AtomicUsize>,
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) hooks: Arc<Hooks>,
 }
 
 /// System key of an optional system name.
@@ -1913,6 +2122,46 @@ pub(crate) fn system_key(sys_name: Option<&str>) -> String {
 impl Registry {
     pub(crate) fn lock(&self) -> MutexGuard<'_, RegistryInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Proof that admission is open now; [`Error::ShuttingDown`] when it
+    /// is closed.
+    pub(crate) fn admit(&self) -> Result<Admit> {
+        let inner = self.lock();
+        if !inner.admission_open() {
+            return Err(Error::ShuttingDown);
+        }
+        Ok(Admit {
+            epoch: inner.admission_epoch,
+        })
+    }
+
+    /// The helper of this backend for the process of `stamp`, made when
+    /// needed. `None` in another process than that of `stamp`.
+    pub(crate) fn helper(&self, stamp: Stamp) -> Option<&Helper> {
+        if stamp.is_foreign() {
+            return None;
+        }
+        let h = self.helper.get_or_init(|| {
+            Helper::new(
+                stamp,
+                #[cfg(all(test, feature = "mock"))]
+                Arc::clone(&self.helper_fails),
+            )
+        });
+        (!h.stamp().is_foreign()).then_some(h)
+    }
+
+    /// The helper, if one was made.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn helper_made(&self) -> Option<&Helper> {
+        self.helper.get()
+    }
+
+    /// Run the test hook `name` of this backend.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn hook(&self, name: &'static str, arg: &dyn std::any::Any) {
+        self.hooks.run(name, arg);
     }
 
     /// Return the live entry for `key` (found with `lookup`) or create it with
@@ -1945,13 +2194,20 @@ impl Registry {
         let mut links: Vec<Link> = Vec::new();
         let mut inner = self.lock();
         loop {
+            // Every time: at the first look, after a wait for the key and
+            // after a probe.
+            if !inner.admits(req.admit) {
+                drop(inner);
+                drop((unused, links));
+                return Err(Error::ShuttingDown);
+            }
             if let Err(e) = inner.check_system(sys_key) {
                 drop(inner);
                 drop((unused, links));
                 return Err(e);
             }
             if let Some(p) = &parent {
-                if p.chain_retired() {
+                if p.excluded() {
                     drop(inner);
                     drop((unused, links));
                     return Err(Error::Closed);
@@ -2002,33 +2258,71 @@ impl Registry {
             }
             // Look again only once the reservation of this key is gone, so
             // an entry is set aside at most once per reservation, not once
-            // per notification of the shared condition variable.
+            // per notification of the shared condition variable. A closing
+            // of admission ends the wait too.
+            #[cfg(all(test, feature = "mock"))]
+            self.hook("WaiterWaits", &());
             inner = self
                 .changed
-                .wait_while(inner, |i| i.pending.contains(&key))
+                .wait_while(inner, |i| i.pending.contains(&key) && i.admits(req.admit))
                 .unwrap_or_else(|e| e.into_inner());
+            #[cfg(all(test, feature = "mock"))]
+            {
+                drop(inner);
+                self.hook("WaiterWoke", &());
+                inner = self.lock();
+            }
         }
         inner.reserve(&key, sys_key);
-        drop(inner);
-        drop((unused, links));
-        // Unreserves the key if `create` panics, so later requests for it
-        // do not wait forever.
-        let mut reservation = Reservation {
-            registry: self,
-            key: Some(key),
-        };
-        let result = create();
-        let key = reservation.key.take().expect("set above");
-        let mut inner = self.lock();
-        inner.unreserve(&key);
-        if let Ok(v) = &result {
-            inner.system.get_or_insert_with(|| sys_key.to_string());
-            record(&mut inner, v);
-            store(&mut inner, v);
+        let counted = RESERVED.with(|r| {
+            let outermost = r.get() == 0;
+            r.set(r.get() + 1);
+            outermost
+        });
+        if counted {
+            inner.creating += 1;
         }
         drop(inner);
-        self.changed.notify_all();
-        result
+        drop((unused, links));
+        // Given back on every path, also when `create` panics.
+        let reservation = Reservation {
+            registry: self,
+            key,
+            counted,
+        };
+        let result = create();
+        let mut inner = self.lock();
+        match result {
+            Err(e) => {
+                // A request that began before admission closed is told
+                // about the closing first.
+                let e = if inner.admits(req.admit) {
+                    e
+                } else {
+                    Error::ShuttingDown
+                };
+                drop(inner);
+                drop(reservation);
+                Err(e)
+            }
+            Ok(v) => {
+                inner.system.get_or_insert_with(|| sys_key.to_string());
+                // Recorded always: a native handle was opened.
+                record(&mut inner, &v);
+                if !inner.admits(req.admit) {
+                    // Refused: the value is closed again while its key is
+                    // still reserved.
+                    drop(inner);
+                    drop(v);
+                    drop(reservation);
+                    return Err(Error::ShuttingDown);
+                }
+                store(&mut inner, &v);
+                drop(inner);
+                drop(reservation);
+                Ok(v)
+            }
+        }
     }
 
     /// Reserve the container keys of `(pool, cont)` in both access modes for
@@ -2070,9 +2364,10 @@ impl Registry {
         })
     }
 
-    /// A request value for one public call.
+    /// A request value for one public call: [`Error::ShuttingDown`] while
+    /// admission is closed.
     pub(crate) fn request(&self) -> Result<Request> {
-        Ok(Request::new())
+        Ok(Request::new(self.admit()?))
     }
 
     /// The shared pool connection for `(name, access)`.
@@ -2115,7 +2410,7 @@ impl Registry {
             },
             |r, p| r.record(&p.native, Weakly::Pool(Arc::downgrade(p))),
             |r, p| {
-                if p.native.chain_retired() {
+                if p.native.excluded() {
                     return;
                 }
                 r.pools.retain(|_, w| w.strong_count() > 0);
@@ -2153,7 +2448,7 @@ impl Registry {
             match self.container_on_for(req, &p, cont) {
                 // The pool chosen was retired meanwhile, for one by the
                 // probe of its cached container: choose a pool again.
-                Err(Error::Closed) if p.native.chain_retired() => continue,
+                Err(Error::Closed) if p.native.excluded() => continue,
                 r => return r,
             }
         }
@@ -2203,7 +2498,7 @@ impl Registry {
                     .push((c.pool_name.clone(), c.name.clone(), Arc::clone(&c.life)));
             },
             |r, c| {
-                if c.native.chain_retired() {
+                if c.native.excluded() {
                     return;
                 }
                 r.conts.retain(|_, w| w.strong_count() > 0);

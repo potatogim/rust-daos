@@ -518,6 +518,10 @@ impl Pool {
     ///
     /// On an inherited handle `close` returns [`Error::Forked`] before any
     /// DAOS call when the process check at entry fails.
+    ///
+    /// A connection whose close by [`close_all`](crate::close_all) panicked
+    /// is kept open for good: `close` returns [`Error::Busy`] with all counts
+    /// 0 at once and touches nothing, also on a retry.
     pub fn close(&self, timeout: Duration) -> Result<()> {
         self.conn.close(timeout)
     }

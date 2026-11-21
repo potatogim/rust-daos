@@ -23,7 +23,9 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::{
+    Arc, Condvar, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
@@ -85,6 +87,31 @@ impl Deadline {
         match self.at {
             None => cap,
             Some(at) => cap.min(at.saturating_duration_since(now())),
+        }
+    }
+
+    /// Wait on `cv` with `guard` until `done` is true or this deadline has
+    /// passed; returns the guard. Test builds wake up every millisecond, so
+    /// that a test clock moved by another thread ends the wait.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) fn wait<'a, T>(
+        &self,
+        cv: &Condvar,
+        mut guard: MutexGuard<'a, T>,
+        mut done: impl FnMut(&mut T) -> bool,
+    ) -> MutexGuard<'a, T> {
+        loop {
+            if done(&mut guard) || self.expired() {
+                return guard;
+            }
+            #[cfg(all(test, feature = "mock"))]
+            let step = self.left(Duration::from_millis(1));
+            #[cfg(not(all(test, feature = "mock")))]
+            let step = self.left(Duration::from_secs(3600));
+            guard = cv
+                .wait_timeout(guard, step)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 }
@@ -385,30 +412,6 @@ impl Gate {
         }
     }
 
-    /// Close the gate when `precheck` returns [`Check::Ready`] with the gate
-    /// held exclusively, and only then. The precheck gets the deadline. On
-    /// [`Check::Wait`] the gate is released again and the check repeated
-    /// until the deadline; then that error is returned. On [`Check::Fail`]
-    /// its error is returned at once. In both cases the gate is not marked
-    /// closed.
-    ///
-    /// Returns `Ok(None)` when the gate was already closed and `Ok(Some(_))`
-    /// with the result of `teardown` otherwise.
-    pub(crate) fn close_when<T>(
-        &self,
-        timeout: Duration,
-        precheck: impl FnMut(Deadline) -> Check,
-        teardown: impl FnOnce() -> T,
-    ) -> Result<Option<T>> {
-        self.close_by(
-            Deadline::after(timeout),
-            || None,
-            precheck,
-            |last, _| Final::Error(last.reason()),
-            teardown,
-        )
-    }
-
     /// The exclusive guard, if no one holds the gate and no lease is
     /// left. A poisoned lock is taken as it is: the flag it guards is a
     /// plain `bool`. The leases are read with the guard held: no pass
@@ -548,6 +551,7 @@ pub(crate) mod testing {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     type HookFn = Rc<RefCell<dyn FnMut(&dyn Any)>>;
@@ -571,10 +575,16 @@ pub(crate) mod testing {
         Handed(u64),
     }
 
+    type SharedClock = Arc<Mutex<Option<Instant>>>;
+    type SharedNotes = Arc<Mutex<Option<Vec<Note>>>>;
+
     thread_local! {
         static HOOKS: RefCell<Vec<Hook>> = const { RefCell::new(Vec::new()) };
-        static CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
-        static NOTES: RefCell<Option<Vec<Note>>> = const { RefCell::new(None) };
+        /// The clock of this thread; a helper thread adopts the clock of
+        /// the thread whose job it runs.
+        static CLOCK: RefCell<SharedClock> = RefCell::new(Arc::new(Mutex::new(None)));
+        /// The deadline recorder of this thread, shared in the same way.
+        static NOTES: RefCell<SharedNotes> = RefCell::new(Arc::new(Mutex::new(None)));
         /// A gate whose expiry check must find the deadline passed.
         static MUST_EXPIRE: Cell<Option<usize>> = const { Cell::new(None) };
     }
@@ -606,12 +616,35 @@ pub(crate) mod testing {
         add(name, key, false, Rc::new(RefCell::new(f)));
     }
 
-    /// Remove every hook of this thread.
+    /// Remove every hook of this thread, and give it a clock and a
+    /// recorder of its own again.
     pub(crate) fn clear() {
         HOOKS.with(|h| h.borrow_mut().clear());
-        CLOCK.with(|c| c.set(None));
-        NOTES.with(|n| *n.borrow_mut() = None);
+        CLOCK.with(|c| *c.borrow_mut() = Arc::new(Mutex::new(None)));
+        NOTES.with(|n| *n.borrow_mut() = Arc::new(Mutex::new(None)));
         MUST_EXPIRE.with(|m| m.set(None));
+    }
+
+    /// The clock and the deadline recorder of a thread.
+    pub(crate) struct Context {
+        clock: SharedClock,
+        notes: SharedNotes,
+    }
+
+    /// The clock and recorder of this thread, to be adopted by another.
+    pub(crate) fn context() -> Context {
+        Context {
+            clock: CLOCK.with(|c| Arc::clone(&c.borrow())),
+            notes: NOTES.with(|n| Arc::clone(&n.borrow())),
+        }
+    }
+
+    /// Use `ctx` on this thread; returns what was used before.
+    pub(crate) fn adopt(ctx: Context) -> Context {
+        Context {
+            clock: CLOCK.with(|c| std::mem::replace(&mut *c.borrow_mut(), ctx.clock)),
+            notes: NOTES.with(|n| std::mem::replace(&mut *n.borrow_mut(), ctx.notes)),
+        }
     }
 
     /// The point `name` with `key`: run the first matching hook.
@@ -648,21 +681,24 @@ pub(crate) mod testing {
 
     /// Stand the clock of this thread still at `t` (`None`: the real one).
     pub(crate) fn set_clock(t: Option<Instant>) {
-        CLOCK.with(|c| c.set(t));
+        CLOCK.with(|c| *c.borrow().lock().unwrap() = t);
     }
 
     pub(crate) fn clock() -> Option<Instant> {
-        CLOCK.with(Cell::get)
+        CLOCK
+            .try_with(|c| *c.borrow().lock().unwrap())
+            .ok()
+            .flatten()
     }
 
     /// Start recording deadline notes on this thread.
     pub(crate) fn start_notes() {
-        NOTES.with(|n| *n.borrow_mut() = Some(Vec::new()));
+        NOTES.with(|n| *n.borrow().lock().unwrap() = Some(Vec::new()));
     }
 
     /// The notes recorded since [`start_notes`]; recording stops.
     pub(crate) fn take_notes() -> Vec<Note> {
-        NOTES.with(|n| n.borrow_mut().take().unwrap_or_default())
+        NOTES.with(|n| n.borrow().lock().unwrap().take().unwrap_or_default())
     }
 
     /// Panic at once when gate `key` finds a deadline not passed.
@@ -671,8 +707,8 @@ pub(crate) mod testing {
     }
 
     pub(crate) fn note(n: Note) {
-        NOTES.with(|v| {
-            if let Some(v) = v.borrow_mut().as_mut() {
+        let _ = NOTES.try_with(|v| {
+            if let Some(v) = v.borrow().lock().unwrap().as_mut() {
                 v.push(n);
             }
         });

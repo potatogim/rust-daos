@@ -344,6 +344,12 @@ impl MemDfs {
         rc
     }
 
+    /// The whole call log so far.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn log(&self) -> Vec<Logged> {
+        self.log.lock().unwrap().clone()
+    }
+
     /// The call log so far, for calls named `op`.
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn log_of(&self, op: &str) -> Vec<Logged> {
@@ -467,6 +473,27 @@ impl MemDfs {
         }
     }
 
+    /// [`close_all`](crate::close_all) for this backend: close admission,
+    /// close every pool and container handle of it that can be closed
+    /// within `timeout` on its own helper thread, and accept new connects
+    /// again. In a fork child it returns an empty report and does nothing.
+    pub fn close_all(&self, timeout: Duration) -> crate::CloseReport {
+        if self.stamp.check_cold().is_err() {
+            return crate::CloseReport::default();
+        }
+        crate::shutdown::close_all_on(&self.registry, self.stamp, timeout, false)
+    }
+
+    /// [`shutdown`](crate::shutdown) for this backend: [`MemDfs::close_all`],
+    /// and admission stays closed for good. In a fork child it returns an
+    /// empty report and does nothing.
+    pub fn shutdown(&self, timeout: Duration) -> crate::CloseReport {
+        if self.stamp.check_cold().is_err() {
+            return crate::CloseReport::default();
+        }
+        crate::shutdown::close_all_on(&self.registry, self.stamp, timeout, true)
+    }
+
     /// The servers forget every open pool handle and the container handles
     /// opened on them, as after a pool eviction. The local records stay:
     /// afterwards data and query calls with such a handle return
@@ -583,15 +610,6 @@ impl MemDfs {
     fn enter(&self, op: &str) -> Option<c_int> {
         #[cfg(all(test, feature = "mock"))]
         self.total.fetch_add(1, Ordering::SeqCst);
-        #[cfg(all(test, feature = "mock"))]
-        {
-            let mut p = self.panics.lock().unwrap();
-            if let Some(i) = p.iter().position(|x| x == op) {
-                p.remove(i);
-                drop(p);
-                panic!("test action: {op} panics");
-            }
-        }
         *self
             .calls
             .lock()
@@ -622,6 +640,16 @@ impl MemDfs {
             #[cfg(all(test, feature = "mock"))]
             if let Some(rc) = g.fail {
                 return Some(rc);
+            }
+        }
+        // After a pause: a parked call can be made to panic once released.
+        #[cfg(all(test, feature = "mock"))]
+        {
+            let mut p = self.panics.lock().unwrap();
+            if let Some(i) = p.iter().position(|x| x == op) {
+                p.remove(i);
+                drop(p);
+                panic!("test action: {op} panics");
             }
         }
         let mut faults = self.faults.lock().unwrap();
@@ -753,6 +781,16 @@ macro_rules! tri {
 unsafe impl Raw for MemDfs {
     fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    #[cfg(all(test, feature = "mock"))]
+    fn test_point(&self, name: &str) {
+        let mut p = self.panics.lock().unwrap();
+        if let Some(i) = p.iter().position(|x| x == name) {
+            p.remove(i);
+            drop(p);
+            panic!("test action: panic {name}");
+        }
     }
 
     #[cfg(all(test, feature = "mock"))]

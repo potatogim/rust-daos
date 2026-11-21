@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use crate::conn::{state, Access, ContConn, Key, Link, Native, Parent, Registry};
+use crate::conn::{state, Access, ContConn, Key, Link, Native, Parent, Registry, Request};
 use crate::error::{Error, Result};
 use crate::fork::Stamp;
 use crate::gate::{Begun, Check, Deadline, Final, Gate, Gated, Pass, TryBegin};
@@ -439,10 +439,10 @@ impl Mount {
         inner.mounts.retain(|_, w| !w.ptr_eq(&self.view));
     }
 
-    /// Whether the registry may hand this mount to a new user: open, and
-    /// not retired along its chain.
+    /// Whether the registry may hand this mount to a new user: open, not
+    /// retired along its chain, and its container not being cleaned up.
     fn reusable(&self) -> Result<bool> {
-        Ok(self.live()? && !self.chain_retired())
+        Ok(self.live()? && !self.chain_retired() && !self.native.chain_leaving())
     }
 
     /// The mount gate.
@@ -1017,6 +1017,8 @@ pub(crate) fn mount(
         |m| m.reusable(),
         suspect_below,
         || {
+            #[cfg(all(test, feature = "mock"))]
+            registry.hook("BeforeNestedLookup", &());
             let attempt = || {
                 let cont = registry.container_for(
                     &req,
@@ -1042,19 +1044,30 @@ pub(crate) fn mount(
 }
 
 /// The shared mount on an existing container connection.
+#[cfg(all(test, feature = "mock"))]
 pub(crate) fn mount_on(
     cont: &Arc<ContConn>,
     sys_name: Option<String>,
     options: &MountOptions,
 ) -> Result<Arc<MountRef>> {
+    let req = cont.backend.registry().request()?;
+    mount_on_for(&req, cont, sys_name, options)
+}
+
+/// [`mount_on`] for a request.
+pub(crate) fn mount_on_for(
+    req: &Request,
+    cont: &Arc<ContConn>,
+    sys_name: Option<String>,
+    options: &MountOptions,
+) -> Result<Arc<MountRef>> {
     let registry = cont.backend.registry();
-    let req = registry.request()?;
     let sys_key = crate::conn::system_key(sys_name.as_deref());
     let key = (cont.pool_name.clone(), cont.name.clone(), cont.access);
     // A container whose chain is retired gets no new mount; a marked one
     // is probed first.
     registry.acquire::<MountRef>(
-        &req,
+        req,
         Key::Mount(key.0.clone(), key.1.clone(), key.2),
         &sys_key,
         Some(Parent::Cont(cont)),
@@ -1090,7 +1103,7 @@ fn suspect_below(m: &Arc<MountRef>) -> Option<Link> {
 /// Publish a new mount, unless its chain is retired: such a mount works
 /// and is returned, but is not shared.
 fn store_mount(r: &mut crate::conn::RegistryInner, m: &Arc<MountRef>) {
-    if m.chain_retired() {
+    if m.chain_retired() || m.native.chain_leaving() {
         return;
     }
     r.mounts.retain(|_, w| w.strong_count() > 0);

@@ -1546,8 +1546,157 @@ fn libdaos_last_close_no_reinit() {
     assert!(!ctl.trace().contains("fini"));
 }
 
+/// The connect calls of the C mock so far.
+fn connect_calls(ctl: &MockCtl) -> [u64; 3] {
+    ["daos_pool_connect", "daos_cont_open", "dfs_mount"].map(|op| ctl.calls(op))
+}
+
+fn close_all_then_connect_again() {
+    init_mock(MockVariant::Full);
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    dfs.write("/close-all", b"data").unwrap();
+    let r = daos::close_all(T).unwrap();
+    assert_eq!(
+        (r.mounts_closed, r.containers_closed, r.pools_closed),
+        (1, 1, 1),
+        "{r:?}"
+    );
+    assert!(dfs.is_closed());
+    let again = Dfs::connect("pool", "cont").unwrap();
+    assert!(again.generation() > dfs.generation());
+    assert_eq!(again.read("/close-all").unwrap(), b"data");
+}
+
+fn connect_is_refused_while_close_all_runs() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    ctl.set_hold("dfs_umount", true);
+    let closer = thread::spawn(|| daos::close_all(T));
+    assert!(wait_for(|| ctl.held("dfs_umount")), "dfs_umount never held");
+    let calls = connect_calls(&ctl);
+    let r = thread::spawn(|| Dfs::connect("pool", "other").map(|_| ()))
+        .join()
+        .unwrap();
+    assert!(matches!(r, Err(Error::ShuttingDown)), "{r:?}");
+    assert_eq!(connect_calls(&ctl), calls);
+    ctl.set_hold("dfs_umount", false);
+    closer.join().unwrap().unwrap();
+    drop(dfs);
+    Dfs::connect("pool", "other").unwrap();
+}
+
+fn shutdown_refuses_new_connects() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    drop(Dfs::connect("pool", "cont").unwrap());
+    let r = daos::shutdown(T);
+    assert!(r.first_error.is_none(), "{r:?}");
+    let calls = connect_calls(&ctl);
+    assert!(matches!(
+        Dfs::connect("pool", "cont"),
+        Err(Error::ShuttingDown)
+    ));
+    assert!(matches!(
+        daos::Pool::connect("pool"),
+        Err(Error::ShuttingDown)
+    ));
+    assert!(matches!(
+        daos::Container::open("pool", "cont"),
+        Err(Error::ShuttingDown)
+    ));
+    assert_eq!(connect_calls(&ctl), calls);
+    assert!(matches!(daos::init_state(), daos::InitState::Ready(_)));
+}
+
+fn close_all_before_init_and_in_a_child() {
+    let ctl = MockCtl::open(MockVariant::Full);
+    let calls = connect_calls(&ctl);
+    assert!(matches!(daos::close_all(T), Err(Error::NotInitialized)));
+    assert!(matches!(
+        daos::init_state(),
+        daos::InitState::NotInitialized
+    ));
+    let r = daos::shutdown(T);
+    assert_eq!(
+        (r.containers_closed, r.pools_closed, r.remaining),
+        (0, 0, daos::Remaining::default())
+    );
+    assert!(r.first_error.is_none());
+    assert_eq!(connect_calls(&ctl), calls);
+    init_mock(MockVariant::Full);
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    let calls = connect_calls(&ctl);
+    let code = fork_and_wait(move || {
+        if !matches!(daos::close_all(T), Err(Error::Forked { .. })) {
+            return 2;
+        }
+        let r = daos::shutdown(T);
+        if r.containers_closed != 0 || r.first_error.is_some() {
+            return 3;
+        }
+        let path = mock_lib(MockVariant::Full);
+        // SAFETY: the child has one thread.
+        if !matches!(
+            unsafe { daos::init(&InitOptions::new().library_path(path)) },
+            Err(Error::Forked { .. })
+        ) {
+            return 4;
+        }
+        if connect_calls(&ctl) != calls {
+            return 5;
+        }
+        0
+    });
+    assert_eq!(code, 0);
+    dfs.write("/parent", b"1").unwrap();
+}
+
+fn child_of_a_parent_that_only_loaded_the_library() {
+    std::env::set_var(daos::LIBDFS_ENV, mock_lib(MockVariant::Full));
+    daos::library_info().unwrap();
+    let code = fork_and_wait(|| {
+        // SAFETY: the child has one thread.
+        if unsafe { daos::init(&InitOptions::default()) }.is_err() {
+            return 2;
+        }
+        let dfs = Dfs::connect("pool", "cont").unwrap();
+        let r = daos::close_all(Duration::from_secs(1)).unwrap();
+        if (r.mounts_closed, r.containers_closed, r.pools_closed) != (1, 1, 1) {
+            return 3;
+        }
+        drop(dfs);
+        if Dfs::connect("pool", "cont").is_err() {
+            return 4;
+        }
+        let _ = daos::shutdown(Duration::from_secs(1));
+        if !matches!(Dfs::connect("pool", "cont"), Err(Error::ShuttingDown)) {
+            return 5;
+        }
+        0
+    });
+    assert_eq!(code, 0);
+}
+
 fn main() {
     let cases = [
+        case("close_all_then_connect_again", close_all_then_connect_again),
+        case(
+            "connect_is_refused_while_close_all_runs",
+            connect_is_refused_while_close_all_runs,
+        ),
+        case(
+            "shutdown_refuses_new_connects",
+            shutdown_refuses_new_connects,
+        ),
+        case(
+            "close_all_before_init_and_in_a_child",
+            close_all_before_init_and_in_a_child,
+        ),
+        case(
+            "child_of_a_parent_that_only_loaded_the_library",
+            child_of_a_parent_that_only_loaded_the_library,
+        ),
         case("libdaos_walk_and_close_order", libdaos_walk_and_close_order),
         case("libdaos_lazy_missing_group", libdaos_lazy_missing_group),
         case("libdaos_key2big_rules", libdaos_key2big_rules),

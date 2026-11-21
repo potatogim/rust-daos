@@ -102,6 +102,13 @@ macro_rules! raw_api {
                 panic!("this backend has no connection registry")
             }
 
+            /// A named point of the crate's own code where the in-memory
+            /// backend of the tests can act.
+            #[cfg(all(test, feature = "mock"))]
+            fn test_point(&self, name: &str) {
+                let _ = name;
+            }
+
             $( $(
                 #[allow(clippy::too_many_arguments)]
                 unsafe fn $name(&self, $( $arg: $ty ),*) -> $ret {

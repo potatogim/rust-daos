@@ -399,6 +399,41 @@ match dfs.metadata("/maybe") {
 # Ok(()) }
 ```
 
+## Closing everything
+
+`daos::close_all(timeout)` closes every pool and container handle of the
+process that can be closed and reports what it did (`CloseReport`);
+`daos::shutdown(timeout)` does the same and then refuses new connects for
+the rest of the process. While `close_all` runs, `Dfs::connect`,
+`Pool::connect`, `Container::open`, `Pool::open_container` and
+`Container::mount_dfs` return `Error::ShuttingDown`, also when they began
+before it: a connection such a call had made is closed again first.
+
+Containers are closed before pools, and DFS mounts before their container.
+A handle stays open when it is in use at the deadline (a running call, an
+open transaction, a DFS mount with a call) or when it is kept open for good
+(see `Container::close`); `CloseReport::remaining` counts what stayed open
+and `first_error` gives the reason. Retired connections are closed as well.
+
+The timeout bounds the wait for creations in progress, the wait for the
+helper thread, and inside each close the waits for gates, calls,
+transactions and unmounts of other threads. A native call that has begun is
+not cut short: a close that started goes on after the call returned
+(`teardown_unfinished`). Every handle is tried once before any waiting
+starts, which keeps one busy handle from using the whole timeout; it does
+not help against a native call that hangs. A started close of a container
+includes the disconnect of its pool when it held the pool's last reference.
+`Duration::ZERO` closes nothing and only reports.
+
+The closes run on one helper thread per backend ("daos-helper"), started at
+the first call. When it cannot be started, the call returns at once with
+`first_error` set to `Error::Unsupported { what: "the helper thread" }`,
+printed as "could not start the helper thread"; nothing was closed, and the
+next call tries again. Neither call is for signal handlers, and nothing is
+forced. Before `init` `close_all` returns `Error::NotInitialized` and
+`shutdown` an empty report; in a refused fork child `Error::Forked` and an
+empty report.
+
 ## When the servers forget a handle
 
 The servers can forget a pool or container handle that this process still

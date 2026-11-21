@@ -189,7 +189,7 @@ impl Error {
             | Error::InvalidArgument(_)
             | Error::BufferTooSmall { .. } => ErrorClass::InvalidInput,
             Error::Forked { .. } => ErrorClass::Forked,
-            Error::Closed => ErrorClass::Closed,
+            Error::Closed | Error::ShuttingDown => ErrorClass::Closed,
             Error::Busy { .. } => ErrorClass::Busy,
             Error::NotInitialized => ErrorClass::NotInitialized,
         }
@@ -268,6 +268,7 @@ impl Error {
             | Error::NotUtf8 { .. }
             | Error::Unsupported { .. }
             | Error::Closed
+            | Error::ShuttingDown
             | Error::Busy { .. } => ErrorScope::Local,
         }
     }
@@ -768,6 +769,7 @@ mod tests {
         assert!(!Error::daos("x", -DerCode::TX_RESTART.value()).is_transient());
         assert!(!Error::daos("x", -DerCode::NO_HDL.value()).is_transient());
         assert!(!Error::Closed.is_transient());
+        assert!(!Error::ShuttingDown.is_transient());
         assert!(!Error::Forked {
             created_pid: 1,
             current_pid: 2
@@ -802,6 +804,7 @@ mod tests {
         assert_eq!(class("BufferTooSmall"), InvalidInput);
         assert_eq!(class("Forked"), Forked);
         assert_eq!(class("Closed"), Closed);
+        assert_eq!(class("ShuttingDown"), Closed);
         assert_eq!(class("Busy"), Busy);
         assert_eq!(class("NotInitialized"), NotInitialized);
         // A call on a transaction after DER_TX_RESTART is refused locally.
@@ -998,6 +1001,7 @@ mod tests {
             "NotUtf8",
             "Unsupported",
             "Closed",
+            "ShuttingDown",
             "Busy",
         ] {
             assert_eq!(scope(name), Local, "{name}");

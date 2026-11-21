@@ -639,6 +639,47 @@ fn generations_and_probe_on_live_handles() {
     finish(dfs, &base);
 }
 
+fn close_all_then_reconnect() {
+    let (e, dfs, base) = setup();
+    let p = format!("{base}/c");
+    dfs.write(&p, b"before").unwrap();
+    let (gm, gc) = (
+        dfs.generation(),
+        dfs.container_handle().unwrap().generation(),
+    );
+    let r = daos::close_all(T).unwrap();
+    println!("close_all: {r:?}");
+    assert_eq!(
+        (r.mounts_closed, r.containers_closed, r.pools_closed),
+        (1, 1, 1)
+    );
+    assert_eq!(r.remaining, daos::Remaining::default());
+    let again = connect(&e, false);
+    assert!(again.generation() > gm);
+    assert!(again.container_handle().unwrap().generation() > gc);
+    assert_eq!(again.read(&p).unwrap(), b"before");
+    finish(again, &base);
+}
+
+fn shutdown_is_terminal_on_real_daos() {
+    let (e, dfs, base) = setup();
+    dfs.remove_all(&base).unwrap();
+    let r = daos::shutdown(T);
+    println!("shutdown: {r:?}");
+    assert!(r.first_error.is_none());
+    let opts = ConnectOptions::new(&e.pool, &e.cont);
+    assert!(matches!(Dfs::connect_with(&opts), Err(Error::ShuttingDown)));
+    assert!(matches!(
+        daos::Pool::connect(&e.pool),
+        Err(Error::ShuttingDown)
+    ));
+    assert!(matches!(
+        daos::Container::open(&e.pool, &e.cont),
+        Err(Error::ShuttingDown)
+    ));
+    assert!(matches!(daos::init_state(), daos::InitState::Ready(_)));
+}
+
 /// Run by hand only (see tests/README.md): the runner makes a pool with
 /// `dmg` and destroys it afterwards; this case evicts its handles and
 /// prints what the crate and DAOS answer.
@@ -950,6 +991,11 @@ fn main() {
         case(
             "generations_and_probe_on_live_handles",
             generations_and_probe_on_live_handles,
+        ),
+        case("close_all_then_reconnect", close_all_then_reconnect),
+        case(
+            "shutdown_is_terminal_on_real_daos",
+            shutdown_is_terminal_on_real_daos,
         ),
         case("manual_evicted_pool_handles", manual_evicted_pool_handles),
         case("helper_remove_recreate", helper_remove_recreate),

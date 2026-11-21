@@ -46,6 +46,11 @@ harness = false
 required-features = ["mock"]
 
 [[test]]
+name = "fork_single"
+harness = false
+required-features = ["mock"]
+
+[[test]]
 name = "dlopen_mock"
 harness = false
 

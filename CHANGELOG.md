@@ -68,11 +68,26 @@ minor-version change and are listed here.
   marks its connection, and the crate probes a marked connection once per
   request before it shares it or opens a child on it. Ordinary calls never
   probe.
+- `daos::close_all(timeout)` and `daos::shutdown(timeout)`, with
+  `CloseReport` and `Remaining`: close every pool and container handle of
+  the process that can be closed within the timeout, children first, on a
+  helper thread; handles in use or kept open for good stay open and are
+  reported. While a call runs, and for good after `shutdown`, connects,
+  opens and mounts return the new `Error::ShuttingDown` (class `Closed`,
+  scope `Local`, not transient), also when they began before the call.
+  `mock::MemDfs::close_all` and `shutdown` do the same for one in-memory
+  backend.
 - `mock::MemDfs::evict_pool_handles`, `evict_container_handles` and
   `evict_object_handles` (feature `mock`): the servers forget the open
   handles while their local records stay, as after an eviction.
 
 ### Changed
+- The crate may start one helper thread ("daos-helper") per backend, at the
+  first `close_all` or `shutdown`.
+- A container connection whose close by `close_all` panicked is kept open
+  for good: later closes return `Busy` with all counts 0 at once, and
+  neither a drop nor a release closes it. The last drop of a pool
+  connection with such a container leaves the pool open as well.
 - `Container::close` with more than one DFS mount in use: when the close
   returns `Busy`, or `Forked` from the check of a mount, this call has
   unmounted none of the mounts that have users. Once it has begun to unmount
