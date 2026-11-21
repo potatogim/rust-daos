@@ -425,6 +425,12 @@ impl Container {
     /// a `dfs_release` error of that unmount is reported only when this call
     /// closes the container.
     ///
+    /// With more than one DFS mount in use: when the close returns `Busy`, or
+    /// `Forked` from the check of a mount, this call has unmounted none of the
+    /// mounts that have users. Once it has begun to unmount them and an unmount
+    /// fails, the mounts unmounted before it stay unmounted, and this call does not
+    /// try the later ones.
+    ///
     /// When the mounts cannot be examined by the deadline (the list is held
     /// by another thread, one that examines it included, or mounts are still
     /// being added or removed), the result is an error of the second kind

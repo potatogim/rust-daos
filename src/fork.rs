@@ -736,6 +736,8 @@ pub(crate) mod testing {
         static PID_FAULT_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
         /// The next read of `raw_pid()` returns -1.
         static PID_FAULT_ARMED: Cell<bool> = const { Cell::new(false) };
+        /// Points of the label to pass before the one that arms.
+        static PID_FAULT_SKIP: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) static MAP_DISABLED: AtomicBool = AtomicBool::new(false);
@@ -840,6 +842,18 @@ pub(crate) mod testing {
     /// of `raw_pid()` returns -1. Panics when the label was not reached or
     /// its read was not made.
     pub(crate) fn with_pid_fault_at<R>(label: &'static str, f: impl FnOnce() -> R) -> R {
+        with_pid_fault_at_nth(label, 0, f)
+    }
+
+    /// As [`with_pid_fault_at`], armed by the point of `label` reached after
+    /// `skip` earlier ones of the same label.
+    #[cfg(feature = "mock")]
+    pub(crate) fn with_pid_fault_at_nth<R>(
+        label: &'static str,
+        skip: usize,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        let skipped = set(&PID_FAULT_SKIP, skip);
         let at = set(&PID_FAULT_AT, Some(label));
         let armed = set(&PID_FAULT_ARMED, false);
         let r = f();
@@ -847,6 +861,7 @@ pub(crate) mod testing {
         let consumed = !PID_FAULT_ARMED.with(Cell::get);
         drop(armed);
         drop(at);
+        drop(skipped);
         assert!(reached, "fault point {label} was not reached");
         assert!(consumed, "no pid read followed fault point {label}");
         r
@@ -856,6 +871,10 @@ pub(crate) mod testing {
     /// label is consumed once.
     pub(crate) fn fault_point(label: &'static str) {
         if PID_FAULT_AT.with(Cell::get) == Some(label) {
+            if PID_FAULT_SKIP.with(|c| c.get()) > 0 {
+                PID_FAULT_SKIP.with(|c| c.set(c.get() - 1));
+                return;
+            }
             PID_FAULT_AT.with(|c| c.set(None));
             PID_FAULT_ARMED.with(|a| a.set(true));
         }

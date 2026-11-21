@@ -37,7 +37,7 @@ use std::time::Duration;
 use crate::conn::{state, Access, ContConn, Key, Native, Registry};
 use crate::error::{Error, Result};
 use crate::fork::Stamp;
-use crate::gate::{Check, Deadline, Final, Gate, Gated, Pass};
+use crate::gate::{Begun, Check, Deadline, Final, Gate, Gated, Pass, TryBegin};
 use crate::path;
 use crate::sys::api::Raw;
 use crate::sys::{self, dfs_obj_t, dfs_t};
@@ -267,6 +267,59 @@ pub(crate) enum Unmount {
     Elsewhere,
     /// This call ran the teardown; its result.
     Done(Result<()>),
+}
+
+/// One try of a mount gate for a container close (see [`Mount::begin_now`]).
+pub(crate) enum BeginUnmount<'a> {
+    /// The process check failed. Nothing was touched.
+    Refused(Error),
+    /// Others hold the mount gate, or leases of it are left: the gate's own
+    /// `Busy`. Nothing was touched.
+    Busy(Error),
+    /// A close marked the mount gate closed before.
+    Elsewhere,
+    /// The mount gate is held exclusively until committed or dropped.
+    Begun(Unmounting<'a>),
+}
+
+/// A mount whose gate is held exclusively by a container close. Dropped
+/// without [`Unmounting::commit`], it gives the gate back unchanged.
+pub(crate) struct Unmounting<'a> {
+    mount: &'a Arc<Mount>,
+    begun: Begun<'a>,
+}
+
+impl Unmounting<'_> {
+    /// The mount.
+    pub(crate) fn mount(&self) -> &Arc<Mount> {
+        self.mount
+    }
+
+    /// A users' handle of the mount, while a user is left.
+    pub(crate) fn user(&self) -> Option<Arc<MountRef>> {
+        self.mount.view.upgrade()
+    }
+
+    /// Unmount: exchange the state from mounted to unmounting, then mark
+    /// the gate closed and run the teardown while it is still held, as a
+    /// close of the mount does. The cached directory handles are dropped
+    /// after the gate was released.
+    pub(crate) fn commit(self) -> Unmount {
+        let m = self.mount;
+        let won = m.begin_unmount();
+        let r = self.begun.commit(|| {
+            #[cfg(all(test, feature = "mock"))]
+            crate::gate::testing::run("MountGateClosed", 0, &());
+            won.then(|| (m.teardown(), m.take_dir_cache()))
+        });
+        match r {
+            None => Unmount::Elsewhere,
+            Some((result, cached)) => {
+                drop(cached);
+                Unmount::Done(result)
+            }
+        }
+    }
 }
 
 /// While it lives, new calls of the mount are refused with `Closed`, as
@@ -627,6 +680,44 @@ impl Mount {
         #[cfg(all(test, feature = "mock"))]
         crate::gate::testing::note(crate::gate::testing::Note::Handed(deadline.id));
         this.close_checked(deadline)
+    }
+
+    /// One try of the mount gate for a container close: no sleep, no
+    /// teardown yet. When the process check has passed and `hold` is given
+    /// and empty, a [`CloseHold`] of this mount is put into it before the
+    /// gate is tried.
+    pub(crate) fn begin_now<'a>(
+        this: &'a Arc<Mount>,
+        hold: Option<&mut Option<CloseHold>>,
+    ) -> BeginUnmount<'a> {
+        #[cfg(all(test, feature = "mock"))]
+        crate::fork::testing::fault_point("mount_close");
+        if let Err(e) = this.stamp.check_cold() {
+            return BeginUnmount::Refused(e);
+        }
+        if let Some(h) = hold {
+            if h.is_none() {
+                *h = Some(CloseHold::new(this));
+            }
+        }
+        match this.gate.try_begin() {
+            TryBegin::Begun(begun) => BeginUnmount::Begun(Unmounting { mount: this, begun }),
+            TryBegin::Busy(e) => BeginUnmount::Busy(e),
+            TryBegin::Closed => BeginUnmount::Elsewhere,
+        }
+    }
+
+    /// True when no user of the mount is left. A zero is final: no new
+    /// user can be made from the registry's weak pointer then.
+    pub(crate) fn has_no_user(&self) -> bool {
+        self.view.strong_count() == 0
+    }
+
+    /// The `dfs_t` pointer, as the call log of the in-memory backend
+    /// records it.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn cookie(&self) -> u64 {
+        self.raw.0 as u64
     }
 
     fn access(&self) -> Access {

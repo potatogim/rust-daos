@@ -56,16 +56,20 @@
 //! the verdict drawn from them held at one instant: an error that keeps the
 //! connection open is
 //! returned at once; open transactions or mounts being unmounted make it
-//! wait; otherwise it unmounts the mounts that are still mounted, oldest
-//! first, trying each mount gate once, and closes the handle when every
-//! mount is unmounted.
+//! wait; otherwise it unmounts the mounts that are still mounted, and closes
+//! the handle when every mount is unmounted. A mount without a user (the
+//! strong count of its users' handle reads 0, which is final) is unmounted
+//! first, oldest first. With one mount in use, its gate is tried once. With
+//! several, every mount gate is tried once, in list order, and every users'
+//! handle is taken before the first unmount; then they are unmounted in
+//! order, and the first failed `dfs_umount` ends the call.
 //!
-//! Lock order, outermost first: the container gate, a mount gate (tried,
-//! never blocked on, under the container gate), the mount list of the
-//! connection (tried by a close), then the leaf mutexes (the container lease
-//! of a mount, its handle table and directory cache, the pool lease of a
-//! connection), none of which is held across another lock, a DAOS call or
-//! the drop of a handle. The registry lock is never held across a gate, a
+//! Lock order, outermost first: the container gate, the mount gates (tried,
+//! never blocked on, in list order, under the container gate), the mount
+//! list of the connection (tried by a close), then the leaf mutexes (the
+//! container lease of a mount, its handle table and directory cache, the
+//! pool lease of a connection), none of which is held across another lock,
+//! a DAOS call or the drop of a handle. The registry lock is never held across a gate, a
 //! list lock or a DAOS call.
 //!
 //! The registry keys pools by `(pool string, access mode)` and containers and
@@ -106,7 +110,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::Duration;
 
-use crate::dfs::{CloseHold, Mount, MountRef, Unmount};
+use crate::dfs::{BeginUnmount, CloseHold, Mount, MountRef, Unmount};
 use crate::error::{Error, Result};
 use crate::fork::Stamp;
 use crate::gate::{Check, Deadline, Final, Gate, Gated, Last, Pass};
@@ -505,6 +509,139 @@ pub(crate) fn umount_error(target: &str, errno: i32) -> Error {
     }
 }
 
+/// The holds of a container close, one per mount in use, keyed by the
+/// address of the mount.
+pub(crate) type Holds = RefCell<Vec<(usize, Option<CloseHold>)>>;
+
+/// The hold slot of `m`, made empty when it is not there yet.
+fn hold_slot<'h>(
+    holds: &'h mut Vec<(usize, Option<CloseHold>)>,
+    m: &Arc<Mount>,
+) -> &'h mut Option<CloseHold> {
+    let key = Arc::as_ptr(m) as usize;
+    let i = match holds.iter().position(|(k, _)| *k == key) {
+        Some(i) => i,
+        None => {
+            holds.push((key, None));
+            holds.len() - 1
+        }
+    };
+    &mut holds[i].1
+}
+
+/// What one unmount of `m` by a container close means for the close:
+/// `Some` ends the check with it, `None` looks at the states again.
+fn one_unmount(
+    m: &Mount,
+    u: Unmount,
+    known: &RefCell<Option<Error>>,
+    cleanup: &RefCell<Option<Error>>,
+) -> Option<Check> {
+    match u {
+        Unmount::Refused(e) => Some(Check::Fail(e)),
+        Unmount::Done(Err(e)) if state::tag(m.state()) == FAILED => {
+            // This call's own dfs_umount failed.
+            *known.borrow_mut() = Some(e.clone());
+            Some(Check::Fail(e))
+        }
+        Unmount::Done(Err(e)) => {
+            cleanup.borrow_mut().get_or_insert(e);
+            None
+        }
+        Unmount::Done(Ok(())) | Unmount::Elsewhere => None,
+        Unmount::Busy(e) => {
+            if state::tag(m.state()) == MOUNTED {
+                return Some(Check::Wait(e));
+            }
+            // Another close of the mount won: look at the states.
+            None
+        }
+    }
+}
+
+/// Unmount several mounts that have users, with the container gate held.
+///
+/// Every mount gate is tried once, in list order, and every users' handle
+/// is upgraded before the first unmount: when the call ends with `Busy`
+/// or with a refused process check, it has unmounted none of them. Then
+/// the mounts are unmounted in order; when a `dfs_umount` fails, the mounts
+/// before it stay unmounted and the later ones are not tried. The users'
+/// handles and the directory caches are dropped after the mount gates were
+/// released. `None`: look at the states again.
+fn unmount_in_use(
+    in_use: &[&Arc<Mount>],
+    known: &RefCell<Option<Error>>,
+    cleanup: &RefCell<Option<Error>>,
+    holds: &Holds,
+) -> Option<Check> {
+    let mut begun = Vec::with_capacity(in_use.len());
+    for m in in_use {
+        let r = {
+            let mut h = holds.borrow_mut();
+            Mount::begin_now(m, Some(hold_slot(&mut h, m)))
+        };
+        match r {
+            BeginUnmount::Begun(u) => begun.push(u),
+            BeginUnmount::Refused(e) => {
+                drop(begun);
+                return Some(Check::Fail(e));
+            }
+            BeginUnmount::Busy(e) => {
+                drop(begun);
+                if state::tag(m.state()) == MOUNTED {
+                    return Some(Check::Wait(e));
+                }
+                return None;
+            }
+            BeginUnmount::Elsewhere => {
+                drop(begun);
+                return None;
+            }
+        }
+    }
+    #[cfg(all(test, feature = "mock"))]
+    crate::gate::testing::run("AllBegun", 0, &());
+    // A user held for every mount: no last user's drop starts an unmount
+    // of its own from here on.
+    let mut users = Vec::with_capacity(begun.len());
+    for u in &begun {
+        match u.user() {
+            Some(r) => users.push(r),
+            None => {
+                drop(begun);
+                drop(users);
+                return None;
+            }
+        }
+    }
+    #[cfg(all(test, feature = "mock"))]
+    crate::gate::testing::run("BeforeFirstCommit", 0, &());
+    let mut out = None;
+    let mut rest = begun.into_iter();
+    for u in rest.by_ref() {
+        let m = Arc::clone(u.mount());
+        match u.commit() {
+            Unmount::Done(Err(e)) if state::tag(m.state()) == FAILED => {
+                *known.borrow_mut() = Some(e.clone());
+                out = Some(Check::Fail(e));
+                break;
+            }
+            Unmount::Done(Err(e)) => {
+                cleanup.borrow_mut().get_or_insert(e);
+            }
+            Unmount::Done(Ok(())) | Unmount::Elsewhere => {}
+            Unmount::Refused(e) | Unmount::Busy(e) => {
+                out = Some(Check::Fail(e));
+                break;
+            }
+        }
+    }
+    // The gates not committed are given back before the users go.
+    drop(rest);
+    drop(users);
+    out
+}
+
 /// The verdict on mount states (oldest first), open transactions and the
 /// transaction fault of a container `target`. The first that applies: a
 /// failed unmount (oldest), an orphaned mount (oldest), the transaction
@@ -821,17 +958,17 @@ impl ContConn {
         let known: RefCell<Option<Error>> = RefCell::new(None);
         // An error of a teardown this call ran to an unmounted end.
         let cleanup: RefCell<Option<Error>> = RefCell::new(None);
-        // The hold that refuses new calls of the mount in use.
-        let hold: RefCell<Option<CloseHold>> = RefCell::new(None);
+        // The holds that refuse new calls of the mounts in use.
+        let holds: Holds = RefCell::new(Vec::new());
         let done = self.gate.close_by(
             deadline,
             || self.standing(deadline, &known),
-            |_| self.check(deadline, &known, &cleanup, &hold),
+            |_| self.check(deadline, &known, &cleanup, &holds),
             |last, last_try| self.at_deadline(deadline, last, last_try, &known),
             || self.close_handle(&cleanup),
         );
-        // New calls of the mount in use are accepted again from here on.
-        drop(hold);
+        // New calls of the mounts in use are accepted again from here on.
+        drop(holds);
         done?.unwrap_or(Ok(()))
     }
 
@@ -953,9 +1090,9 @@ impl ContConn {
         deadline: Deadline,
         known: &RefCell<Option<Error>>,
         cleanup: &RefCell<Option<Error>>,
-        hold: &RefCell<Option<CloseHold>>,
+        holds: &Holds,
     ) -> Check {
-        let c = self.check_mounts(deadline, known, cleanup, hold);
+        let c = self.check_mounts(deadline, known, cleanup, holds);
         #[cfg(all(test, feature = "mock"))]
         crate::gate::testing::run("CheckReturned", 0, &c);
         c
@@ -966,7 +1103,7 @@ impl ContConn {
         deadline: Deadline,
         known: &RefCell<Option<Error>>,
         cleanup: &RefCell<Option<Error>>,
-        hold: &RefCell<Option<CloseHold>>,
+        holds: &Holds,
     ) -> Check {
         let target = self.target();
         let Some(mut o) = self.observe(deadline) else {
@@ -985,36 +1122,41 @@ impl ContConn {
                 None => {}
             }
             // With no verdict, every mount is unmounted or mounted.
-            let Some(i) = o.states.iter().position(|s| state::tag(*s) == MOUNTED) else {
+            let mounted: Vec<usize> = (0..o.mounts.len())
+                .filter(|i| state::tag(o.states[*i]) == MOUNTED)
+                .collect();
+            if mounted.is_empty() {
                 debug_assert!(o.states.iter().all(|s| state::tag(*s) == UNMOUNTED));
                 return Check::Ready;
+            }
+            // A mount without a user first, oldest first: no call of it runs
+            // or can start.
+            let idle = mounted.iter().copied().find(|i| o.mounts[*i].has_no_user());
+            let step = match idle {
+                Some(i) => {
+                    let m = &o.mounts[i];
+                    let u = Mount::close_now(m, None);
+                    #[cfg(all(test, feature = "mock"))]
+                    crate::gate::testing::run("AfterMountClose", 0, &());
+                    one_unmount(m, u, known, cleanup)
+                }
+                None if mounted.len() == 1 => {
+                    let m = &o.mounts[mounted[0]];
+                    let u = {
+                        let mut h = holds.borrow_mut();
+                        Mount::close_now(m, Some(hold_slot(&mut h, m)))
+                    };
+                    #[cfg(all(test, feature = "mock"))]
+                    crate::gate::testing::run("AfterMountClose", 0, &());
+                    one_unmount(m, u, known, cleanup)
+                }
+                None => {
+                    let in_use: Vec<&Arc<Mount>> = mounted.iter().map(|i| &o.mounts[*i]).collect();
+                    unmount_in_use(&in_use, known, cleanup, holds)
+                }
             };
-            // Oldest first: only the newest mount can have a user.
-            let m = &o.mounts[i];
-            let newest = i + 1 == o.mounts.len();
-            let u = {
-                let mut h = hold.borrow_mut();
-                Mount::close_now(m, if newest { Some(&mut *h) } else { None })
-            };
-            #[cfg(all(test, feature = "mock"))]
-            crate::gate::testing::run("AfterMountClose", 0, &());
-            match u {
-                Unmount::Refused(e) => return Check::Fail(e),
-                Unmount::Done(Err(e)) if state::tag(m.state()) == FAILED => {
-                    // This call's own dfs_umount failed.
-                    *known.borrow_mut() = Some(e.clone());
-                    return Check::Fail(e);
-                }
-                Unmount::Done(Err(e)) => {
-                    cleanup.borrow_mut().get_or_insert(e);
-                }
-                Unmount::Done(Ok(())) | Unmount::Elsewhere => {}
-                Unmount::Busy(e) => {
-                    if state::tag(m.state()) == MOUNTED {
-                        return Check::Wait(e);
-                    }
-                    // Another close of the mount won: look at the states.
-                }
+            if let Some(c) = step {
+                return c;
             }
             let (states, transactions, tx_fault) = self.observe_again(&o.mounts);
             o.states = states;
@@ -3606,5 +3748,247 @@ mod registry_tests {
 
     fn testing_clear() {
         crate::gate::testing::clear();
+    }
+}
+
+/// Container close with more than one mount in use.
+#[cfg(all(test, feature = "mock"))]
+mod multi_mount_tests {
+    use super::support::*;
+    use super::*;
+    use crate::gate::{testing, Lease, TryBegin};
+    use crate::mock::Logged;
+    use crate::Dfs;
+    use std::cell::RefCell as Cell2;
+    use std::rc::Rc;
+
+    const T1: Duration = Duration::from_secs(1);
+
+    /// `n` mounts in use on the fixture's container, oldest first.
+    fn mounts_in_use(f: &Fixture, n: usize) -> Vec<Dfs> {
+        let mut v = Vec::new();
+        for _ in 0..n {
+            if let Some(last) = v.last() {
+                core(last).retire();
+            }
+            v.push(f.mount());
+        }
+        assert_eq!(f.calls("dfs_mount"), n as u64);
+        v
+    }
+
+    /// The unmount calls of the log: (cookie, entered or returned).
+    fn umounts(f: &Fixture) -> Vec<Logged> {
+        f.mem.log_of("dfs_umount")
+    }
+
+    /// A size call of a file of `d`, parked inside the mock.
+    fn park_size(f: &Fixture, d: &Dfs, name: &str) -> ParkedSize {
+        let file = d.create(name).unwrap();
+        let pause = f.mem.pause_next("dfs_get_size");
+        let t = std::thread::spawn(move || file.size().map(|_| ()));
+        assert!(pause.wait_entered(LIMIT));
+        ParkedSize {
+            pause,
+            thread: Some(t),
+        }
+    }
+
+    struct ParkedSize {
+        pause: crate::mock::PauseHandle,
+        thread: Option<std::thread::JoinHandle<Result<()>>>,
+    }
+
+    impl Drop for ParkedSize {
+        fn drop(&mut self) {
+            self.pause.release();
+            if let Some(t) = self.thread.take() {
+                t.join().unwrap().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn busy_second_mount_keeps_the_first_mounted() {
+        for parked_on in [1, 0] {
+            let f = fixture();
+            let d = mounts_in_use(&f, 2);
+            let parked = park_size(&f, &d[parked_on], "/f");
+            assert_eq!(busy(&f.cont.close(ZERO)), (1, 0, 0));
+            assert_eq!(f.calls("dfs_umount"), 0);
+            for x in &d {
+                x.write("/r", b"1").unwrap();
+                assert_eq!(x.read("/r").unwrap(), b"1");
+            }
+            drop(parked);
+            assert!(!f.cont.is_closed());
+        }
+    }
+
+    #[test]
+    fn every_gate_is_held_before_the_first_unmount() {
+        let f = fixture();
+        let d = mounts_in_use(&f, 2);
+        let cores: Vec<Arc<Mount>> = d.iter().map(core).collect();
+        let seen = Rc::new(Cell2::new(None));
+        {
+            let seen = seen.clone();
+            testing::set("BeforeFirstCommit", None, move |_| {
+                let cores = cores.clone();
+                let r = std::thread::spawn(move || {
+                    cores
+                        .iter()
+                        .map(|m| matches!(m.gate().try_begin(), TryBegin::Busy(_)))
+                        .collect::<Vec<bool>>()
+                })
+                .join()
+                .unwrap();
+                *seen.borrow_mut() = Some(r);
+            });
+        }
+        assert_eq!(f.calls("dfs_umount"), 0);
+        f.cont.close(T1).unwrap();
+        assert_eq!(*seen.borrow(), Some(vec![true, true]));
+        assert_eq!(f.calls("dfs_umount"), 2);
+        assert_eq!(f.calls("daos_cont_close"), 1);
+    }
+
+    #[test]
+    fn last_user_gone_after_the_gates_were_taken() {
+        let f = fixture();
+        let mut d = mounts_in_use(&f, 2);
+        let d2 = d.pop().unwrap();
+        let d1 = d.pop().unwrap();
+        let second = core(&d2).cookie();
+        let parked = Rc::new(Cell2::new(None));
+        {
+            let parked = parked.clone();
+            let mem = f.mem.clone();
+            let d2 = Cell2::new(Some(d2));
+            testing::set("AllBegun", None, move |_| {
+                let pause = mem.pause_next("dfs_umount");
+                let d2 = d2.borrow_mut().take().unwrap();
+                let t = std::thread::spawn(move || drop(d2));
+                assert!(pause.wait_entered(LIMIT));
+                *parked.borrow_mut() = Some((pause, t));
+            });
+        }
+        assert_eq!(busy(&f.cont.close(ZERO)), (0, 0, 1));
+        let log = umounts(&f);
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(log[0].cookie, second);
+        assert_eq!(log[0].returned, None);
+        d1.write("/r", b"1").unwrap();
+        assert_eq!(d1.read("/r").unwrap(), b"1");
+        let (pause, t) = parked.borrow_mut().take().unwrap();
+        pause.release();
+        t.join().unwrap();
+        assert_eq!(f.calls("dfs_umount"), 1);
+    }
+
+    #[test]
+    fn refusal_of_one_mount_touches_neither() {
+        if crate::fork::testing::rerun_alone(
+            "conn::multi_mount_tests::refusal_of_one_mount_touches_neither",
+        ) {
+            return;
+        }
+        let f = fixture_plain();
+        let d = mounts_in_use(&f, 2);
+        let r = crate::fork::testing::with_pid_fault_at_nth("mount_close", 1, || f.cont.close(T1));
+        assert_eq!(forked(&r).1, 0);
+        assert_eq!(f.calls("dfs_umount"), 0);
+        assert_eq!(core(&d[0]).gate().closers(), 0);
+        assert_eq!(core(&d[1]).gate().closers(), 0);
+        d[0].write("/r", b"1").unwrap();
+        assert_eq!(d[0].read("/r").unwrap(), b"1");
+        assert!(!f.cont.is_closed());
+    }
+
+    #[test]
+    fn failed_first_unmount_leaves_the_second() {
+        let f = fixture();
+        let d = mounts_in_use(&f, 2);
+        f.mem.fail_next("dfs_umount", libc::EIO);
+        assert_eq!(umount_errno(&f.cont.close(T1)), libc::EIO);
+        let log = umounts(&f);
+        assert_eq!(log.iter().filter(|l| l.returned.is_none()).count(), 1);
+        assert_eq!(log[0].cookie, core(&d[0]).cookie());
+        d[1].write("/r", b"1").unwrap();
+        assert_eq!(d[1].read("/r").unwrap(), b"1");
+        assert!(!f.cont.is_closed());
+        assert_eq!(f.calls("daos_cont_close"), 0);
+    }
+
+    #[test]
+    fn failed_unmount_in_the_middle_stops_there() {
+        let f = fixture();
+        let d = mounts_in_use(&f, 3);
+        f.mem.fail_nth("dfs_umount", 1, libc::EIO, 1);
+        assert_eq!(umount_errno(&f.cont.close(T1)), libc::EIO);
+        let log: Vec<(u64, Option<i32>)> =
+            umounts(&f).iter().map(|l| (l.cookie, l.returned)).collect();
+        let (c1, c2) = (core(&d[0]).cookie(), core(&d[1]).cookie());
+        assert_eq!(
+            log,
+            [(c1, None), (c1, Some(0)), (c2, None), (c2, Some(libc::EIO))]
+        );
+        d[2].write("/r", b"1").unwrap();
+        assert_eq!(d[2].read("/r").unwrap(), b"1");
+        assert!(!f.cont.is_closed());
+        assert_eq!(f.calls("daos_cont_close"), 0);
+    }
+
+    #[test]
+    fn mount_with_a_lease_is_busy_for_the_container() {
+        let f = fixture();
+        let d = f.mount();
+        let lease = {
+            let pass = crate::gate::Gated::gate(&*d.mount).enter(false).unwrap();
+            Lease::new(&d.mount, &pass).unwrap()
+        };
+        match f.cont.close(ZERO) {
+            Err(Error::Busy {
+                in_flight: 0,
+                transactions: 0,
+                open_connections: 0,
+                async_in_flight: 1,
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(f.calls("dfs_umount"), 0);
+        drop(lease);
+        f.cont.close(T1).unwrap();
+        assert_eq!(f.calls("dfs_umount"), 1);
+    }
+
+    #[test]
+    fn newest_mount_without_a_user_is_closed_while_an_older_one_is_busy() {
+        let f = fixture();
+        let older = f.mount();
+        core(&older).retire();
+        let newer = f.mount();
+        let newer_cookie = core(&newer).cookie();
+        let parked = park_size(&f, &older, "/f");
+        let (at_tx, at_rx) = signal();
+        let (go_tx, go_rx) = signal();
+        let t = std::thread::spawn(move || {
+            testing::set("ViewDropBeforeUnmount", None, move |_| {
+                at_tx.send(()).unwrap();
+                wait(&go_rx);
+            });
+            drop(newer);
+        });
+        wait(&at_rx);
+        assert_eq!(busy(&f.cont.close(ZERO)), (1, 0, 0));
+        let log = umounts(&f);
+        assert_eq!(log.iter().filter(|l| l.returned.is_none()).count(), 1);
+        assert_eq!(log[0].cookie, newer_cookie);
+        assert_ne!(log[0].thread, t.thread().id());
+        go_tx.send(()).unwrap();
+        t.join().unwrap();
+        assert_eq!(f.calls("dfs_umount"), 1);
+        drop(parked);
+        older.write("/r", b"1").unwrap();
     }
 }

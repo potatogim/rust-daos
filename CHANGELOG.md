@@ -58,6 +58,11 @@ minor-version change and are listed here.
   handles while their local records stay, as after an eviction.
 
 ### Changed
+- `Container::close` with more than one DFS mount in use: when the close
+  returns `Busy`, or `Forked` from the check of a mount, this call has
+  unmounted none of the mounts that have users. Once it has begun to unmount
+  them and an unmount fails, the mounts unmounted before it stay unmounted,
+  and this call does not try the later ones.
 - `InitReport::warnings` decides with the number rule of libdaos. A
   `CRT_MRC_ENABLE` value that libdaos reads as 0, such as `00` or `+0`, no
   longer produces the warning about an enabled MR cache. A value that libdaos

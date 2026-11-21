@@ -182,6 +182,23 @@ pub struct MemDfs {
     /// Pauses queued per call after the one of `pause_next`.
     #[cfg(all(test, feature = "mock"))]
     queued: Mutex<HashMap<String, std::collections::VecDeque<PauseCell>>>,
+    /// Entries and returns of the calls that `logged` wraps.
+    #[cfg(all(test, feature = "mock"))]
+    log: Mutex<Vec<Logged>>,
+}
+
+/// One line of the call log of the in-memory backend.
+#[cfg(all(test, feature = "mock"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Logged {
+    /// The C name of the call.
+    pub(crate) op: &'static str,
+    /// The handle the call was made with (for `dfs_umount` the `dfs_t`
+    /// pointer).
+    pub(crate) cookie: u64,
+    pub(crate) thread: std::thread::ThreadId,
+    /// `None` when the call was entered, its result when it returned.
+    pub(crate) returned: Option<c_int>,
 }
 
 impl fmt::Debug for MemDfs {
@@ -270,7 +287,43 @@ impl MemDfs {
             total: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, feature = "mock"))]
             queued: Mutex::new(HashMap::new()),
+            #[cfg(all(test, feature = "mock"))]
+            log: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Run the body of a call, noting its entry and its result in the log
+    /// of test builds.
+    fn logged(&self, op: &'static str, cookie: u64, f: impl FnOnce() -> c_int) -> c_int {
+        #[cfg(all(test, feature = "mock"))]
+        let note = |returned| {
+            self.log.lock().unwrap().push(Logged {
+                op,
+                cookie,
+                thread: std::thread::current().id(),
+                returned,
+            })
+        };
+        #[cfg(all(test, feature = "mock"))]
+        note(None);
+        let rc = f();
+        #[cfg(all(test, feature = "mock"))]
+        note(Some(rc));
+        #[cfg(not(all(test, feature = "mock")))]
+        let _ = (op, cookie);
+        rc
+    }
+
+    /// The call log so far, for calls named `op`.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn log_of(&self, op: &str) -> Vec<Logged> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.op == op)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn stamp(&self) -> Stamp {
@@ -702,10 +755,12 @@ unsafe impl Raw for MemDfs {
     }
 
     unsafe fn daos_pool_disconnect(&self, poh: daos_handle_t, _ev: *mut c_void) -> c_int {
-        if let Some(rc) = self.enter("daos_pool_disconnect") {
-            return rc;
-        }
-        self.daos.pool_disconnect(poh)
+        self.logged("daos_pool_disconnect", poh.cookie, || {
+            if let Some(rc) = self.enter("daos_pool_disconnect") {
+                return rc;
+            }
+            self.daos.pool_disconnect(poh)
+        })
     }
 
     unsafe fn daos_cont_open2(
@@ -717,18 +772,22 @@ unsafe impl Raw for MemDfs {
         info: *mut c_void,
         _ev: *mut c_void,
     ) -> c_int {
-        if let Some(rc) = self.enter("daos_cont_open2") {
-            return rc;
-        }
-        // SAFETY: pointers from the caller with the libdaos meaning.
-        unsafe { self.daos.cont_open(poh, cont, flags, coh, info.cast()) }
+        self.logged("daos_cont_open2", poh.cookie, || {
+            if let Some(rc) = self.enter("daos_cont_open2") {
+                return rc;
+            }
+            // SAFETY: pointers from the caller with the libdaos meaning.
+            unsafe { self.daos.cont_open(poh, cont, flags, coh, info.cast()) }
+        })
     }
 
     unsafe fn daos_cont_close(&self, coh: daos_handle_t, _ev: *mut c_void) -> c_int {
-        if let Some(rc) = self.enter("daos_cont_close") {
-            return rc;
-        }
-        self.daos.cont_close(coh)
+        self.logged("daos_cont_close", coh.cookie, || {
+            if let Some(rc) = self.enter("daos_cont_close") {
+                return rc;
+            }
+            self.daos.cont_close(coh)
+        })
     }
 
     unsafe fn daos_pool_query(
@@ -739,29 +798,31 @@ unsafe impl Raw for MemDfs {
         pool_prop: *mut daos_prop_t,
         _ev: *mut c_void,
     ) -> c_int {
-        if let Some(rc) = self.enter("daos_pool_query") {
-            return rc;
-        }
-        if !ranks.is_null() || !pool_prop.is_null() || info.is_null() {
-            return -daos::DER_INVAL;
-        }
-        if !self.daos.lock().pool_live(poh.cookie) {
-            return -daos::DER_NO_HDL;
-        }
-        // SAFETY: out-pointer from the caller.
-        let info = unsafe { &mut *info };
-        info.pi_uuid = daos::POOL_UUID;
-        info.pi_ntargets = 8;
-        info.pi_nnodes = 1;
-        info.pi_map_ver = 1;
-        info.pi_space.ps_ntargets = 8;
-        info.pi_space.ps_space.s_total = [1 << 30, 1 << 34];
-        info.pi_space.ps_space.s_free = [1 << 29, 1 << 33];
-        info.pi_space.ps_free_min = [1 << 26, 1 << 30];
-        info.pi_space.ps_free_max = [1 << 26, 1 << 30];
-        info.pi_space.ps_free_mean = [1 << 26, 1 << 30];
-        info.pi_rebuild_st.rs_state = 2;
-        0
+        self.logged("daos_pool_query", poh.cookie, || {
+            if let Some(rc) = self.enter("daos_pool_query") {
+                return rc;
+            }
+            if !ranks.is_null() || !pool_prop.is_null() || info.is_null() {
+                return -daos::DER_INVAL;
+            }
+            if !self.daos.lock().pool_live(poh.cookie) {
+                return -daos::DER_NO_HDL;
+            }
+            // SAFETY: out-pointer from the caller.
+            let info = unsafe { &mut *info };
+            info.pi_uuid = daos::POOL_UUID;
+            info.pi_ntargets = 8;
+            info.pi_nnodes = 1;
+            info.pi_map_ver = 1;
+            info.pi_space.ps_ntargets = 8;
+            info.pi_space.ps_space.s_total = [1 << 30, 1 << 34];
+            info.pi_space.ps_space.s_free = [1 << 29, 1 << 33];
+            info.pi_space.ps_free_min = [1 << 26, 1 << 30];
+            info.pi_space.ps_free_max = [1 << 26, 1 << 30];
+            info.pi_space.ps_free_mean = [1 << 26, 1 << 30];
+            info.pi_rebuild_st.rs_state = 2;
+            0
+        })
     }
 
     unsafe fn daos_pool_query_target(
@@ -859,11 +920,13 @@ unsafe impl Raw for MemDfs {
         cont_prop: *mut daos_prop_t,
         _ev: *mut c_void,
     ) -> c_int {
-        if let Some(rc) = self.enter("daos_cont_query") {
-            return rc;
-        }
-        // SAFETY: pointers from the caller with the libdaos meaning.
-        unsafe { self.daos.cont_query(coh, info, cont_prop) }
+        self.logged("daos_cont_query", coh.cookie, || {
+            if let Some(rc) = self.enter("daos_cont_query") {
+                return rc;
+            }
+            // SAFETY: pointers from the caller with the libdaos meaning.
+            unsafe { self.daos.cont_query(coh, info, cont_prop) }
+        })
     }
 
     unsafe fn daos_cont_create_snap(
@@ -1629,50 +1692,54 @@ unsafe impl Raw for MemDfs {
         flags: c_int,
         dfs: *mut *mut dfs_t,
     ) -> c_int {
-        if let Some(rc) = self.enter("dfs_mount") {
-            return rc;
-        }
-        if !self.dfs_ready.load(Ordering::SeqCst) {
-            return libc::EACCES;
-        }
-        if dfs.is_null() {
-            return libc::EINVAL;
-        }
-        match self.daos.cont_use(Some(poh), coh, 0) {
-            Ok((true, ro)) => {
-                if ro && flags & libc::O_ACCMODE == libc::O_RDWR {
-                    return libc::EPERM;
-                }
+        self.logged("dfs_mount", coh.cookie, || {
+            if let Some(rc) = self.enter("dfs_mount") {
+                return rc;
             }
-            Ok((false, _)) | Err(_) => return libc::EINVAL,
-        }
-        let _ = self.daos.cont_use(Some(poh), coh, 1);
-        let read_only = flags & libc::O_ACCMODE == libc::O_RDONLY;
-        self.mounts.fetch_add(1, Ordering::SeqCst);
-        // SAFETY: out-pointer from the caller.
-        unsafe {
-            *dfs = Box::into_raw(Box::new(MemMount {
-                read_only,
-                coh: coh.cookie,
-            })) as *mut dfs_t
-        };
-        0
+            if !self.dfs_ready.load(Ordering::SeqCst) {
+                return libc::EACCES;
+            }
+            if dfs.is_null() {
+                return libc::EINVAL;
+            }
+            match self.daos.cont_use(Some(poh), coh, 0) {
+                Ok((true, ro)) => {
+                    if ro && flags & libc::O_ACCMODE == libc::O_RDWR {
+                        return libc::EPERM;
+                    }
+                }
+                Ok((false, _)) | Err(_) => return libc::EINVAL,
+            }
+            let _ = self.daos.cont_use(Some(poh), coh, 1);
+            let read_only = flags & libc::O_ACCMODE == libc::O_RDONLY;
+            self.mounts.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: out-pointer from the caller.
+            unsafe {
+                *dfs = Box::into_raw(Box::new(MemMount {
+                    read_only,
+                    coh: coh.cookie,
+                })) as *mut dfs_t
+            };
+            0
+        })
     }
 
     unsafe fn dfs_umount(&self, dfs: *mut dfs_t) -> c_int {
-        if let Some(rc) = self.enter("dfs_umount") {
-            return rc;
-        }
-        if dfs.is_null() {
-            return libc::EINVAL;
-        }
-        // SAFETY: created by dfs_mount above, unmounted once.
-        let m = unsafe { Box::from_raw(dfs as *mut MemMount) };
-        let _ = self
-            .daos
-            .cont_use(None, daos_handle_t { cookie: m.coh }, -1);
-        self.mounts.fetch_sub(1, Ordering::SeqCst);
-        0
+        self.logged("dfs_umount", dfs as u64, || {
+            if let Some(rc) = self.enter("dfs_umount") {
+                return rc;
+            }
+            if dfs.is_null() {
+                return libc::EINVAL;
+            }
+            // SAFETY: created by dfs_mount above, unmounted once.
+            let m = unsafe { Box::from_raw(dfs as *mut MemMount) };
+            let _ = self
+                .daos
+                .cont_use(None, daos_handle_t { cookie: m.coh }, -1);
+            self.mounts.fetch_sub(1, Ordering::SeqCst);
+            0
+        })
     }
 
     unsafe fn dfs_lookup(
