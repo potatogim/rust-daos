@@ -284,7 +284,7 @@ impl<'a> Update<'a> {
         };
         tx::note(self.tx, rc);
         if rc != 0 {
-            return Err(Error::daos("daos_obj_update", rc));
+            return Err(obj.cont.noted(Error::daos("daos_obj_update", rc)));
         }
         Ok(())
     }
@@ -503,7 +503,7 @@ impl<'a> Fetch<'a> {
             });
         }
         if rc != 0 {
-            return Err(Error::daos("daos_obj_fetch", rc));
+            return Err(obj.cont.noted(Error::daos("daos_obj_fetch", rc)));
         }
         if let Some(n) = needed {
             return Err(Error::BufferTooSmall {

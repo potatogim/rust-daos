@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::*;
-use daos::{ConnectOptions, Dfs, Error, ErrorClass, ErrorScope, InitOptions, OpenOptions};
+use daos::{ConnectOptions, Dfs, Error, ErrorClass, ErrorScope, Health, InitOptions, OpenOptions};
 
 const ROOT: &str = "/daos-crate-test";
 const T: Duration = Duration::from_secs(60);
@@ -614,6 +614,8 @@ fn generations_and_probe_on_live_handles() {
     dfs.write(&p, b"gen").unwrap();
     let cont = dfs.container_handle().unwrap();
     let pool = dfs.pool_handle().unwrap();
+    assert_eq!(dfs.probe().unwrap(), Health::Ok);
+    assert_eq!(cont.probe().unwrap(), Health::Ok);
     println!(
         "generations: mount {} container {} pool {}",
         dfs.generation(),
@@ -635,6 +637,58 @@ fn generations_and_probe_on_live_handles() {
     drop((cont, pool));
     d2.close(T).unwrap();
     finish(dfs, &base);
+}
+
+/// Run by hand only (see tests/README.md): the runner makes a pool with
+/// `dmg` and destroys it afterwards; this case evicts its handles and
+/// prints what the crate and DAOS answer.
+fn manual_evicted_pool_handles() {
+    use daos::cont::{ContainerCreate, Layout};
+    use daos::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
+    let uuid = std::env::var("RUST_DAOS_MANUAL_POOL").expect("RUST_DAOS_MANUAL_POOL");
+    // SAFETY: called first in a single-threaded test subprocess.
+    unsafe { daos::init(&InitOptions::default()) }.expect("daos::init");
+    let pool = daos::Pool::connect(&uuid).expect("pool connect");
+    pool.create_container(&ContainerCreate::new().label("manual").layout(Layout::Posix))
+        .expect("container create");
+    let cont = pool.open_container("manual").expect("container open");
+    let dfs = cont.mount_dfs().expect("mount");
+    dfs.write("/m", b"1").unwrap();
+    let oid = cont
+        .oid_allocator()
+        .next(
+            ObjectType::KvHashed,
+            ObjectClass::UNKNOWN,
+            ClassHints::default(),
+        )
+        .unwrap();
+    let kv = cont.kv(oid, OpenMode::ReadWrite).unwrap();
+    kv.put(None, "k", b"v").unwrap();
+    common::dmg_pool_evict(&uuid).expect("dmg pool evict");
+    let r = kv.put(None, "k", b"w");
+    println!("object call after the eviction: {r:?}");
+    assert!(matches!(&r, Err(e) if e.is_no_handle()), "{r:?}");
+    let h = cont.probe();
+    println!("probe: {h:?}");
+    assert_eq!(h.unwrap(), Health::PoolHandleGone);
+    assert!(pool.is_retired() && cont.is_retired() && dfs.is_retired());
+    let fresh = daos::Container::open(&uuid, "manual").expect("connect after the eviction");
+    println!(
+        "generations: old container {} new container {}",
+        cont.generation(),
+        fresh.generation()
+    );
+    assert!(fresh.generation() > cont.generation());
+    fresh.query().expect("query on the new connection");
+    fresh.close(T).expect("close of the new connection");
+    // Children first.
+    println!("object close: {:?}", kv.close());
+    drop(dfs);
+    let rc = cont.close(T);
+    println!("first Container::close: {rc:?}");
+    let rp = pool.close(T);
+    println!("first Pool::close: {rp:?}");
+    assert!(rc.is_ok() && rp.is_ok(), "{rc:?} {rp:?}");
 }
 
 /// On real DAOS, a last close must not re-initialise the library: thread A does I/O and stays alive parked on a
@@ -897,6 +951,7 @@ fn main() {
             "generations_and_probe_on_live_handles",
             generations_and_probe_on_live_handles,
         ),
+        case("manual_evicted_pool_handles", manual_evicted_pool_handles),
         case("helper_remove_recreate", helper_remove_recreate),
         case("helper_exists", helper_exists),
         case("helper_create", helper_create),

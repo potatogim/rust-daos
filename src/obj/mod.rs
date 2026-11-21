@@ -74,7 +74,7 @@ pub(crate) use oid::probe_lines;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::conn::require;
+use crate::conn::{require, ContConn};
 use crate::cont::Container;
 use crate::error::{Error, Result};
 use crate::gate::Pass;
@@ -449,7 +449,7 @@ impl Object {
                 .backend
                 .daos_obj_punch(inner.oh, th, 0, std::ptr::null_mut())
         })?;
-        ok("daos_obj_punch", rc)
+        ok(&inner.cont, "daos_obj_punch", rc)
     }
 
     /// Punch dkeys (`daos_obj_punch_dkeys`). An empty list makes no call
@@ -480,7 +480,7 @@ impl Object {
             )
         };
         tx::note(tx, rc);
-        ok("daos_obj_punch_dkeys", rc)
+        ok(&inner.cont, "daos_obj_punch_dkeys", rc)
     }
 
     /// Punch akeys of `dkey` (`daos_obj_punch_akeys`). An empty list makes
@@ -512,7 +512,7 @@ impl Object {
             )
         };
         tx::note(tx, rc);
-        ok("daos_obj_punch_akeys", rc)
+        ok(&inner.cont, "daos_obj_punch_akeys", rc)
     }
 
     /// Find the largest or smallest integer key, or record extent
@@ -592,7 +592,7 @@ impl Object {
         if rc == DER_NONEXIST {
             return Ok(None);
         }
-        ok("daos_obj_query_key", rc)?;
+        ok(&inner.cont, "daos_obj_query_key", rc)?;
         Ok(Some(KeyQueryResult {
             dkey: dkey_val,
             akey: want_akey.then_some(akey_val),
@@ -622,11 +622,11 @@ impl Object {
     }
 }
 
-fn ok(op: &'static str, rc: i32) -> Result<()> {
+fn ok(cont: &ContConn, op: &'static str, rc: i32) -> Result<()> {
     match rc {
         0 => Ok(()),
         DER_REC2BIG => Err(Error::BufferTooSmall { op, needed: 0 }),
-        rc => Err(Error::daos(op, rc)),
+        rc => Err(cont.noted(Error::daos(op, rc))),
     }
 }
 
@@ -660,7 +660,7 @@ impl Container {
             )
         };
         if rc != 0 {
-            return Err(Error::daos("daos_obj_open", rc));
+            return Err(conn.noted(Error::daos("daos_obj_open", rc)));
         }
         Ok(Object {
             inner: Arc::new(ObjInner::new(conn.clone(), oh, oid, Kind::Object)),
@@ -683,11 +683,11 @@ impl Container {
                 .daos_cont_alloc_oids(self.coh(), count, &mut first, std::ptr::null_mut())
         };
         if rc != 0 {
-            return Err(Error::daos_at(
+            return Err(self.conn.noted(Error::daos_at(
                 "daos_cont_alloc_oids",
                 rc,
                 self.conn.target(),
-            ));
+            )));
         }
         Ok(first)
     }
@@ -723,11 +723,11 @@ impl Container {
             )
         };
         if rc != 0 {
-            return Err(Error::daos_at(
+            return Err(self.conn.noted(Error::daos_at(
                 "daos_obj_generate_oid",
                 rc,
                 self.conn.target(),
-            ));
+            )));
         }
         Ok(ObjectId::new(oid.lo, oid.hi))
     }

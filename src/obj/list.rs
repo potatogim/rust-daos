@@ -202,7 +202,7 @@ impl Cursor {
             if rc == KEY2BIG {
                 key2big += 1;
                 if key2big > MAX_KEY2BIG_ROUNDS {
-                    return Err(Error::daos(op, rc));
+                    return Err(self.obj.cont.noted(Error::daos(op, rc)));
                 }
                 // The reported size is a hint only; the new capacity is
                 // strictly larger than both the old one and the hint.
@@ -221,7 +221,7 @@ impl Cursor {
                 continue;
             }
             if rc != 0 {
-                return Err(Error::daos(op, rc));
+                return Err(self.obj.cont.noted(Error::daos(op, rc)));
             }
             let nr = (nr as usize).min(self.kds.len());
             let mut off = 0usize;

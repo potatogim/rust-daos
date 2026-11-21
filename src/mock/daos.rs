@@ -630,6 +630,26 @@ impl Daos {
         }
     }
 
+    /// The servers forget the open handles of the container labelled
+    /// `label`.
+    #[cfg(all(test, feature = "mock"))]
+    pub(super) fn evict_cont(&self, label: &str) {
+        let mut d = self.lock();
+        let Some(uuid) = d
+            .containers
+            .iter()
+            .find(|c| c.label.as_deref() == Some(label))
+            .map(|c| c.uuid)
+        else {
+            return;
+        };
+        for h in d.conts.values_mut() {
+            if h.container == uuid {
+                h.evicted = true;
+            }
+        }
+    }
+
     /// The local record of every open object, KV and array handle goes, as
     /// if it was closed behind the caller; the user count of its container
     /// handle goes down once per handle.

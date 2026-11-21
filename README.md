@@ -147,7 +147,7 @@ cargo run --example kv -- tank objects
 | `Container::kv`, `Kv::put`, `get`, `get_into`, `remove`, `keys` | Key-value objects (`daos::kv`). |
 | `Container::array_create`, `array_open`, `Array::write_at`, `read_at`, `size`, `punch` | Arrays (`daos::array`). |
 | `Container::tx`, `transaction`, `snapshot_tx`, `Tx::commit` | Transactions (`daos::tx`). |
-| `generation`, `is_retired`, `retire` on `Dfs`, `Container`, `Pool` | Stop sharing a connection (see "When the servers forget a handle"). |
+| `generation`, `is_retired`, `retire` on `Dfs`, `Container`, `Pool`; `probe` on `Dfs`, `Container` | Find a handle the servers forgot and stop sharing it (see "When the servers forget a handle"). |
 
 Paths are absolute inside the container and are given as `&str` (UTF-8);
 names that are not UTF-8 can be listed but not addressed in v0.1. They are
@@ -406,6 +406,23 @@ holds, for example after `dmg pool evict` or a long network partition. Calls
 with it then fail with `DER_NO_HDL` (`Error::may_be_stale_handle()` is true;
 a DFS call says `EINVAL`, which has other causes too). The crate never
 reopens a handle behind the caller's back.
+
+A libdaos call that returns `DER_NO_HDL` marks the pool or container
+connection it was made with as suspect; a DFS call marks nothing.
+`Container::probe()` and `Dfs::probe()` ask the servers: `daos_cont_query`
+on the container handle and, when that says `DER_NO_HDL` or the pool is
+marked too, `daos_pool_query` on the pool handle. The answer is a `Health`:
+`Ok` (the marks made before the query are cleared), `ContainerHandleGone`
+(the container connection is retired) or `PoolHandleGone` (the pool
+connection is retired, and with it its containers and mounts). Any other
+failure of a query is returned as it is and retires nothing. Threads that
+probe one connection at the same time share one query.
+
+The crate probes by itself only right before it shares a marked connection
+with a new user, or opens a container or mount on a marked parent, and at
+most once per connection for one connect, open or mount request. Ordinary
+calls never probe. A connection found gone is retired, so the request makes
+a new one.
 
 `retire()` on a `Dfs`, `Container` or `Pool` stops sharing that value: the
 next connect or open of the same key makes a new one, with a higher

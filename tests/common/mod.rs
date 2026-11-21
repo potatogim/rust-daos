@@ -25,6 +25,16 @@ pub const SKIP: i32 = 77;
 /// engines than a single-engine test system has; see tests/README.md).
 pub const IGNORED_PREFIX: &str = "multi_engine_";
 
+/// Prefix of cases that run only when named exactly and
+/// `RUST_DAOS_MANUAL=1` is set (they change the DAOS system; see
+/// tests/README.md). `--ignored` does not select them.
+pub const MANUAL_PREFIX: &str = "manual_";
+
+/// True when manual cases may run.
+fn manual_allowed() -> bool {
+    std::env::var("RUST_DAOS_MANUAL").as_deref() == Ok("1")
+}
+
 /// One test case.
 pub struct Case {
     pub name: &'static str,
@@ -79,6 +89,9 @@ pub fn run_main(cases: &[Case], prepare: impl FnOnce() -> Vec<(String, String)>)
             eprintln!("unknown case {name}");
             std::process::exit(2)
         });
+        if case.name.starts_with(MANUAL_PREFIX) && !manual_allowed() {
+            skip("a manual case runs only with RUST_DAOS_MANUAL=1");
+        }
         (case.run)();
         std::process::exit(0);
     }
@@ -100,6 +113,11 @@ pub fn run_main(cases: &[Case], prepare: impl FnOnce() -> Vec<(String, String)>)
         // `helper_*` cases are only run by other cases as subprocesses.
         .filter(|c| !c.name.starts_with("helper_"))
         .filter(|c| ignored || !c.name.starts_with(IGNORED_PREFIX))
+        // A manual case only when named exactly and allowed.
+        .filter(|c| {
+            !c.name.starts_with(MANUAL_PREFIX)
+                || (manual_allowed() && exact && filters.iter().any(|f| c.name == f.as_str()))
+        })
         .filter(|c| {
             filters.is_empty()
                 || filters.iter().any(|f| {
@@ -140,9 +158,31 @@ pub fn run_main(cases: &[Case], prepare: impl FnOnce() -> Vec<(String, String)>)
                 None => cmd.env_remove(k),
             };
         }
+        // A manual case gets a pool of its own, made here and destroyed
+        // here whatever the child does.
+        let manual = if c.name.starts_with(MANUAL_PREFIX) {
+            match ManualPool::create() {
+                Ok(p) => {
+                    cmd.env("RUST_DAOS_MANUAL_POOL", &p.uuid);
+                    Some(p)
+                }
+                Err(e) => {
+                    failed += 1;
+                    println!("test {} ... FAILED (no pool: {e})", c.name);
+                    failures.push((c.name, String::new(), e));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let t0 = Instant::now();
         let (status, out, err) = run_with_timeout(cmd, timeout);
         let secs = t0.elapsed().as_secs_f64();
+        if let Some(p) = manual {
+            let uuid = p.uuid.clone();
+            println!("manual pool {uuid}: {}", p.destroy());
+        }
         match status {
             Some(0) => {
                 passed += 1;
@@ -198,6 +238,73 @@ pub fn run_main(cases: &[Case], prepare: impl FnOnce() -> Vec<(String, String)>)
     if failed > 0 {
         std::process::exit(101);
     }
+}
+
+/// The `dmg` command (`RUST_DAOS_DMG`, default `dmg`).
+fn dmg() -> Command {
+    Command::new(std::env::var("RUST_DAOS_DMG").unwrap_or_else(|_| "dmg".into()))
+}
+
+/// Run `dmg -j <args>` and return its JSON reply, or why it failed.
+fn dmg_json(args: &[&str]) -> Result<String, String> {
+    let out = dmg()
+        .arg("-j")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("dmg {args:?}: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !out.status.success() {
+        return Err(format!(
+            "dmg {args:?}: {:?}\n{text}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(text)
+}
+
+/// The first `"uuid"` value of a JSON reply.
+fn json_uuid(reply: &str) -> Option<String> {
+    let at = reply.find("\"uuid\"")? + "\"uuid\"".len();
+    let rest = reply[at..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    Some(rest[..rest.find('"')?].to_string())
+}
+
+/// A pool made with `dmg` for one manual case.
+pub struct ManualPool {
+    pub uuid: String,
+}
+
+impl ManualPool {
+    /// Look up the pool of `DAOS_POOL` first, then create a pool and make
+    /// sure it is not that one. Only the created UUID is ever destroyed.
+    fn create() -> Result<ManualPool, String> {
+        let keep = std::env::var("DAOS_POOL").map_err(|_| "DAOS_POOL is not set".to_string())?;
+        let kept = json_uuid(&dmg_json(&["pool", "query", &keep])?)
+            .ok_or_else(|| format!("no UUID in the reply for {keep}"))?;
+        let label = format!("rust-daos-manual-{}", std::process::id());
+        let reply = dmg_json(&["pool", "create", "--size=1G", &label])?;
+        let uuid = json_uuid(&reply).ok_or_else(|| format!("no UUID in the reply: {reply}"))?;
+        if uuid.eq_ignore_ascii_case(&kept) {
+            return Err(format!("the created pool {uuid} is {keep}; stopped"));
+        }
+        Ok(ManualPool { uuid })
+    }
+
+    /// Destroy the created pool by UUID; the result as text.
+    fn destroy(self) -> String {
+        match dmg_json(&["pool", "destroy", "--force", "--recursive", &self.uuid]) {
+            Ok(_) => "destroyed".to_string(),
+            Err(e) => format!("destroy failed: {e}"),
+        }
+    }
+}
+
+/// Evict every handle of pool `uuid` (`dmg pool evict`).
+pub fn dmg_pool_evict(uuid: &str) -> Result<(), String> {
+    dmg_json(&["pool", "evict", uuid]).map(|_| ())
 }
 
 /// Run a case process in its own process group. The leader is polled with

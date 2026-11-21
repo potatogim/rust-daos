@@ -188,7 +188,7 @@ pub mod mock;
 
 pub use array::Array;
 pub use classify::{ErrorClass, ErrorScope};
-pub use conn::Access;
+pub use conn::{Access, Health};
 pub use cont::Container;
 pub use dfs::{
     ConnectOptions, Dfs, DirEntry, File, FileType, Metadata, MountOptions, OpenOptions, ReadDir,

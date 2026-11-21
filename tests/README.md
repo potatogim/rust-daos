@@ -172,6 +172,29 @@ reason at the end, so a skipped width is not counted as a pass.
 | `multi_engine_container_redundancy_rank` | 2 engines, `rd_fac` 1 at rank level |
 | `multi_engine_container_redundancy_node` | `rd_fac` 2 at node level: 3 engines on 3 nodes; runs only with `RUST_DAOS_TEST_NODES=3` (or more) |
 
+## Manual cases
+
+Cases named `manual_*` change the DAOS system. They run only when the case is
+named exactly and `RUST_DAOS_MANUAL=1` is set, never with `--ignored` and
+never on CI:
+
+```sh
+RUST_DAOS_MANUAL=1 DAOS_POOL=<pool> DAOS_CONT=<cont> \
+    cargo test --test real_daos -- manual_evicted_pool_handles --exact
+```
+
+`manual_evicted_pool_handles` needs `dmg` (`RUST_DAOS_DMG`, default `dmg`).
+The runner queries `DAOS_POOL` first, then creates a pool of 1 GB with
+`dmg pool create`, stops when the new UUID is that of `DAOS_POOL`, gives the
+new UUID to the case in `RUST_DAOS_MANUAL_POOL`, and destroys that UUID
+after the case ended, failed or was killed at its time limit; it prints the
+result of the destroy. No other pool is evicted or destroyed. The case keeps
+a pool view, a container view, a DFS mount and a key-value object of the new
+pool, runs `dmg pool evict` on it, and checks and prints: an object call
+fails with `DER_NO_HDL`, `probe()` reports `PoolHandleGone`, a new connect
+works; then, children first, the results of the first explicit
+`Container::close` and `Pool::close` on the kept views.
+
 The `enumeration` case inserts 2,000 keys per class on 8 threads sharing one
 object and times each listing pass; `RUST_DAOS_ENUM_KEYS=20000` gives the
 long variant.

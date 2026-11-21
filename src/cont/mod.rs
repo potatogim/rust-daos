@@ -14,7 +14,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::conn::{require, Access, ContConn};
+use crate::conn::{require, Access, ContConn, Health};
 use crate::dfs::{Dfs, MountOptions};
 use crate::error::{Error, Result};
 use crate::pool::Pool;
@@ -227,7 +227,9 @@ impl Container {
             )
         };
         if rc != 0 {
-            return Err(Error::daos_at("daos_cont_query", rc, self.conn.target()));
+            return Err(self
+                .conn
+                .noted(Error::daos_at("daos_cont_query", rc, self.conn.target())));
         }
         Ok(ContainerInfo {
             uuid: Uuid::from_bytes(info.ci_uuid),
@@ -244,7 +246,7 @@ impl Container {
     pub fn properties(&self) -> Result<Properties> {
         require(self.backend(), Group::PoolCont)?;
         let _pass = self.conn.enter()?;
-        prop::query(self.backend(), self.coh(), &self.conn.target())
+        prop::query(self.backend(), self.coh(), &self.conn.target()).map_err(|e| self.conn.noted(e))
     }
 
     /// Create an unnamed snapshot of the current state
@@ -264,11 +266,11 @@ impl Container {
             )
         };
         if rc != 0 {
-            return Err(Error::daos_at(
+            return Err(self.conn.noted(Error::daos_at(
                 "daos_cont_create_snap",
                 rc,
                 self.conn.target(),
-            ));
+            )));
         }
         Ok(Snapshot { epoch })
     }
@@ -295,11 +297,11 @@ impl Container {
                 )
             };
             if rc != 0 {
-                return Err(Error::daos_at(
+                return Err(self.conn.noted(Error::daos_at(
                     "daos_cont_list_snap",
                     rc,
                     self.conn.target(),
-                ));
+                )));
             }
             let n = usize::try_from(nr).unwrap_or(0);
             if n > cap {
@@ -333,11 +335,11 @@ impl Container {
                 .daos_cont_destroy_snap(self.coh(), epr, std::ptr::null_mut())
         };
         if rc != 0 {
-            return Err(Error::daos_at(
+            return Err(self.conn.noted(Error::daos_at(
                 "daos_cont_destroy_snap",
                 rc,
                 self.conn.target(),
-            ));
+            )));
         }
         Ok(())
     }
@@ -387,6 +389,31 @@ impl Container {
     /// while the old one stays open and keeps its error.
     pub fn retire(&self) {
         ContConn::retire(&self.conn);
+    }
+
+    /// Ask the servers whether they still know this container handle and,
+    /// when needed, its pool handle.
+    ///
+    /// `daos_cont_query` runs on the container handle. When it succeeds,
+    /// the result is [`Health::Ok`] and the mark that a failed call left on
+    /// this connection is cleared (a mark made while the query ran stays);
+    /// when the pool connection is marked too, `daos_pool_query` runs as
+    /// well. When it returns `DER_NO_HDL`, `daos_pool_query` runs: a pool
+    /// handle that the servers forgot gives [`Health::PoolHandleGone`] and
+    /// retires the pool connection (see [`Pool::retire`]); otherwise the
+    /// result is [`Health::ContainerHandleGone`] and this container
+    /// connection is retired. Any other failure of a query is returned as
+    /// it is and retires nothing.
+    ///
+    /// Threads that probe the same connection at the same time share one
+    /// query and its result. [`Error::Closed`] after the connection was
+    /// closed, without a query; [`Error::Forked`] in a fork child.
+    ///
+    /// The crate also probes by itself, at most once per connection and
+    /// request, before it hands a marked connection to a new user or opens
+    /// a container or mount on it; ordinary calls never probe.
+    pub fn probe(&self) -> Result<Health> {
+        ContConn::probe(&self.conn)
     }
 
     /// Mount DFS with options. The options apply only when a new mount is

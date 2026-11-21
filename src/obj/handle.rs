@@ -56,7 +56,7 @@ impl ObjInner {
             Err(_) => return Ok(()),
         };
         match self.cont.handles.take(self.slot) {
-            Some((kind, oh)) => kind.close(self.cont.backend.as_ref(), oh),
+            Some((kind, oh)) => kind.close(&self.cont, oh),
             None => Ok(()),
         }
     }

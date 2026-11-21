@@ -319,7 +319,9 @@ impl Pool {
             )
         };
         if rc != 0 {
-            return Err(Error::daos_at("daos_pool_query", rc, self.name()));
+            return Err(self
+                .conn
+                .noted(Error::daos_at("daos_pool_query", rc, self.name())));
         }
         let rs = &info.pi_rebuild_st;
         Ok(PoolInfo {
@@ -364,7 +366,9 @@ impl Pool {
             )
         };
         if rc != 0 {
-            return Err(Error::daos_at("daos_pool_query_target", rc, self.name()));
+            return Err(self
+                .conn
+                .noted(Error::daos_at("daos_pool_query_target", rc, self.name())));
         }
         Ok(TargetInfo {
             state: TargetState::from_raw(info.ta_state),
@@ -402,7 +406,11 @@ impl Pool {
                 continue;
             }
             if rc != 0 {
-                return Err(Error::daos_at("daos_pool_list_cont", rc, self.name()));
+                return Err(self.conn.noted(Error::daos_at(
+                    "daos_pool_list_cont",
+                    rc,
+                    self.name(),
+                )));
             }
             buf.truncate(n as usize);
             return Ok(buf
@@ -428,6 +436,7 @@ impl Pool {
         spec.validate()?;
         let _pass = self.conn.enter()?;
         spec.create(self.backend(), self.poh(), self.name())
+            .map_err(|e| self.conn.noted(e))
     }
 
     /// Open (or share) a container of this pool, with the pool's access mode.
@@ -487,11 +496,11 @@ impl Pool {
             )
         };
         if rc != 0 {
-            return Err(Error::daos_at(
+            return Err(self.conn.noted(Error::daos_at(
                 "daos_cont_destroy",
                 rc,
                 format!("{}/{}", self.name(), cont),
-            ));
+            )));
         }
         Ok(())
     }

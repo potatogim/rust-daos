@@ -185,6 +185,12 @@ pub struct MemDfs {
     /// Entries and returns of the calls that `logged` wraps.
     #[cfg(all(test, feature = "mock"))]
     log: Mutex<Vec<Logged>>,
+    /// Calls whose next entry panics.
+    #[cfg(all(test, feature = "mock"))]
+    panics: Mutex<Vec<String>>,
+    /// A symbol group reported missing.
+    #[cfg(all(test, feature = "mock"))]
+    missing: Mutex<Option<crate::sys::api::Group>>,
 }
 
 /// One line of the call log of the in-memory backend.
@@ -289,7 +295,31 @@ impl MemDfs {
             queued: Mutex::new(HashMap::new()),
             #[cfg(all(test, feature = "mock"))]
             log: Mutex::new(Vec::new()),
+            #[cfg(all(test, feature = "mock"))]
+            panics: Mutex::new(Vec::new()),
+            #[cfg(all(test, feature = "mock"))]
+            missing: Mutex::new(None),
         }
+    }
+
+    /// Make the next call of `op` panic when it is entered, before it takes
+    /// a lock of the backend.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn panic_next(&self, op: &str) {
+        self.panics.lock().unwrap().push(op.to_string());
+    }
+
+    /// Report symbol group `group` as missing from now on (`None`: none).
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn set_missing(&self, group: Option<crate::sys::api::Group>) {
+        *self.missing.lock().unwrap() = group;
+    }
+
+    /// The servers forget the open handles of the container labelled
+    /// `label`.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn evict_container(&self, label: &str) {
+        self.daos.evict_cont(label);
     }
 
     /// Run the body of a call, noting its entry and its result in the log
@@ -553,6 +583,15 @@ impl MemDfs {
     fn enter(&self, op: &str) -> Option<c_int> {
         #[cfg(all(test, feature = "mock"))]
         self.total.fetch_add(1, Ordering::SeqCst);
+        #[cfg(all(test, feature = "mock"))]
+        {
+            let mut p = self.panics.lock().unwrap();
+            if let Some(i) = p.iter().position(|x| x == op) {
+                p.remove(i);
+                drop(p);
+                panic!("test action: {op} panics");
+            }
+        }
         *self
             .calls
             .lock()
@@ -714,6 +753,15 @@ macro_rules! tri {
 unsafe impl Raw for MemDfs {
     fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    #[cfg(all(test, feature = "mock"))]
+    fn missing(&self, group: crate::sys::api::Group) -> Option<Error> {
+        let missing = *self.missing.lock().unwrap();
+        (missing == Some(group)).then(|| Error::MissingSymbol {
+            name: "daos_cont_query",
+            library: "the in-memory backend".into(),
+        })
     }
 
     unsafe fn daos_init(&self) -> c_int {

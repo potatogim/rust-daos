@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use crate::conn::{state, Access, ContConn, Key, Native, Registry};
+use crate::conn::{state, Access, ContConn, Key, Link, Native, Parent, Registry};
 use crate::error::{Error, Result};
 use crate::fork::Stamp;
 use crate::gate::{Begun, Check, Deadline, Final, Gate, Gated, Pass, TryBegin};
@@ -1003,19 +1003,29 @@ pub(crate) fn mount(
         Access::ReadWrite
     };
     let sys_key = crate::conn::system_key(sys);
+    let req = registry.request()?;
     // Check the system rule before any connection is opened.
     registry.acquire::<MountRef>(
+        &req,
         Key::Mount(opts.pool.clone(), opts.container.clone(), access),
         &sys_key,
+        None,
         |r| {
             let key = (opts.pool.clone(), opts.container.clone(), access);
             r.mounts.get(&key).and_then(Weak::upgrade)
         },
         |m| m.reusable(),
+        suspect_below,
         || {
             let attempt = || {
-                let cont =
-                    registry.container(&backend, &opts.pool, &opts.container, sys, access)?;
+                let cont = registry.container_for(
+                    &req,
+                    &backend,
+                    &opts.pool,
+                    &opts.container,
+                    sys,
+                    access,
+                )?;
                 let stamp = Stamp::fresh()?;
                 new_mount(cont, opts.sys_name.clone(), opts.dir_cache_capacity, stamp)
             };
@@ -1038,19 +1048,21 @@ pub(crate) fn mount_on(
     options: &MountOptions,
 ) -> Result<Arc<MountRef>> {
     let registry = cont.backend.registry();
-    // A container whose chain is retired gets no new mount.
-    if cont.native.chain_retired() {
-        return Err(Error::Closed);
-    }
+    let req = registry.request()?;
     let sys_key = crate::conn::system_key(sys_name.as_deref());
     let key = (cont.pool_name.clone(), cont.name.clone(), cont.access);
+    // A container whose chain is retired gets no new mount; a marked one
+    // is probed first.
     registry.acquire::<MountRef>(
+        &req,
         Key::Mount(key.0.clone(), key.1.clone(), key.2),
         &sys_key,
+        Some(Parent::Cont(cont)),
         |r| r.mounts.get(&key).and_then(Weak::upgrade),
         // A live mount of another connection under the same key is not
         // shared: the mount made here, if any, is this connection's own.
         |m| Ok(m.reusable()? && std::ptr::eq(m.made_on.as_ptr(), Arc::as_ptr(cont))),
+        suspect_below,
         || {
             if !cont.usable()? {
                 return Err(Error::Closed);
@@ -1066,6 +1078,13 @@ pub(crate) fn mount_on(
         |_, _| {},
         store_mount,
     )
+}
+
+/// The lowest marked level below a cached mount: its container or its
+/// pool, reached through the connection it was made on. Called under the
+/// registry lock.
+fn suspect_below(m: &Arc<MountRef>) -> Option<Link> {
+    m.made_on.upgrade().map(Link::below_mount)
 }
 
 /// Publish a new mount, unless its chain is retired: such a mount works
@@ -1666,6 +1685,20 @@ impl Dfs {
     /// connections are not retired.
     pub fn retire(&self) {
         self.mount.retire();
+    }
+
+    /// Probe the container connection of this mount and, when needed, its
+    /// pool connection; see [`Container::probe`](crate::Container::probe).
+    /// A result other than [`Health::Ok`](crate::Health::Ok) retires this
+    /// mount with the connection it names. DFS errors themselves never
+    /// mark a connection: they cannot tell a forgotten handle from other
+    /// causes. [`Error::Closed`] after the mount was unmounted, without a
+    /// query.
+    pub fn probe(&self) -> Result<crate::Health> {
+        // Before any lock: this may be a fork child.
+        self.mount.stamp.check_cold()?;
+        let cont = self.mount.container_conn()?;
+        ContConn::probe(&cont)
     }
 
     /// True after a successful [`Dfs::close`], and always in a fork child.

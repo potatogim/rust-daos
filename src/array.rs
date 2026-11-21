@@ -29,7 +29,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::conn::require;
+use crate::conn::{require, ContConn};
 use crate::cont::Container;
 use crate::error::{Error, Result};
 use crate::gate::Pass;
@@ -310,7 +310,7 @@ impl Array {
             )
         };
         tx::note(tx, rc);
-        ok("daos_array_write", rc)
+        ok(&inner.cont, "daos_array_write", rc)
     }
 
     /// Read the cells of `ranges` into `buf`, in range order. See the
@@ -374,7 +374,7 @@ impl Array {
             )
         };
         tx::note(tx, rc);
-        ok("daos_array_read", rc)?;
+        ok(&inner.cont, "daos_array_read", rc)?;
         Ok(ArrayRead {
             // Only byte arrays have counters; others are never read.
             counts: byte.then_some(ArrayCounts {
@@ -407,7 +407,7 @@ impl Array {
                 .backend
                 .daos_array_get_size(inner.oh, th, &mut size, std::ptr::null_mut())
         })?;
-        ok("daos_array_get_size", rc)?;
+        ok(&inner.cont, "daos_array_get_size", rc)?;
         Ok(size)
     }
 
@@ -422,7 +422,7 @@ impl Array {
                 .backend
                 .daos_array_set_size(inner.oh, th, cells, std::ptr::null_mut())
         })?;
-        ok("daos_array_set_size", rc)
+        ok(&inner.cont, "daos_array_set_size", rc)
     }
 
     /// Punch the cells of `ranges` (`daos_array_punch`). An empty request
@@ -450,7 +450,7 @@ impl Array {
                 .daos_array_punch(inner.oh, th, &mut iod, std::ptr::null_mut())
         };
         tx::note(tx, rc);
-        ok("daos_array_punch", rc)
+        ok(&inner.cont, "daos_array_punch", rc)
     }
 
     /// Size and last modification epoch (`daos_array_stat`).
@@ -464,7 +464,7 @@ impl Array {
                 .backend
                 .daos_array_stat(inner.oh, th, &mut st, std::ptr::null_mut())
         })?;
-        ok("daos_array_stat", rc)?;
+        ok(&inner.cont, "daos_array_stat", rc)?;
         Ok(ArrayStat {
             size: st.st_size,
             max_epoch: st.st_max_epoch,
@@ -481,7 +481,7 @@ impl Array {
                 .backend
                 .daos_array_destroy(inner.oh, th, std::ptr::null_mut())
         })?;
-        ok("daos_array_destroy", rc)?;
+        ok(&inner.cont, "daos_array_destroy", rc)?;
         self.close()
     }
 
@@ -491,9 +491,9 @@ impl Array {
     }
 }
 
-fn ok(op: &'static str, rc: i32) -> Result<()> {
+fn ok(cont: &ContConn, op: &'static str, rc: i32) -> Result<()> {
     if rc != 0 {
-        return Err(Error::daos(op, rc));
+        return Err(cont.noted(Error::daos(op, rc)));
     }
     Ok(())
 }
@@ -541,7 +541,7 @@ impl Container {
                 std::ptr::null_mut(),
             )
         };
-        ok("daos_array_create", rc)?;
+        ok(&self.conn, "daos_array_create", rc)?;
         Ok(self.array_from(oh, oid, cell_size, chunk_size))
     }
 
@@ -571,7 +571,7 @@ impl Container {
                 std::ptr::null_mut(),
             )
         };
-        ok("daos_array_open", rc)?;
+        ok(&self.conn, "daos_array_open", rc)?;
         Ok(self.array_from(oh, oid, cell.max(1), chunk))
     }
 
@@ -614,7 +614,7 @@ impl Container {
                 std::ptr::null_mut(),
             )
         };
-        ok("daos_array_open_with_attr", rc)?;
+        ok(&self.conn, "daos_array_open_with_attr", rc)?;
         Ok(self.array_from(oh, oid, cell_size, chunk_size))
     }
 }

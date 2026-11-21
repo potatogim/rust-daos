@@ -143,7 +143,7 @@ impl<'c> Tx<'c> {
                 .daos_tx_open(conn.coh, &mut th, flags, std::ptr::null_mut())
         };
         if rc != 0 {
-            return Err(Error::daos_at("daos_tx_open", rc, conn.target()));
+            return Err(conn.noted(Error::daos_at("daos_tx_open", rc, conn.target())));
         }
         conn.transactions.fetch_add(1, Ordering::SeqCst);
         drop(_pass);
@@ -170,7 +170,7 @@ impl<'c> Tx<'c> {
                 .daos_tx_open_snap(conn.coh, epoch, &mut th, std::ptr::null_mut())
         };
         if rc != 0 {
-            return Err(Error::daos_at("daos_tx_open_snap", rc, conn.target()));
+            return Err(conn.noted(Error::daos_at("daos_tx_open_snap", rc, conn.target())));
         }
         conn.transactions.fetch_add(1, Ordering::SeqCst);
         drop(_pass);
@@ -212,7 +212,7 @@ impl<'c> Tx<'c> {
         let _pass = self.cont.gate.enter(true)?;
         let rc = f(self.th);
         if rc != 0 {
-            let e = Error::daos(op, rc);
+            let e = self.cont.noted(Error::daos(op, rc));
             if e.is_tx_restart() {
                 self.state.set(TxState::NeedsRestart);
             }

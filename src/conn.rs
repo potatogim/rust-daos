@@ -106,6 +106,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::Duration;
@@ -205,6 +206,10 @@ pub(crate) struct Native {
     pub(crate) unmounted: AtomicU64,
     /// Set once: the connection is no longer shared.
     retired: AtomicBool,
+    /// Raised by every call with this handle that returned `-DER_NO_HDL`.
+    suspect_seq: AtomicU64,
+    /// The highest `suspect_seq` a probe found healthy.
+    cleared_seq: AtomicU64,
 }
 
 impl Native {
@@ -218,7 +223,26 @@ impl Native {
             mounts: AtomicUsize::new(0),
             unmounted: AtomicU64::new(0),
             retired: AtomicBool::new(false),
+            suspect_seq: AtomicU64::new(0),
+            cleared_seq: AtomicU64::new(0),
         }
+    }
+
+    /// Note that a call with this handle returned `-DER_NO_HDL`.
+    pub(crate) fn mark(&self) {
+        self.suspect_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A call with this handle returned `-DER_NO_HDL` after the last probe
+    /// that found it healthy began.
+    pub(crate) fn own_suspect(&self) -> bool {
+        self.suspect_seq.load(Ordering::SeqCst) > self.cleared_seq.load(Ordering::SeqCst)
+    }
+
+    /// The marks up to `seq` are settled: a query that began after they
+    /// were made found the handle healthy.
+    fn clear_up_to(&self, seq: u64) {
+        self.cleared_seq.fetch_max(seq, Ordering::SeqCst);
     }
 
     /// Set the own retired flag; true the first time.
@@ -236,6 +260,279 @@ impl Native {
     #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
     pub(crate) fn is_closed(&self) -> bool {
         self.life.load(Ordering::SeqCst) == life::CLOSED
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Probes
+
+/// What a probe found (see [`Container::probe`](crate::Container::probe)).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    /// The servers know the handles that were asked about. A mark from a
+    /// failed call is cleared.
+    Ok,
+    /// The servers no longer know the container handle while the pool
+    /// handle is fine. The container connection was retired.
+    ContainerHandleGone,
+    /// The servers no longer know the pool handle. The pool connection was
+    /// retired, and with it every container and mount on it.
+    PoolHandleGone,
+}
+
+/// One probe of one connection. Every thread that joined it gets its
+/// result; it is completed exactly once.
+struct Round {
+    result: Mutex<Option<Result<Health>>>,
+    done: Condvar,
+    /// A container round: the generation of the pool whose handle this
+    /// round asked about as well, and what was found. Set before the
+    /// result.
+    pool: Mutex<Option<(u64, Result<Health>)>>,
+    /// A container round: what a request that joined had found about the
+    /// pool (its generation and the result) before it joined. The leader
+    /// uses it in place of a pool query of its own.
+    offered: Mutex<Option<(u64, Result<Health>)>>,
+}
+
+impl Round {
+    fn new() -> Round {
+        Round {
+            result: Mutex::new(None),
+            done: Condvar::new(),
+            pool: Mutex::new(None),
+            offered: Mutex::new(None),
+        }
+    }
+
+    /// Wait until this round has a result, and return a copy of it.
+    fn wait(&self) -> Result<Health> {
+        let g = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self
+            .done
+            .wait_while(g, |r| r.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        drop(g);
+        #[cfg(all(test, feature = "mock"))]
+        crate::gate::testing::run("ProbeWaiterWoke", 0, &());
+        let g = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        g.clone().expect("a round keeps its result")
+    }
+}
+
+/// The probe round running on a connection, if any.
+#[derive(Default)]
+pub(crate) struct ProbeSlot {
+    running: Mutex<Option<Arc<Round>>>,
+}
+
+#[cfg(all(test, feature = "mock"))]
+pub(crate) static PROBE_SLOT_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(all(test, feature = "mock"))]
+impl Drop for ProbeSlot {
+    fn drop(&mut self) {
+        PROBE_SLOT_DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Completes the round of the thread that leads it when dropped, also on
+/// an unwind: takes the round out of the slot (when it is still there) and
+/// stores the result, `Busy` with all counts 0 when none was set.
+struct Leading<'a> {
+    slot: &'a ProbeSlot,
+    round: Arc<Round>,
+    result: Option<Result<Health>>,
+}
+
+impl Drop for Leading<'_> {
+    fn drop(&mut self) {
+        {
+            let mut running = self.slot.running.lock().unwrap_or_else(|e| e.into_inner());
+            if running
+                .as_ref()
+                .is_some_and(|r| Arc::ptr_eq(r, &self.round))
+            {
+                *running = None;
+            }
+        }
+        let result = self.result.take().unwrap_or(Err(Error::busy(0, 0)));
+        *self.round.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        self.round.done.notify_all();
+    }
+}
+
+/// Lead a new round of `slot` with `lead`, or join the round that runs and
+/// return its result, with the round; a thread that joins leaves `offer`
+/// with the round first. No lock is held while `lead` runs.
+fn run_round(
+    slot: &ProbeSlot,
+    offer: Option<(u64, Result<Health>)>,
+    lead: impl FnOnce(&Round) -> Result<Health>,
+) -> (Result<Health>, Arc<Round>) {
+    let (round, leader) = {
+        let mut running = slot.running.lock().unwrap_or_else(|e| e.into_inner());
+        match running.as_ref() {
+            Some(r) => (Arc::clone(r), false),
+            None => {
+                let r = Arc::new(Round::new());
+                *running = Some(Arc::clone(&r));
+                (r, true)
+            }
+        }
+    };
+    if !leader {
+        if let Some(offer) = offer {
+            let mut offered = round.offered.lock().unwrap_or_else(|e| e.into_inner());
+            offered.get_or_insert(offer);
+        }
+        #[cfg(all(test, feature = "mock"))]
+        crate::gate::testing::run("ProbeJoined", 0, &());
+        return (round.wait(), round);
+    }
+    let mut leading = Leading {
+        slot,
+        round: Arc::clone(&round),
+        result: None,
+    };
+    #[cfg(all(test, feature = "mock"))]
+    crate::gate::testing::run("ProbeLeading", 0, &());
+    let r = lead(&round);
+    leading.result = Some(r.clone());
+    drop(leading);
+    (r, round)
+}
+
+/// A connection the registry may probe before it shares a value, upgraded
+/// under the registry lock and dropped after it.
+pub(crate) enum Link {
+    /// Probe this pool. The container is only held, to be dropped after
+    /// the lock.
+    Pool(Arc<PoolConn>, #[allow(dead_code)] Option<Arc<ContConn>>),
+    /// Probe this container.
+    Cont(Arc<ContConn>),
+    /// Nothing to probe; a connection upgraded on the way, held to be
+    /// dropped after the lock.
+    Hold(#[allow(dead_code)] Arc<ContConn>),
+}
+
+impl Link {
+    /// The lowest suspect level of the chain that starts at container `c`.
+    /// Called under the registry lock.
+    pub(crate) fn below_cont(c: &Arc<ContConn>) -> Option<Link> {
+        if c.native.own_suspect() {
+            return Some(Link::Cont(Arc::clone(c)));
+        }
+        let pool_suspect = c.native.parent.as_ref().is_some_and(|p| p.own_suspect());
+        if pool_suspect {
+            return c.made_on.upgrade().map(|p| Link::Pool(p, None));
+        }
+        None
+    }
+
+    /// The lowest suspect level of the chain that starts at a mount on
+    /// container connection `c` (its `made_on`, already upgraded). Called
+    /// under the registry lock.
+    pub(crate) fn below_mount(c: Arc<ContConn>) -> Link {
+        if c.native.own_suspect() {
+            return Link::Cont(c);
+        }
+        let pool_suspect = c.native.parent.as_ref().is_some_and(|p| p.own_suspect());
+        if pool_suspect {
+            if let Some(p) = c.made_on.upgrade() {
+                return Link::Pool(p, Some(c));
+            }
+        }
+        Link::Hold(c)
+    }
+
+    /// The pool `p` itself when it is suspect. Called under the registry
+    /// lock.
+    pub(crate) fn below_pool(p: &Arc<PoolConn>) -> Option<Link> {
+        p.native
+            .own_suspect()
+            .then(|| Link::Pool(Arc::clone(p), None))
+    }
+
+    /// The generation of the connection to probe, if any.
+    fn generation(&self) -> Option<u64> {
+        match self {
+            Link::Pool(p, _) => Some(p.native.generation),
+            Link::Cont(c) => Some(c.native.generation),
+            Link::Hold(_) => None,
+        }
+    }
+
+    /// Probe the connection for `req`, which keeps the result; the state
+    /// is read again from the records.
+    fn probe(&self, req: &Request) {
+        match self {
+            Link::Pool(p, _) => req.keep(p.native.generation, PoolConn::probe(p)),
+            Link::Cont(c) => req.keep(c.native.generation, ContConn::probe_for(c, Some(req))),
+            Link::Hold(_) => {}
+        }
+    }
+
+    /// True when `l` names a connection that `req` has not probed yet.
+    fn due(l: &Option<Link>, req: &Request) -> bool {
+        l.as_ref()
+            .and_then(Link::generation)
+            .is_some_and(|g| req.probed(g).is_none())
+    }
+}
+
+/// One public request (a connect, an open or a mount): it is handed to
+/// every lookup it causes, nested ones included.
+pub(crate) struct Request {
+    /// The connections this request has probed, by generation, each with
+    /// what was found: none is probed twice by it, also when its mark
+    /// stayed after an error.
+    probed: RefCell<Vec<(u64, Result<Health>)>>,
+}
+
+impl Request {
+    pub(crate) fn new() -> Request {
+        Request {
+            probed: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// What this request found when it probed `generation`, if it did.
+    fn probed(&self, generation: u64) -> Option<Result<Health>> {
+        let probed = self.probed.borrow();
+        let found = probed.iter().find(|(g, _)| *g == generation);
+        found.map(|(_, r)| r.clone())
+    }
+
+    /// Keep the result of a probe of `generation`; the first one stays.
+    fn keep(&self, generation: u64, result: Result<Health>) {
+        let mut probed = self.probed.borrow_mut();
+        if !probed.iter().any(|(g, _)| *g == generation) {
+            probed.push((generation, result));
+        }
+    }
+}
+
+/// A parent connection given by the caller of a lookup.
+pub(crate) enum Parent<'a> {
+    Pool(&'a Arc<PoolConn>),
+    Cont(&'a Arc<ContConn>),
+}
+
+impl Parent<'_> {
+    fn chain_retired(&self) -> bool {
+        match self {
+            Parent::Pool(p) => p.native.chain_retired(),
+            Parent::Cont(c) => c.native.chain_retired(),
+        }
+    }
+
+    fn suspect(&self) -> Option<Link> {
+        match self {
+            Parent::Pool(p) => Link::below_pool(p),
+            Parent::Cont(c) => Link::below_cont(c),
+        }
     }
 }
 
@@ -262,6 +559,9 @@ pub(crate) struct PoolConn {
     /// Whether the native handle is open, closing, closed, or kept open for
     /// good: the same value as `native.life`.
     pub(crate) life: Arc<AtomicU8>,
+    /// The probe round of this connection. Dropped only in the process
+    /// that made the connection.
+    slot: ManuallyDrop<ProbeSlot>,
 }
 
 impl PoolConn {
@@ -299,6 +599,7 @@ impl PoolConn {
         Ok(PoolConn {
             life: Arc::clone(&native.life),
             native,
+            slot: ManuallyDrop::new(ProbeSlot::default()),
             backend,
             poh,
             name: name.to_string(),
@@ -363,6 +664,57 @@ impl PoolConn {
     /// and its record not retired.
     fn reusable(&self) -> Result<bool> {
         Ok(self.usable()? && !self.native.chain_retired())
+    }
+
+    /// `e`, unchanged; a `-DER_NO_HDL` marks this connection suspect.
+    pub(crate) fn noted(&self, e: Error) -> Error {
+        if e.is_no_handle() {
+            self.native.mark();
+        }
+        e
+    }
+
+    /// Ask the servers whether they know the pool handle
+    /// (`daos_pool_query`): 0 clears the marks made before the query began,
+    /// `-DER_NO_HDL` retires this connection, any other result is returned
+    /// and changes nothing. Threads that call this while a probe of this
+    /// connection runs get the result of that probe.
+    pub(crate) fn probe(this: &Arc<PoolConn>) -> Result<Health> {
+        // Before any lock: this may be a fork child.
+        this.stamp.check_cold()?;
+        let (result, _) = run_round(&this.slot, None, |_| {
+            require(this.backend.as_ref(), Group::PoolCont)?;
+            let (rc, seq) = {
+                let _pass = this.enter()?;
+                let seq = this.native.suspect_seq.load(Ordering::SeqCst);
+                // Identity only: no space or rebuild query.
+                let mut info = sys::daos_pool_info_t::default();
+                // SAFETY: live handle (gate held); ranks and pool_prop NULL;
+                // info is a local of the header's layout; ev NULL.
+                let rc = unsafe {
+                    this.backend.daos_pool_query(
+                        this.poh,
+                        std::ptr::null_mut(),
+                        &mut info,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                (rc, seq)
+            };
+            match rc {
+                0 => {
+                    this.native.clear_up_to(seq);
+                    Ok(Health::Ok)
+                }
+                rc if Error::daos("daos_pool_query", rc).is_no_handle() => {
+                    PoolConn::retire(this);
+                    Ok(Health::PoolHandleGone)
+                }
+                rc => Err(Error::daos_at("daos_pool_query", rc, &this.name)),
+            }
+        });
+        result
     }
 
     /// Stop sharing this connection: set its own retired flag and remove
@@ -430,10 +782,14 @@ impl Drop for PoolConn {
     fn drop(&mut self) {
         if self.stamp.is_foreign() {
             // Fork child, or an owner that cannot be confirmed: leak, never
-            // call libdaos, and record that the handle stays open.
+            // call libdaos, leave the probe slot untouched (its lock may be
+            // held by a thread that does not exist here), and record that
+            // the handle stays open.
             self.keep();
             return;
         }
+        // SAFETY: dropped once, here, and never used again.
+        unsafe { ManuallyDrop::drop(&mut self.slot) };
         let _ = self.disconnect();
     }
 }
@@ -744,6 +1100,9 @@ pub(crate) struct ContConn {
     /// The pool connection this container was opened on, compared by
     /// address under the registry lock.
     pub(crate) made_on: Weak<PoolConn>,
+    /// The probe round of this connection. Dropped only in the process
+    /// that made the connection.
+    slot: ManuallyDrop<ProbeSlot>,
 }
 
 impl ContConn {
@@ -768,11 +1127,11 @@ impl ContConn {
                 )
             };
             if rc != 0 {
-                return Err(Error::daos_at(
+                return Err(pool.noted(Error::daos_at(
                     "daos_cont_open",
                     rc,
                     format!("{}/{}", pool.name, name),
-                ));
+                )));
             }
             pool.conts.fetch_add(1, Ordering::SeqCst);
         }
@@ -802,6 +1161,7 @@ impl ContConn {
             life: Arc::clone(&native.life),
             native,
             tx_fault: AtomicU64::new(0),
+            slot: ManuallyDrop::new(ProbeSlot::default()),
         })
     }
 
@@ -846,6 +1206,116 @@ impl ContConn {
     /// and no record of its chain retired.
     fn reusable(&self) -> Result<bool> {
         Ok(self.usable()? && !self.native.chain_retired())
+    }
+
+    /// `e`, unchanged; a `-DER_NO_HDL` marks this connection suspect.
+    pub(crate) fn noted(&self, e: Error) -> Error {
+        if e.is_no_handle() {
+            self.native.mark();
+        }
+        e
+    }
+
+    /// Ask the servers whether they know the container handle
+    /// (`daos_cont_query`), and the pool handle when needed.
+    ///
+    /// The container query returns 0: the marks of this connection made
+    /// before it began are cleared; when the pool's record is marked, the
+    /// pool is probed too. It returns `-DER_NO_HDL`: the pool is probed;
+    /// when the pool handle is gone the pool is retired
+    /// ([`Health::PoolHandleGone`]), else the container is retired
+    /// ([`Health::ContainerHandleGone`]). Any other result of a query is
+    /// returned and retires nothing. Threads that call this while a probe
+    /// of this connection runs get the result of that probe.
+    pub(crate) fn probe(this: &Arc<ContConn>) -> Result<Health> {
+        ContConn::probe_for(this, None)
+    }
+
+    /// [`ContConn::probe`] for a request. A pool that the request has
+    /// probed is not asked again: what the request found stands for the
+    /// pool query, also for the round of another thread that this one
+    /// joins. What the round found about the pool is kept on the request,
+    /// for the thread that led it and for one that joined it.
+    fn probe_for(this: &Arc<ContConn>, req: Option<&Request>) -> Result<Health> {
+        // Before any lock: this may be a fork child.
+        this.stamp.check_cold()?;
+        let offer = req.and_then(|q| {
+            let generation = this.native.parent.as_ref()?.generation;
+            q.probed(generation).map(|found| (generation, found))
+        });
+        let (result, round) = run_round(&this.slot, offer, |round| {
+            ContConn::lead_probe(this, req, round)
+        });
+        if let Some(req) = req {
+            let pool = round.pool.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some((generation, found)) = pool {
+                req.keep(generation, found);
+            }
+        }
+        result
+    }
+
+    fn lead_probe(this: &Arc<ContConn>, req: Option<&Request>, round: &Round) -> Result<Health> {
+        require(this.backend.as_ref(), Group::PoolCont)?;
+        // The pass is given back before the pool is probed and before
+        // anything is retired (retiring takes the registry lock).
+        let (rc, seq) = {
+            let _pass = this.enter()?;
+            let seq = this.native.suspect_seq.load(Ordering::SeqCst);
+            let mut info = sys::daos_cont_info_t::default();
+            // SAFETY: live handle (gate held); info is a local; prop NULL;
+            // ev NULL.
+            let rc = unsafe {
+                this.backend.daos_cont_query(
+                    this.coh,
+                    &mut info,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            (rc, seq)
+        };
+        let pool = || this.made_on.upgrade();
+        let probe_pool = |p: &Arc<PoolConn>| {
+            let generation = p.native.generation;
+            let offered = || {
+                let offered = round.offered.lock().unwrap_or_else(|e| e.into_inner());
+                let found = offered.as_ref().filter(|(g, _)| *g == generation);
+                found.map(|(_, r)| r.clone())
+            };
+            let found = req
+                .and_then(|q| q.probed(generation))
+                .or_else(offered)
+                .unwrap_or_else(|| PoolConn::probe(p));
+            *round.pool.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((generation, found.clone()));
+            found
+        };
+        if rc == 0 {
+            this.native.clear_up_to(seq);
+            let pool_suspect = this.native.parent.as_ref().is_some_and(|p| p.own_suspect());
+            if pool_suspect {
+                if let Some(p) = pool() {
+                    // Also an error of the pool query: the pool was asked
+                    // about and is not known to be healthy.
+                    return probe_pool(&p);
+                }
+            }
+            return Ok(Health::Ok);
+        }
+        let e = Error::daos_at("daos_cont_query", rc, this.target());
+        if !e.is_no_handle() {
+            return Err(e);
+        }
+        let pool_health = match pool() {
+            Some(p) => probe_pool(&p)?,
+            None => Health::Ok,
+        };
+        if pool_health == Health::PoolHandleGone {
+            return Ok(Health::PoolHandleGone);
+        }
+        ContConn::retire(this);
+        Ok(Health::ContainerHandleGone)
     }
 
     /// Stop sharing this connection: set its own retired flag and remove
@@ -1166,7 +1636,7 @@ impl ContConn {
     /// transaction is open or was left open. Close the object handles, then
     /// the native handle, and give up the pool lease.
     fn close_handle(&self, cleanup: &RefCell<Option<Error>>) -> Result<()> {
-        let handles = self.handles.close_all(self.backend.as_ref()).err();
+        let handles = self.handles.close_all(self).err();
         let first = handles.or(cleanup.borrow_mut().take());
         match (self.finish(), first) {
             (Err(e), _) | (Ok(()), Some(e)) => Err(e),
@@ -1229,6 +1699,8 @@ impl Drop for ContConn {
             // Fork child: leak, never call libdaos.
             Err(_) => return,
         }
+        // SAFETY: dropped once, here, and never used again.
+        unsafe { ManuallyDrop::drop(&mut self.slot) };
         // The last reference: no mount is listed (a listed mount holds a
         // lease), no transaction is open (it holds a reference) or was left
         // open (that keeps a reference), and object handles hold leases.
@@ -1454,10 +1926,13 @@ impl Registry {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn acquire<T>(
         &self,
+        req: &Request,
         key: Key,
         sys_key: &str,
+        parent: Option<Parent<'_>>,
         lookup: impl Fn(&RegistryInner) -> Option<Arc<T>>,
         usable: impl Fn(&T) -> Result<bool>,
+        suspect: impl Fn(&Arc<T>) -> Option<Link>,
         create: impl FnOnce() -> Result<Arc<T>>,
         record: impl FnOnce(&mut RegistryInner, &Arc<T>),
         store: impl FnOnce(&mut RegistryInner, &Arc<T>),
@@ -1465,25 +1940,59 @@ impl Registry {
         // Entries found but not used: dropped only after the lock is
         // released (dropping the last reference closes the connection).
         let mut unused: Vec<Arc<T>> = Vec::new();
+        // Connections reached for a probe and not probed: dropped after the
+        // lock as well.
+        let mut links: Vec<Link> = Vec::new();
         let mut inner = self.lock();
         loop {
             if let Err(e) = inner.check_system(sys_key) {
                 drop(inner);
-                drop(unused);
+                drop((unused, links));
                 return Err(e);
+            }
+            if let Some(p) = &parent {
+                if p.chain_retired() {
+                    drop(inner);
+                    drop((unused, links));
+                    return Err(Error::Closed);
+                }
+                let l = p.suspect();
+                if Link::due(&l, req) {
+                    // Probed with no lock held, then everything is judged
+                    // again.
+                    drop(inner);
+                    if let Some(l) = &l {
+                        l.probe(req);
+                    }
+                    drop(l);
+                    inner = self.lock();
+                    continue;
+                }
+                links.extend(l);
             }
             if let Some(found) = lookup(&inner) {
                 match usable(&found) {
                     Ok(true) => {
+                        let l = suspect(&found);
+                        if Link::due(&l, req) {
+                            drop(inner);
+                            drop(found);
+                            if let Some(l) = &l {
+                                l.probe(req);
+                            }
+                            drop(l);
+                            inner = self.lock();
+                            continue;
+                        }
                         drop(inner);
-                        drop(unused);
+                        drop((unused, links, l));
                         return Ok(found);
                     }
                     Ok(false) => unused.push(found),
                     Err(e) => {
                         drop(inner);
                         unused.push(found);
-                        drop(unused);
+                        drop((unused, links));
                         return Err(e);
                     }
                 }
@@ -1501,7 +2010,7 @@ impl Registry {
         }
         inner.reserve(&key, sys_key);
         drop(inner);
-        drop(unused);
+        drop((unused, links));
         // Unreserves the key if `create` panics, so later requests for it
         // do not wait forever.
         let mut reservation = Reservation {
@@ -1561,9 +2070,27 @@ impl Registry {
         })
     }
 
+    /// A request value for one public call.
+    pub(crate) fn request(&self) -> Result<Request> {
+        Ok(Request::new())
+    }
+
     /// The shared pool connection for `(name, access)`.
     pub(crate) fn pool(
         &self,
+        backend: &Arc<dyn Raw>,
+        name: &str,
+        sys_name: Option<&str>,
+        access: Access,
+    ) -> Result<Arc<PoolConn>> {
+        let req = self.request()?;
+        self.pool_for(&req, backend, name, sys_name, access)
+    }
+
+    /// [`Registry::pool`] for a request.
+    pub(crate) fn pool_for(
+        &self,
+        req: &Request,
         backend: &Arc<dyn Raw>,
         name: &str,
         sys_name: Option<&str>,
@@ -1575,10 +2102,13 @@ impl Registry {
         let sys_key = system_key(sys_name);
         let map_key = (name.to_string(), access);
         self.acquire(
+            req,
             Key::Pool(name.to_string(), access),
             &sys_key,
+            None,
             |r| r.pools.get(&map_key).and_then(Weak::upgrade),
             PoolConn::reusable,
+            Link::below_pool,
             || {
                 let stamp = Stamp::fresh()?;
                 PoolConn::connect(backend.clone(), name, sys_name, access, stamp).map(Arc::new)
@@ -1604,30 +2134,63 @@ impl Registry {
         sys_name: Option<&str>,
         access: Access,
     ) -> Result<Arc<ContConn>> {
-        let p = self.pool(backend, pool, sys_name, access)?;
-        self.container_on(&p, cont)
+        let req = self.request()?;
+        self.container_for(&req, backend, pool, cont, sys_name, access)
+    }
+
+    /// [`Registry::container`] for a request.
+    pub(crate) fn container_for(
+        &self,
+        req: &Request,
+        backend: &Arc<dyn Raw>,
+        pool: &str,
+        cont: &str,
+        sys_name: Option<&str>,
+        access: Access,
+    ) -> Result<Arc<ContConn>> {
+        loop {
+            let p = self.pool_for(req, backend, pool, sys_name, access)?;
+            match self.container_on_for(req, &p, cont) {
+                // The pool chosen was retired meanwhile, for one by the
+                // probe of its cached container: choose a pool again.
+                Err(Error::Closed) if p.native.chain_retired() => continue,
+                r => return r,
+            }
+        }
     }
 
     /// The shared container connection for `cont` on an existing pool
     /// connection (whose name and access mode make the key).
+    pub(crate) fn container_on(&self, pool: &Arc<PoolConn>, cont: &str) -> Result<Arc<ContConn>> {
+        let req = self.request()?;
+        self.container_on_for(&req, pool, cont)
+    }
+
+    /// [`Registry::container_on`] for a request.
     ///
     /// A pool whose record is retired gets no new container
-    /// ([`Error::Closed`]). A cached container is shared only when it was
-    /// made on this very pool connection.
-    pub(crate) fn container_on(&self, pool: &Arc<PoolConn>, cont: &str) -> Result<Arc<ContConn>> {
+    /// ([`Error::Closed`]); a marked pool is probed first. A cached
+    /// container is shared only when it was made on this very pool
+    /// connection.
+    pub(crate) fn container_on_for(
+        &self,
+        req: &Request,
+        pool: &Arc<PoolConn>,
+        cont: &str,
+    ) -> Result<Arc<ContConn>> {
         if cont.is_empty() {
             return Err(Error::InvalidArgument("container is empty"));
-        }
-        if pool.native.chain_retired() {
-            return Err(Error::Closed);
         }
         let sys_key = system_key(pool.sys_name.as_deref());
         let map_key = (pool.name.clone(), cont.to_string(), pool.access);
         self.acquire(
+            req,
             Key::Cont(pool.name.clone(), cont.to_string(), pool.access),
             &sys_key,
+            Some(Parent::Pool(pool)),
             |r| r.conts.get(&map_key).and_then(Weak::upgrade),
             |c| Ok(c.reusable()? && std::ptr::eq(c.made_on.as_ptr(), Arc::as_ptr(pool))),
+            Link::below_cont,
             || {
                 let stamp = Stamp::fresh()?;
                 ContConn::open(pool.clone(), cont, stamp).map(Arc::new)
@@ -3987,5 +4550,646 @@ mod multi_mount_tests {
         assert_eq!(f.calls("dfs_umount"), 1);
         drop(parked);
         older.write("/r", b"1").unwrap();
+    }
+}
+
+/// Suspect marks, probes and the probe before reuse.
+#[cfg(all(test, feature = "mock"))]
+mod probe_tests {
+    use super::support::*;
+    use super::*;
+    use crate::cont::{Container, ContainerCreate, ContainerOptions};
+    use crate::gate::testing;
+    use crate::kv::Kv;
+    use crate::mock::MemDfs;
+    use crate::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
+    use crate::pool::PoolOptions;
+    use crate::{ConnectOptions, Dfs, Pool};
+
+    const T1: Duration = Duration::from_secs(1);
+    const NO_HDL: i32 = -1002;
+    const TIMEDOUT: i32 = -1011;
+
+    fn backend() -> Arc<MemDfs> {
+        testing::clear();
+        Arc::new(MemDfs::new())
+    }
+
+    fn pool_of(mem: &Arc<MemDfs>) -> Pool {
+        Pool::connect_mock(mem.clone(), &PoolOptions::new("mock")).unwrap()
+    }
+
+    fn cont_of(mem: &Arc<MemDfs>, name: &str) -> Container {
+        Container::open_mock(mem.clone(), &ContainerOptions::new("mock", name)).unwrap()
+    }
+
+    fn kv_of(c: &Container) -> Kv {
+        let oid = c
+            .oid_allocator()
+            .next(
+                ObjectType::KvHashed,
+                ObjectClass::UNKNOWN,
+                ClassHints::default(),
+            )
+            .unwrap();
+        c.kv(oid, OpenMode::ReadWrite).unwrap()
+    }
+
+    fn suspect(c: &Container) -> bool {
+        c.conn.native.own_suspect()
+    }
+
+    fn pool_suspect(p: &Pool) -> bool {
+        p.conn.native.own_suspect()
+    }
+
+    fn is_der(r: &Result<impl std::fmt::Debug>, rc: i32) -> bool {
+        matches!(r, Err(Error::Daos { code, .. }) if code.value() == -rc)
+    }
+
+    /// The results of the logged calls `op` made with handle `cookie`.
+    fn returned(mem: &MemDfs, op: &str, cookie: u64) -> Vec<i32> {
+        mem.log_of(op)
+            .iter()
+            .filter(|l| l.cookie == cookie)
+            .filter_map(|l| l.returned)
+            .collect()
+    }
+
+    #[test]
+    fn probe_finds_the_container_handle_gone() {
+        let mem = backend();
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        let cont = dfs.container_handle().unwrap();
+        let pool = dfs.pool_handle().unwrap();
+        let kv = kv_of(&cont);
+        let file = dfs.create("/f").unwrap();
+        mem.evict_container_handles();
+        assert!(is_der(&kv.put(None, "k", b"v"), NO_HDL));
+        assert!(suspect(&cont));
+        assert_eq!(cont.probe().unwrap(), Health::ContainerHandleGone);
+        assert!(cont.is_retired() && dfs.is_retired() && !pool.is_retired());
+        let fresh = cont_of(&mem, "mock");
+        assert!(fresh.generation() > cont.generation());
+        fresh.query().unwrap();
+        assert_eq!(fresh.pool().unwrap().generation(), pool.generation());
+        assert_eq!(file.size().unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        // The old handles go, children first.
+        let (old_coh, old_life) = (cont.conn.coh.cookie, Arc::clone(&cont.conn.life));
+        drop((kv, file));
+        drop((dfs, cont));
+        assert_eq!(returned(&mem, "daos_cont_close", old_coh), [0]);
+        assert_eq!(old_life.load(Ordering::SeqCst), life::CLOSED);
+        fresh.close(T1).unwrap();
+        pool.destroy_container("mock", true).unwrap();
+        assert_eq!(mem.calls("daos_cont_destroy2"), 1);
+    }
+
+    #[test]
+    fn one_of_two_containers_evicted() {
+        let mem = backend();
+        let pool = pool_of(&mem);
+        let a = pool.open_container("a").unwrap();
+        let b = pool.open_container("b").unwrap();
+        mem.evict_container("a");
+        assert!(is_der(&a.query(), NO_HDL));
+        assert_eq!(a.probe().unwrap(), Health::ContainerHandleGone);
+        assert!(a.is_retired() && !b.is_retired() && !pool.is_retired());
+        b.query().unwrap();
+        let again = pool.open_container("b").unwrap();
+        assert_eq!(again.generation(), b.generation());
+        assert_eq!(again.pool().unwrap().generation(), pool.generation());
+    }
+
+    #[test]
+    fn probe_finds_the_pool_handle_gone() {
+        let mem = backend();
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        let cont = dfs.container_handle().unwrap();
+        let pool = dfs.pool_handle().unwrap();
+        mem.evict_pool_handles();
+        assert_eq!(dfs.probe().unwrap(), Health::PoolHandleGone);
+        assert!(dfs.is_retired() && cont.is_retired() && pool.is_retired());
+        let fresh = Dfs::connect_mock(mem.clone()).unwrap();
+        assert!(fresh.generation() > dfs.generation());
+        let fc = fresh.container_handle().unwrap();
+        assert!(fc.generation() > cont.generation());
+        assert!(fresh.pool_handle().unwrap().generation() > pool.generation());
+        fresh.write("/n", b"1").unwrap();
+        let (coh, poh) = (cont.conn.coh.cookie, pool.conn.poh.cookie);
+        drop((dfs, cont, pool));
+        assert_eq!(returned(&mem, "daos_cont_close", coh), [0]);
+        assert_eq!(returned(&mem, "daos_pool_disconnect", poh), [0]);
+    }
+
+    #[test]
+    fn leaf_handle_gone_retires_nothing() {
+        let mem = backend();
+        let cont = cont_of(&mem, "c");
+        let kv = kv_of(&cont);
+        mem.evict_object_handles();
+        assert!(is_der(&kv.put(None, "k", b"v"), NO_HDL));
+        assert!(suspect(&cont));
+        let queries = mem.calls("daos_cont_query");
+        assert_eq!(cont.probe().unwrap(), Health::Ok);
+        assert!(!suspect(&cont) && !cont.is_retired());
+        assert_eq!(mem.calls("daos_cont_query"), queries + 1);
+        assert_eq!(cont_of(&mem, "c").generation(), cont.generation());
+        assert_eq!(mem.calls("daos_cont_query"), queries + 1);
+        let coh = cont.conn.coh.cookie;
+        drop(kv);
+        drop(cont);
+        assert_eq!(returned(&mem, "daos_cont_close", coh), [0]);
+    }
+
+    #[test]
+    fn pool_mark_alone_is_settled_by_a_pool_query() {
+        let mem = backend();
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        let pool = dfs.pool_handle().unwrap();
+        mem.fail_next("daos_cont_open2", NO_HDL);
+        assert!(is_der(&pool.open_container("x"), NO_HDL));
+        assert!(pool_suspect(&pool));
+        let (cq, pq) = (mem.calls("daos_cont_query"), mem.calls("daos_pool_query"));
+        let warm = Dfs::connect_mock(mem.clone()).unwrap();
+        assert_eq!(warm.generation(), dfs.generation());
+        assert_eq!(mem.calls("daos_cont_query"), cq);
+        assert_eq!(mem.calls("daos_pool_query"), pq + 1);
+        assert!(!pool_suspect(&pool));
+        drop(Dfs::connect_mock(mem.clone()).unwrap());
+        assert_eq!(mem.calls("daos_pool_query"), pq + 1);
+    }
+
+    #[test]
+    fn marks_on_both_levels_cost_one_query_each() {
+        let mem = backend();
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        let cont = dfs.container_handle().unwrap();
+        let pool = dfs.pool_handle().unwrap();
+        mem.fail_next("daos_cont_query", NO_HDL);
+        assert!(is_der(&cont.query(), NO_HDL));
+        mem.fail_next("daos_cont_open2", NO_HDL);
+        assert!(is_der(&pool.open_container("x"), NO_HDL));
+        assert!(suspect(&cont) && pool_suspect(&pool));
+        let (cq, pq) = (mem.calls("daos_cont_query"), mem.calls("daos_pool_query"));
+        let warm = Dfs::connect_mock(mem.clone()).unwrap();
+        assert_eq!(mem.calls("daos_cont_query"), cq + 1);
+        assert_eq!(mem.calls("daos_pool_query"), pq + 1);
+        assert!(!suspect(&cont) && !pool_suspect(&pool));
+        assert_eq!(warm.generation(), dfs.generation());
+        assert_eq!(
+            warm.container_handle().unwrap().generation(),
+            cont.generation()
+        );
+    }
+
+    #[test]
+    fn suspect_connection_is_probed_once_before_reuse() {
+        // (a) The container handle is gone.
+        let mem = backend();
+        let cont = cont_of(&mem, "c");
+        let kv = kv_of(&cont);
+        mem.evict_container_handles();
+        assert!(is_der(&kv.put(None, "k", b"v"), NO_HDL));
+        let cq = mem.calls("daos_cont_query");
+        let again = cont_of(&mem, "c");
+        assert!(again.generation() > cont.generation());
+        assert_eq!(mem.calls("daos_cont_query"), cq + 1);
+
+        // (b) Only the object handles are gone.
+        let mem = backend();
+        let cont = cont_of(&mem, "c");
+        let kv = kv_of(&cont);
+        mem.evict_object_handles();
+        assert!(is_der(&kv.put(None, "k", b"v"), NO_HDL));
+        let cq = mem.calls("daos_cont_query");
+        assert_eq!(cont_of(&mem, "c").generation(), cont.generation());
+        assert_eq!(mem.calls("daos_cont_query"), cq + 1);
+
+        // (c) Every query times out.
+        let mem = backend();
+        let cont = cont_of(&mem, "c");
+        mem.fail_next("daos_cont_query", NO_HDL);
+        assert!(is_der(&cont.query(), NO_HDL));
+        mem.fail_nth("daos_cont_query", 0, TIMEDOUT, 100);
+        let cq = mem.calls("daos_cont_query");
+        assert_eq!(cont_of(&mem, "c").generation(), cont.generation());
+        assert_eq!(mem.calls("daos_cont_query"), cq + 1);
+        assert!(suspect(&cont));
+        mem.clear_faults();
+
+        // (d) While that query is parked, a request for another key ends.
+        let mem = backend();
+        let cont = cont_of(&mem, "c");
+        mem.fail_next("daos_cont_query", NO_HDL);
+        assert!(is_der(&cont.query(), NO_HDL));
+        let pause = mem.pause_next("daos_cont_query");
+        let m = mem.clone();
+        let t = std::thread::spawn(move || cont_of(&m, "c").generation());
+        assert!(pause.wait_entered(LIMIT));
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let m = mem.clone();
+        std::thread::spawn(move || done_tx.send(cont_of(&m, "other").generation()).unwrap());
+        done_rx
+            .recv_timeout(LIMIT)
+            .expect("another key waited for the probe");
+        pause.release();
+        assert_eq!(t.join().unwrap(), cont.generation());
+    }
+
+    #[test]
+    fn one_request_probes_a_pool_once() {
+        let mem = backend();
+        let pool = pool_of(&mem);
+        mem.fail_next("daos_cont_open2", NO_HDL);
+        assert!(is_der(&pool.open_container("x"), NO_HDL));
+        mem.fail_nth("daos_pool_query", 0, TIMEDOUT, 100);
+        let pq = mem.calls("daos_pool_query");
+        let d = Dfs::connect_mock_with(mem.clone(), &ConnectOptions::new("mock", "fresh")).unwrap();
+        d.write("/o", b"1").unwrap();
+        assert_eq!(mem.calls("daos_pool_query"), pq + 1);
+        assert!(pool_suspect(&pool));
+        mem.clear_faults();
+    }
+
+    #[test]
+    fn marked_parent_is_probed_before_a_new_child() {
+        // A pool that is marked and gone.
+        let mem = backend();
+        let pool = pool_of(&mem);
+        mem.evict_pool_handles();
+        assert!(is_der(&pool.query(), NO_HDL));
+        let opens = mem.calls("daos_cont_open2");
+        assert!(matches!(pool.open_container("x"), Err(Error::Closed)));
+        assert_eq!(mem.calls("daos_cont_open2"), opens);
+        assert!(pool.is_retired());
+
+        // A container that is marked and gone.
+        let mem = backend();
+        let cont = cont_of(&mem, "c");
+        mem.evict_container_handles();
+        assert!(is_der(&cont.query(), NO_HDL));
+        assert!(matches!(cont.mount_dfs(), Err(Error::Closed)));
+        assert_eq!(mem.calls("dfs_mount"), 0);
+        assert!(cont.is_retired());
+
+        // The same marks on healthy handles.
+        let mem = backend();
+        let pool = pool_of(&mem);
+        mem.fail_next("daos_cont_open2", NO_HDL);
+        assert!(is_der(&pool.open_container("y"), NO_HDL));
+        let pq = mem.calls("daos_pool_query");
+        let y = pool.open_container("y").unwrap();
+        assert_eq!(mem.calls("daos_pool_query"), pq + 1);
+        mem.fail_next("daos_cont_query", NO_HDL);
+        assert!(is_der(&y.query(), NO_HDL));
+        let cq = mem.calls("daos_cont_query");
+        y.mount_dfs().unwrap();
+        assert_eq!(mem.calls("daos_cont_query"), cq + 1);
+        assert_eq!(mem.calls("daos_pool_query"), pq + 1);
+    }
+
+    #[test]
+    fn open_by_name_gets_a_new_pool_when_the_probe_retires_the_old_one() {
+        let mem = backend();
+        let cont = cont_of(&mem, "c");
+        let pool = cont.pool().unwrap();
+        let kv = kv_of(&cont);
+        mem.evict_pool_handles();
+        assert!(is_der(&kv.put(None, "k", b"v"), NO_HDL));
+        assert!(suspect(&cont) && !pool_suspect(&pool));
+        let fresh = cont_of(&mem, "c");
+        assert!(pool.is_retired() && cont.is_retired());
+        assert!(fresh.generation() > cont.generation());
+        assert!(fresh.pool().unwrap().generation() > pool.generation());
+        fresh.query().unwrap();
+    }
+
+    #[test]
+    fn failed_pool_query_after_a_good_container_query_is_returned() {
+        let mem = backend();
+        let cont = cont_of(&mem, "c");
+        let pool = cont.pool().unwrap();
+        mem.fail_next("daos_cont_open2", NO_HDL);
+        assert!(is_der(&pool.open_container("x"), NO_HDL));
+        assert!(pool_suspect(&pool));
+        mem.fail_next("daos_pool_query", TIMEDOUT);
+        assert!(is_der(&cont.probe(), TIMEDOUT));
+        assert!(pool_suspect(&pool) && !cont.is_retired() && !pool.is_retired());
+        assert_eq!(cont.probe().unwrap(), Health::Ok);
+        assert!(!pool_suspect(&pool));
+    }
+
+    #[test]
+    fn one_request_waits_for_one_pool_query_with_both_levels_marked() {
+        let mem = backend();
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        let cont = dfs.container_handle().unwrap();
+        let pool = dfs.pool_handle().unwrap();
+        let mark_both = || {
+            mem.clear_faults();
+            mem.fail_next("daos_cont_query", NO_HDL);
+            assert!(is_der(&cont.query(), NO_HDL));
+            if !pool_suspect(&pool) {
+                mem.fail_next("daos_cont_open2", NO_HDL);
+                assert!(is_der(&pool.open_container("x"), NO_HDL));
+            }
+            assert!(suspect(&cont) && pool_suspect(&pool));
+            mem.fail_nth("daos_pool_query", 0, TIMEDOUT, 100);
+            (mem.calls("daos_cont_query"), mem.calls("daos_pool_query"))
+        };
+
+        // A cached mount: the container is probed first, the pool inside
+        // that probe.
+        let (cq, pq) = mark_both();
+        let warm = Dfs::connect_mock(mem.clone()).unwrap();
+        assert_eq!(warm.generation(), dfs.generation());
+        assert_eq!(mem.calls("daos_cont_query"), cq + 1);
+        assert_eq!(mem.calls("daos_pool_query"), pq + 1);
+        assert!(!suspect(&cont) && pool_suspect(&pool));
+
+        // An open by name: the pool is probed first, then the container.
+        let (cq, pq) = mark_both();
+        let again = cont_of(&mem, "mock");
+        assert_eq!(again.generation(), cont.generation());
+        assert_eq!(mem.calls("daos_cont_query"), cq + 1);
+        assert_eq!(mem.calls("daos_pool_query"), pq + 1);
+        assert!(!suspect(&cont) && pool_suspect(&pool));
+        mem.clear_faults();
+    }
+
+    #[test]
+    fn joined_container_round_uses_the_pool_result_of_the_request() {
+        // The container query of the round ends with 0, then with
+        // `DER_NO_HDL`: the pool is asked about in both.
+        for rc in [0, NO_HDL] {
+            let mem = backend();
+            let cont = cont_of(&mem, "c");
+            let pool = cont.pool().unwrap();
+            mem.fail_next("daos_cont_query", NO_HDL);
+            assert!(is_der(&cont.query(), NO_HDL));
+            mem.fail_next("daos_cont_open2", NO_HDL);
+            assert!(is_der(&pool.open_container("x"), NO_HDL));
+            mem.fail_nth("daos_pool_query", 0, TIMEDOUT, 100);
+            let pq = mem.calls("daos_pool_query");
+            let pause = match rc {
+                0 => mem.pause_next("daos_cont_query"),
+                rc => mem.pause_failing("daos_cont_query", rc),
+            };
+            let leader = {
+                let c = cont.clone();
+                std::thread::spawn(move || c.probe())
+            };
+            assert!(pause.wait_entered(LIMIT));
+            // An open by name: its pool query times out, then it joins.
+            let (joined_tx, joined_rx) = signal();
+            let open = {
+                let m = mem.clone();
+                std::thread::spawn(move || {
+                    testing::set("ProbeJoined", None, move |_| joined_tx.send(()).unwrap());
+                    cont_of(&m, "c").generation()
+                })
+            };
+            wait(&joined_rx);
+            assert_eq!(mem.calls("daos_pool_query"), pq + 1);
+            pause.release();
+            assert!(is_der(&leader.join().unwrap(), TIMEDOUT));
+            assert_eq!(open.join().unwrap(), cont.generation());
+            assert_eq!(mem.calls("daos_pool_query"), pq + 1);
+            assert!(pool_suspect(&pool) && !cont.is_retired());
+            mem.clear_faults();
+        }
+    }
+
+    #[test]
+    fn cached_mount_is_checked_through_its_parents() {
+        let mem = backend();
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        let cont = dfs.container_handle().unwrap();
+        mem.evict_container_handles();
+        assert!(is_der(&cont.query(), NO_HDL));
+        let warm = Dfs::connect_mock(mem.clone()).unwrap();
+        assert!(warm.generation() > dfs.generation());
+        let wc = warm.container_handle().unwrap();
+        assert!(wc.generation() > cont.generation());
+        assert!(dfs.is_retired() && !warm.is_retired());
+        warm.write("/w", b"1").unwrap();
+    }
+
+    #[test]
+    fn pool_handle_calls_outside_the_pool_module_mark() {
+        let mem = backend();
+        let pool = pool_of(&mem);
+        mem.evict_pool_handles();
+        match pool.open_container("x") {
+            Err(Error::Daos { op, target, code }) => {
+                assert_eq!(op, "daos_cont_open");
+                assert_eq!(target.as_deref(), Some("mock/x"));
+                assert_eq!(code.value(), -NO_HDL);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(pool_suspect(&pool));
+
+        let mem = backend();
+        let pool = pool_of(&mem);
+        mem.evict_pool_handles();
+        match pool.create_container(&ContainerCreate::new().label("plainnew")) {
+            Err(Error::Daos { op, target, code }) => {
+                assert_eq!(op, "daos_cont_create_with_label");
+                assert_eq!(target.as_deref(), Some("mock/plainnew"));
+                assert_eq!(code.value(), -NO_HDL);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(pool_suspect(&pool));
+    }
+
+    #[test]
+    fn waiter_keeps_the_round_it_joined() {
+        let mem = backend();
+        let cont = cont_of(&mem, "c");
+        mem.fail_next("daos_cont_query", NO_HDL);
+        assert!(is_der(&cont.query(), NO_HDL));
+        let pause = mem.pause_failing("daos_cont_query", TIMEDOUT);
+        let a = {
+            let c = cont.clone();
+            std::thread::spawn(move || c.probe())
+        };
+        assert!(pause.wait_entered(LIMIT));
+        let (joined_tx, joined_rx) = signal();
+        let (woke_tx, woke_rx) = signal();
+        let (read_tx, read_rx) = signal();
+        let b = {
+            let c = cont.clone();
+            std::thread::spawn(move || {
+                testing::set("ProbeJoined", None, move |_| joined_tx.send(()).unwrap());
+                testing::set("ProbeWaiterWoke", None, move |_| {
+                    woke_tx.send(()).unwrap();
+                    wait(&read_rx);
+                });
+                c.probe()
+            })
+        };
+        wait(&joined_rx);
+        pause.release();
+        assert!(is_der(&a.join().unwrap(), TIMEDOUT));
+        wait(&woke_rx);
+        assert_eq!(cont.probe().unwrap(), Health::Ok);
+        read_tx.send(()).unwrap();
+        assert!(is_der(&b.join().unwrap(), TIMEDOUT));
+        assert_eq!(mem.calls("daos_cont_query"), 3);
+    }
+
+    #[test]
+    fn round_ends_once_on_every_exit() {
+        for exit in 0..3 {
+            let mem = backend();
+            let cont = cont_of(&mem, "c");
+            let (at_tx, at_rx) = signal();
+            let (go_tx, go_rx) = signal();
+            let leader = {
+                let c = cont.clone();
+                std::thread::spawn(move || {
+                    testing::set("ProbeLeading", None, move |_| {
+                        at_tx.send(()).unwrap();
+                        wait(&go_rx);
+                    });
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.probe()))
+                })
+            };
+            wait(&at_rx);
+            let (joined_tx, joined_rx) = signal();
+            let waiter = {
+                let c = cont.clone();
+                std::thread::spawn(move || {
+                    testing::set("ProbeJoined", None, move |_| joined_tx.send(()).unwrap());
+                    c.probe()
+                })
+            };
+            wait(&joined_rx);
+            match exit {
+                0 => mem.set_missing(Some(crate::sys::api::Group::PoolCont)),
+                1 => cont.conn.gate.raise_closers(),
+                _ => mem.panic_next("daos_cont_query"),
+            }
+            go_tx.send(()).unwrap();
+            let led = leader.join().unwrap();
+            let joined = waiter.join().unwrap();
+            match exit {
+                0 => {
+                    assert!(matches!(led, Ok(Err(Error::MissingSymbol { .. }))));
+                    assert!(matches!(joined, Err(Error::MissingSymbol { .. })));
+                    mem.set_missing(None);
+                }
+                1 => {
+                    assert!(matches!(led, Ok(Err(Error::Closed))));
+                    assert!(matches!(joined, Err(Error::Closed)));
+                    cont.conn.gate.lower_closers();
+                }
+                _ => {
+                    assert!(led.is_err());
+                    assert_eq!(busy(&joined), (0, 0, 0));
+                }
+            }
+            let before = mem.calls("daos_cont_query");
+            assert_eq!(cont.probe().unwrap(), Health::Ok);
+            assert_eq!(mem.calls("daos_cont_query"), before + 1);
+        }
+    }
+
+    #[test]
+    fn mark_during_a_probe_survives_it() {
+        let mem = backend();
+        let cont = cont_of(&mem, "c");
+        let kv = kv_of(&cont);
+        let pause = mem.pause_next("daos_cont_query");
+        let t = {
+            let c = cont.clone();
+            std::thread::spawn(move || c.probe())
+        };
+        assert!(pause.wait_entered(LIMIT));
+        mem.fail_next("daos_kv_put", NO_HDL);
+        assert!(is_der(&kv.put(None, "k", b"v"), NO_HDL));
+        pause.release();
+        assert_eq!(t.join().unwrap().unwrap(), Health::Ok);
+        assert!(suspect(&cont));
+    }
+
+    #[test]
+    fn probe_of_a_closed_handle_is_closed() {
+        let mem = backend();
+        let cont = cont_of(&mem, "c");
+        cont.close(T1).unwrap();
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        dfs.close(T1).unwrap();
+        let (cq, pq) = (mem.calls("daos_cont_query"), mem.calls("daos_pool_query"));
+        assert!(matches!(cont.probe(), Err(Error::Closed)));
+        assert!(matches!(dfs.probe(), Err(Error::Closed)));
+        assert_eq!(mem.calls("daos_cont_query"), cq);
+        assert_eq!(mem.calls("daos_pool_query"), pq);
+    }
+
+    #[test]
+    fn dfs_errors_never_mark_or_retire() {
+        let mem = backend();
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        dfs.write("/d", b"1").unwrap();
+        let cont = dfs.container_handle().unwrap();
+        mem.evict_container_handles();
+        assert_eq!(
+            dfs.read("/d").unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert!(dfs.create("/e").is_err());
+        assert!(!suspect(&cont));
+        let cq = mem.calls("daos_cont_query");
+        let again = Dfs::connect_mock(mem.clone()).unwrap();
+        assert_eq!(again.generation(), dfs.generation());
+        assert_eq!(mem.calls("daos_cont_query"), cq);
+    }
+
+    #[test]
+    fn failed_close_is_kept_whatever_was_probed() {
+        let mem = backend();
+        let pool = pool_of(&mem);
+        let cont = pool.open_container("c").unwrap();
+        mem.evict_container("c");
+        assert!(is_der(&cont.query(), NO_HDL));
+        assert_eq!(cont.probe().unwrap(), Health::ContainerHandleGone);
+        let life = Arc::clone(&cont.conn.life);
+        mem.fail_next("daos_cont_close", NO_HDL);
+        assert!(is_der(&cont.close(T1), NO_HDL));
+        let fresh = pool.open_container("c").unwrap();
+        fresh.close(T1).unwrap();
+        assert_eq!(life.load(Ordering::SeqCst), life::KEPT);
+        assert!(matches!(
+            pool.destroy_container("c", true),
+            Err(Error::Busy { .. })
+        ));
+        assert_eq!(mem.calls("daos_cont_destroy2"), 0);
+    }
+
+    #[test]
+    fn standing_error_connection_can_be_left_by_retiring() {
+        let mem = backend();
+        let pool = pool_of(&mem);
+        let cont = pool.open_container("c").unwrap();
+        mem.fail_next("dfs_umount", libc::EIO);
+        drop(cont.mount_dfs().unwrap());
+        assert_eq!(umount_errno(&cont.close(T1)), libc::EIO);
+        cont.retire();
+        let fresh = pool.open_container("c").unwrap();
+        assert!(fresh.generation() > cont.generation());
+        let d = fresh.mount_dfs().unwrap();
+        d.write("/s", b"1").unwrap();
+        drop(d);
+        fresh.close(T1).unwrap();
+        assert_eq!(umount_errno(&cont.close(T1)), libc::EIO);
+        assert!(matches!(
+            pool.destroy_container("c", true),
+            Err(Error::Busy { .. })
+        ));
+        assert_eq!(mem.calls("daos_cont_destroy2"), 0);
     }
 }

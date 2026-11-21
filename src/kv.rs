@@ -134,7 +134,7 @@ impl Kv {
     pub fn put(&self, tx: Option<&Tx<'_>>, key: &str, value: &[u8]) -> Result<()> {
         match self.put_flags(tx, key, value, 0)? {
             0 => Ok(()),
-            rc => Err(Error::daos("daos_kv_put", rc)),
+            rc => Err(self.inner.cont.noted(Error::daos("daos_kv_put", rc))),
         }
     }
 
@@ -144,7 +144,7 @@ impl Kv {
         match self.put_flags(tx, key, value, sys::DAOS_COND_KEY_INSERT)? {
             0 => Ok(true),
             DER_EXIST => Ok(false),
-            rc => Err(Error::daos("daos_kv_put", rc)),
+            rc => Err(self.inner.cont.noted(Error::daos("daos_kv_put", rc))),
         }
     }
 
@@ -183,7 +183,7 @@ impl Kv {
         match self.raw_get(tx, key, None)? {
             (0, 0) => Ok(None),
             (0, n) => Ok(Some(n)),
-            (rc, _) => Err(Error::daos("daos_kv_get", rc)),
+            (rc, _) => Err(self.inner.cont.noted(Error::daos("daos_kv_get", rc))),
         }
     }
 
@@ -246,7 +246,7 @@ impl Kv {
                 op: "daos_kv_get",
                 needed: if size > cap { size } else { 0 },
             }),
-            rc => Err(Error::daos("daos_kv_get", rc)),
+            rc => Err(self.inner.cont.noted(Error::daos("daos_kv_get", rc))),
         }
     }
 
@@ -263,7 +263,7 @@ impl Kv {
         })?;
         match rc {
             0 => Ok(()),
-            rc => Err(Error::daos("daos_kv_remove", rc)),
+            rc => Err(self.inner.cont.noted(Error::daos("daos_kv_remove", rc))),
         }
     }
 
@@ -295,7 +295,7 @@ impl Kv {
                 .daos_kv_destroy(inner.oh, th, std::ptr::null_mut())
         })?;
         if rc != 0 {
-            return Err(Error::daos("daos_kv_destroy", rc));
+            return Err(self.inner.cont.noted(Error::daos("daos_kv_destroy", rc)));
         }
         self.close()
     }
@@ -423,7 +423,7 @@ impl Container {
             )
         };
         if rc != 0 {
-            return Err(Error::daos("daos_kv_open", rc));
+            return Err(self.conn.noted(Error::daos("daos_kv_open", rc)));
         }
         Ok(Kv {
             inner: Arc::new(ObjInner::new(self.conn.clone(), oh, oid, Kind::Kv)),

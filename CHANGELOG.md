@@ -61,6 +61,13 @@ minor-version change and are listed here.
   as before. `is_retired()` reads the flag up the chain (a mount of a
   retired container or pool reads retired). A retired pool or container
   gets no new container or mount (`Error::Closed`).
+- `Container::probe()` and `Dfs::probe()` return a `Health` (`Ok`,
+  `ContainerHandleGone`, `PoolHandleGone`): a container query and, when
+  needed, a pool query tell whether the servers still know the handles; a
+  handle found gone is retired. A libdaos call that returns `DER_NO_HDL`
+  marks its connection, and the crate probes a marked connection once per
+  request before it shares it or opens a child on it. Ordinary calls never
+  probe.
 - `mock::MemDfs::evict_pool_handles`, `evict_container_handles` and
   `evict_object_handles` (feature `mock`): the servers forget the open
   handles while their local records stay, as after an eviction.

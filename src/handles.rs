@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
+use crate::conn::ContConn;
 use crate::error::{Error, Result};
-use crate::sys::api::Raw;
 use crate::sys::daos_handle_t;
 
 /// Kind of an open handle: decides the close call.
@@ -28,8 +28,10 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    /// Close `oh` with the matching call.
-    pub(crate) fn close(self, backend: &dyn Raw, oh: daos_handle_t) -> Result<()> {
+    /// Close `oh`, an object, KV or array handle of `cont`, with the
+    /// matching call.
+    pub(crate) fn close(self, cont: &ContConn, oh: daos_handle_t) -> Result<()> {
+        let backend = cont.backend.as_ref();
         // SAFETY: `oh` came from the open call of this kind and was removed
         // from its table just before, so it is closed once; ev NULL.
         let (op, rc) = unsafe {
@@ -49,7 +51,7 @@ impl Kind {
             }
         };
         if rc != 0 {
-            return Err(Error::daos(op, rc));
+            return Err(cont.noted(Error::daos(op, rc)));
         }
         Ok(())
     }
@@ -84,7 +86,7 @@ impl Table {
     /// Close every registered handle (arrays, then KV, then objects);
     /// returns the first error. The caller holds the container gate
     /// exclusively.
-    pub(crate) fn close_all(&self, backend: &dyn Raw) -> Result<()> {
+    pub(crate) fn close_all(&self, cont: &ContConn) -> Result<()> {
         let mut all: Vec<(Kind, daos_handle_t)> = self
             .slots
             .lock()
@@ -99,7 +101,7 @@ impl Table {
         });
         let mut first = None;
         for (kind, oh) in all {
-            if let Err(e) = kind.close(backend, oh) {
+            if let Err(e) = kind.close(cont, oh) {
                 first.get_or_insert(e);
             }
         }
