@@ -606,6 +606,37 @@ fn connect_close_connect() {
     finish(connect(&e, false), &base);
 }
 
+/// Generations on live handles: a retired mount keeps working next to the
+/// new one that a connect of the same key makes.
+fn generations_and_probe_on_live_handles() {
+    let (e, dfs, base) = setup();
+    let p = format!("{base}/g");
+    dfs.write(&p, b"gen").unwrap();
+    let cont = dfs.container_handle().unwrap();
+    let pool = dfs.pool_handle().unwrap();
+    println!(
+        "generations: mount {} container {} pool {}",
+        dfs.generation(),
+        cont.generation(),
+        pool.generation()
+    );
+    dfs.retire();
+    assert!(dfs.is_retired());
+    assert!(!cont.is_retired() && !pool.is_retired());
+    let d2 = connect(&e, false);
+    assert!(d2.generation() > dfs.generation());
+    assert!(!d2.is_retired());
+    assert_eq!(
+        d2.container_handle().unwrap().generation(),
+        cont.generation()
+    );
+    assert_eq!(dfs.read(&p).unwrap(), b"gen");
+    assert_eq!(d2.read(&p).unwrap(), b"gen");
+    drop((cont, pool));
+    d2.close(T).unwrap();
+    finish(dfs, &base);
+}
+
 /// On real DAOS, a last close must not re-initialise the library: thread A does I/O and stays alive parked on a
 /// channel; B closes the last mount and connects again; A then does I/O on a
 /// file opened from the new mount.
@@ -862,6 +893,10 @@ fn main() {
             run: bench_dir_cache,
             env: &[("RUST_DAOS_BENCH_DIR_CACHE", Some("0"))],
         },
+        case(
+            "generations_and_probe_on_live_handles",
+            generations_and_probe_on_live_handles,
+        ),
         case("helper_remove_recreate", helper_remove_recreate),
         case("helper_exists", helper_exists),
         case("helper_create", helper_create),

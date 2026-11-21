@@ -147,6 +147,7 @@ cargo run --example kv -- tank objects
 | `Container::kv`, `Kv::put`, `get`, `get_into`, `remove`, `keys` | Key-value objects (`daos::kv`). |
 | `Container::array_create`, `array_open`, `Array::write_at`, `read_at`, `size`, `punch` | Arrays (`daos::array`). |
 | `Container::tx`, `transaction`, `snapshot_tx`, `Tx::commit` | Transactions (`daos::tx`). |
+| `generation`, `is_retired`, `retire` on `Dfs`, `Container`, `Pool` | Stop sharing a connection (see "When the servers forget a handle"). |
 
 Paths are absolute inside the container and are given as `&str` (UTF-8);
 names that are not UTF-8 can be listed but not addressed in v0.1. They are
@@ -397,6 +398,28 @@ match dfs.metadata("/maybe") {
 }
 # Ok(()) }
 ```
+
+## When the servers forget a handle
+
+The servers can forget a pool or container handle that this process still
+holds, for example after `dmg pool evict` or a long network partition. Calls
+with it then fail with `DER_NO_HDL` (`Error::may_be_stale_handle()` is true;
+a DFS call says `EINVAL`, which has other causes too). The crate never
+reopens a handle behind the caller's back.
+
+`retire()` on a `Dfs`, `Container` or `Pool` stops sharing that value: the
+next connect or open of the same key makes a new one, with a higher
+`generation()`. The retired value keeps working as long as its native handle
+does, and it is closed as before, by `close` or by the drop of its last
+reference. `is_retired()` reads the flag up the chain: the mounts of a
+retired container, and the containers and mounts of a retired pool, read
+retired too, and a retired pool or container makes no new container or
+mount (`Error::Closed`). Retiring is never undone.
+
+Retiring is also the way out of a container connection that can never be
+closed (a mount that could not be unmounted, a transaction that was not
+closed): the old connection stays open with its error, and a new open of the
+key gets a fresh connection.
 
 ## Threads
 

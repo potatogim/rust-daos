@@ -358,6 +358,37 @@ impl Container {
         self.mount_dfs_with(&MountOptions::default())
     }
 
+    /// The generation of this container connection: a number given to
+    /// every mount, pool connection and container connection when it is
+    /// made, never reused in the process. Clones share it; an open that
+    /// returns the shared connection returns it too.
+    pub fn generation(&self) -> u64 {
+        self.conn.native.generation
+    }
+
+    /// True when this container connection or its pool connection was
+    /// retired (see [`Container::retire`]).
+    pub fn is_retired(&self) -> bool {
+        self.conn.native.chain_retired()
+    }
+
+    /// Stop sharing this container connection: later opens of the same key
+    /// make a new connection (a higher
+    /// [`generation`](Container::generation)) instead of returning this one,
+    /// and its DFS mounts read retired as well. This connection keeps
+    /// working as long as its handle does, and is closed as before
+    /// ([`Container::close`], or the drop of its last reference). It gets no
+    /// new DFS mount: [`Container::mount_dfs`] returns [`Error::Closed`].
+    /// Retiring is never undone; a second call does nothing, and so does a
+    /// call in a fork child. The pool connection is not retired.
+    ///
+    /// This is also the way out of a connection kept open for good (see
+    /// [`Container::close`]): a new open of the key gets a new connection,
+    /// while the old one stays open and keeps its error.
+    pub fn retire(&self) {
+        ContConn::retire(&self.conn);
+    }
+
     /// Mount DFS with options. The options apply only when a new mount is
     /// made.
     pub fn mount_dfs_with(&self, options: &MountOptions) -> Result<Dfs> {

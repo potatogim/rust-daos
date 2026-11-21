@@ -187,7 +187,6 @@ pub(crate) fn next_generation() -> u64 {
 #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
 pub(crate) struct Native {
     /// The generation of the connection.
-    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
     pub(crate) generation: u64,
     /// Pool string of the key.
     #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
@@ -369,7 +368,6 @@ impl PoolConn {
     /// Stop sharing this connection: set its own retired flag and remove
     /// the registry entry that points at this very connection. Nothing is
     /// closed. In a process that cannot be shown to own it, nothing is done.
-    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
     pub(crate) fn retire(this: &Arc<PoolConn>) {
         if this.stamp.check_cold().is_err() {
             return;
@@ -854,7 +852,6 @@ impl ContConn {
     /// the registry entry that points at this very connection. Nothing is
     /// closed; the mounts of it read retired through it. In a process that
     /// cannot be shown to own it, nothing is done.
-    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
     pub(crate) fn retire(this: &Arc<ContConn>) {
         if this.stamp.check_cold().is_err() {
             return;

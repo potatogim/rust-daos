@@ -53,6 +53,14 @@ minor-version change and are listed here.
 - `Error::Busy::async_in_flight`: work that was admitted while the handle
   was open and finishes on another thread still holds it. 0 until such work
   exists.
+- Generations and retirement: `Dfs::generation()`, `Container::generation()`
+  and `Pool::generation()` give a number that each mount, container
+  connection and pool connection gets when it is made, never reused in the
+  process. `retire()` on each stops sharing that value: later connects of
+  the key make a new one, while the retired one keeps working and is closed
+  as before. `is_retired()` reads the flag up the chain (a mount of a
+  retired container or pool reads retired). A retired pool or container
+  gets no new container or mount (`Error::Closed`).
 - `mock::MemDfs::evict_pool_handles`, `evict_container_handles` and
   `evict_object_handles` (feature `mock`): the servers forget the open
   handles while their local records stay, as after an eviction.

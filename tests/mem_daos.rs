@@ -1460,3 +1460,140 @@ fn kv_error_has_object_scope() {
     assert_eq!(e.scope(), daos::ErrorScope::Object);
     assert_eq!(e.class(), daos::ErrorClass::TimedOut);
 }
+
+// -- generations and retirement -------------------------------------------------
+
+fn mock_pool(mem: &Arc<MemDaos>) -> Pool {
+    Pool::connect_mock(mem.clone(), &PoolOptions::new("mock")).unwrap()
+}
+
+fn mock_cont(mem: &Arc<MemDaos>) -> Container {
+    Container::open_mock(mem.clone(), &ContainerOptions::new("mock", "mock")).unwrap()
+}
+
+#[test]
+fn generations_are_distinct_and_stable() {
+    let mem = backend();
+    let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+    let cont = dfs.container_handle().unwrap();
+    let pool = dfs.pool_handle().unwrap();
+    let (p, c, m) = (pool.generation(), cont.generation(), dfs.generation());
+    assert!(p != c && c != m && p != m, "{p} {c} {m}");
+    assert_eq!(dfs.clone().generation(), m);
+    assert_eq!(cont.clone().generation(), c);
+    assert_eq!(pool.clone().generation(), p);
+    assert_eq!(Dfs::connect_mock(mem.clone()).unwrap().generation(), m);
+    assert_eq!(mock_cont(&mem).generation(), c);
+    assert_eq!(mock_pool(&mem).generation(), p);
+    assert_eq!(cont.mount_dfs().unwrap().generation(), m);
+    assert!(!dfs.is_retired() && !cont.is_retired() && !pool.is_retired());
+}
+
+#[test]
+fn retired_mount_is_not_reused_and_keeps_working() {
+    let mem = backend();
+    let cont = mock_cont(&mem);
+    let d1 = cont.mount_dfs().unwrap();
+    d1.retire();
+    assert!(d1.is_retired());
+    d1.write("/a", b"1").unwrap();
+    assert_eq!(d1.read("/a").unwrap(), b"1");
+    let d2 = cont.mount_dfs().unwrap();
+    assert!(d2.generation() > d1.generation());
+    assert!(!d2.is_retired());
+    assert!(!cont.is_retired());
+    assert!(!cont.pool().unwrap().is_retired());
+    assert_eq!(mem.calls("dfs_mount"), 2);
+    let d3 = Dfs::connect_mock(mem.clone()).unwrap();
+    assert_eq!(d3.generation(), d2.generation());
+    d1.close(T).unwrap();
+    assert_eq!(d2.read("/a").unwrap(), b"1");
+}
+
+#[test]
+fn retiring_a_container_covers_its_mounts_only() {
+    let mem = backend();
+    let pool = mock_pool(&mem);
+    let a = pool.open_container("a").unwrap();
+    let b = pool.open_container("b").unwrap();
+    let (ma, mb) = (a.mount_dfs().unwrap(), b.mount_dfs().unwrap());
+    a.retire();
+    assert!(a.is_retired() && ma.is_retired());
+    assert!(!b.is_retired() && !mb.is_retired() && !pool.is_retired());
+    let a2 = pool.open_container("a").unwrap();
+    assert!(a2.generation() > a.generation());
+    assert_eq!(a2.pool().unwrap().generation(), pool.generation());
+    let mounts = mem.calls("dfs_mount");
+    assert!(matches!(a.mount_dfs(), Err(Error::Closed)));
+    assert_eq!(mem.calls("dfs_mount"), mounts);
+    ma.write("/x", b"2").unwrap();
+    assert_eq!(mb.read("/x").unwrap(), b"2");
+    a.query().unwrap();
+}
+
+#[test]
+fn retiring_a_pool_covers_everything_below() {
+    let mem = backend();
+    let pool = mock_pool(&mem);
+    let a = pool.open_container("a").unwrap();
+    let b = pool.open_container("b").unwrap();
+    let (ma, mb) = (a.mount_dfs().unwrap(), b.mount_dfs().unwrap());
+    pool.retire();
+    assert!(pool.is_retired());
+    assert!(a.is_retired() && b.is_retired() && ma.is_retired() && mb.is_retired());
+    let p2 = mock_pool(&mem);
+    assert!(p2.generation() > pool.generation());
+    assert!(!p2.is_retired());
+    let opens = mem.calls("daos_cont_open2");
+    assert!(matches!(pool.open_container("a"), Err(Error::Closed)));
+    assert_eq!(mem.calls("daos_cont_open2"), opens);
+    pool.query().unwrap();
+    ma.write("/y", b"3").unwrap();
+    assert!(p2.open_container("a").unwrap().generation() > a.generation());
+}
+
+#[test]
+fn repeated_retire_of_an_old_mount_leaves_the_new_one() {
+    let mem = backend();
+    let cont = mock_cont(&mem);
+    let d1 = cont.mount_dfs().unwrap();
+    d1.retire();
+    let d2 = cont.mount_dfs().unwrap();
+    d1.retire();
+    let d3 = cont.mount_dfs().unwrap();
+    assert_eq!(d3.generation(), d2.generation());
+    assert!(!d2.is_retired());
+    assert_eq!(mem.calls("dfs_mount"), 2);
+}
+
+#[test]
+fn repeated_retire_of_an_old_parent_leaves_its_successor() {
+    let mem = backend();
+    let c1 = mock_cont(&mem);
+    c1.retire();
+    let c2 = mock_cont(&mem);
+    assert!(c2.generation() > c1.generation());
+    let m2 = c2.mount_dfs().unwrap();
+    c1.retire();
+    assert_eq!(mock_cont(&mem).generation(), c2.generation());
+    assert_eq!(c2.mount_dfs().unwrap().generation(), m2.generation());
+    assert!(!c2.is_retired() && !m2.is_retired());
+}
+
+#[test]
+fn retire_leaves_a_kept_connection_and_opens_a_new_one() {
+    let mem = backend();
+    let c1 = mock_cont(&mem);
+    mem.fail_next("dfs_umount", libc::EIO);
+    drop(c1.mount_dfs().unwrap());
+    let kept = c1.close(T).unwrap_err();
+    assert_eq!(kept.raw_os_error(), Some(libc::EIO));
+    c1.retire();
+    let c2 = mock_cont(&mem);
+    assert!(c2.generation() > c1.generation());
+    let d = c2.mount_dfs().unwrap();
+    d.write("/k", b"4").unwrap();
+    drop(d);
+    c2.close(T).unwrap();
+    assert_eq!(c1.close(T).unwrap_err().raw_os_error(), Some(libc::EIO));
+}

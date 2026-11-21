@@ -513,6 +513,32 @@ impl Pool {
         self.conn.close(timeout)
     }
 
+    /// The generation of this pool connection: a number given to every
+    /// mount, pool connection and container connection when it is made,
+    /// never reused in the process. Clones share it; a connect that returns
+    /// the shared connection returns it too.
+    pub fn generation(&self) -> u64 {
+        self.conn.native.generation
+    }
+
+    /// True when this pool connection was retired (see [`Pool::retire`]).
+    pub fn is_retired(&self) -> bool {
+        self.conn.native.chain_retired()
+    }
+
+    /// Stop sharing this pool connection: later connects of the same key
+    /// make a new connection (a higher [`generation`](Pool::generation))
+    /// instead of returning this one, and its containers and their DFS
+    /// mounts read retired as well. This connection keeps working as long
+    /// as its handle does, and is closed as before ([`Pool::close`], or the
+    /// drop of its last reference). It gets no new container:
+    /// [`Pool::open_container`] returns [`Error::Closed`]. Retiring is never
+    /// undone; a second call does nothing, and so does a call in a fork
+    /// child.
+    pub fn retire(&self) {
+        PoolConn::retire(&self.conn);
+    }
+
     /// True after a successful [`Pool::close`], and in a fork child.
     pub fn is_closed(&self) -> bool {
         !self.conn.is_usable()

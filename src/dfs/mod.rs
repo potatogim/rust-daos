@@ -380,7 +380,6 @@ pub(crate) struct Mount {
     /// never upgraded: a check that takes no lock.
     made_on: Weak<ContConn>,
     /// The generation of this mount.
-    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
     pub(crate) generation: u64,
     /// Set once: the mount is no longer shared.
     retired: std::sync::atomic::AtomicBool,
@@ -430,7 +429,6 @@ impl Mount {
     /// Stop sharing this mount: set its own retired flag and remove the
     /// registry entry that points at this very mount. Nothing is closed. In
     /// a process that cannot be shown to own it, nothing is done.
-    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
     pub(crate) fn retire(&self) {
         if self.stamp.check_cold().is_err() {
             return;
@@ -1643,6 +1641,31 @@ impl Dfs {
     /// error), then that of the pool release.
     pub fn close(&self, timeout: Duration) -> Result<()> {
         self.mount.close(timeout)
+    }
+
+    /// The generation of this mount: a number given to every mount, pool
+    /// connection and container connection when it is made, never reused
+    /// in the process. Clones share it; a connect that returns the shared
+    /// mount returns it too.
+    pub fn generation(&self) -> u64 {
+        self.mount.generation
+    }
+
+    /// True when this mount, its container connection or its pool
+    /// connection was retired (see [`Dfs::retire`]).
+    pub fn is_retired(&self) -> bool {
+        self.mount.chain_retired()
+    }
+
+    /// Stop sharing this mount: later connects of the same key make a new
+    /// mount (a higher [`generation`](Dfs::generation)) instead of returning
+    /// this one. This mount keeps working as long as its handles do, and is
+    /// unmounted as before (by [`Dfs::close`], a container close or the drop
+    /// of its last user). Retiring is never undone; a second call does
+    /// nothing, and so does a call in a fork child. The container and pool
+    /// connections are not retired.
+    pub fn retire(&self) {
+        self.mount.retire();
     }
 
     /// True after a successful [`Dfs::close`], and always in a fork child.

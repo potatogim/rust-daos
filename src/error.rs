@@ -245,6 +245,10 @@ pub enum Error {
     /// this error; when that close ends with [`Error::Busy`], calls are
     /// accepted again once the connection or mount is still open and its
     /// last waiting close has returned.
+    ///
+    /// Also returned by [`Pool::open_container`](crate::Pool::open_container)
+    /// and [`Container::mount_dfs`](crate::Container::mount_dfs) on a
+    /// connection that is retired: it makes no new child.
     Closed,
     /// `close(timeout)` timed out: operations still ran, work admitted
     /// before still finished on another thread, transactions were still
