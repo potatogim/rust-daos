@@ -587,6 +587,9 @@ pub enum MockVariant {
     /// Lacks some of the libdfs functions that are resolved one by one
     /// (`dfs_query`, `dfs_readdirplus`).
     FewerOptional,
+    /// Has `dfs_connect_snap`, by which the crate recognises DAOS 2.8 (the
+    /// other variants look like DAOS 2.6.4, `NoReinit` like an older one).
+    ConnectSnap,
 }
 
 impl MockVariant {
@@ -598,6 +601,7 @@ impl MockVariant {
             MockVariant::PlainNames => "plain",
             MockVariant::NoKv => "nokv",
             MockVariant::FewerOptional => "feweropt",
+            MockVariant::ConnectSnap => "snap",
         }
     }
 }
@@ -614,6 +618,7 @@ pub fn build_mocks(root: &Path) -> bool {
         MockVariant::PlainNames,
         MockVariant::NoKv,
         MockVariant::FewerOptional,
+        MockVariant::ConnectSnap,
     ] {
         let dir = root.join(v.dir_name());
         std::fs::create_dir_all(&dir).unwrap();
@@ -643,6 +648,9 @@ pub fn build_mocks(root: &Path) -> bool {
         dfs.args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-pthread"]);
         if matches!(v, MockVariant::NoDfsStat) {
             dfs.arg("-DOMIT_DFS_STAT");
+        }
+        if matches!(v, MockVariant::ConnectSnap) {
+            dfs.arg("-DWITH_CONNECT_SNAP");
         }
         if matches!(v, MockVariant::FewerOptional) {
             dfs.args(["-DOMIT_DFS_QUERY", "-DOMIT_DFS_READDIRPLUS"]);

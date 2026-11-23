@@ -112,6 +112,11 @@ macro_rules! raw_api {
                 panic!("this backend has no connection registry")
             }
 
+            /// The release line of the library behind this backend.
+            fn line(&self) -> super::Line {
+                super::Line::Other
+            }
+
             /// The error to report when the optional function `name` is
             /// absent, or `None` when it can be called.
             fn lacks(&self, name: &'static str) -> Option<crate::error::Error> {
@@ -269,6 +274,9 @@ macro_rules! raw_api {
             }
             fn registry(&self) -> &crate::conn::Registry {
                 &self.registry
+            }
+            fn line(&self) -> super::Line {
+                self.line()
             }
             fn lacks(&self, name: &'static str) -> Option<crate::error::Error> {
                 let present = match name {
@@ -731,5 +739,7 @@ raw_api! {
             stbufs: *mut stat_t,
         ) -> c_int;
         dfs_obj_get_info(dfs: *mut dfs_t, obj: *mut dfs_obj_t, info: *mut dfs_obj_info_t) -> c_int;
+        dfs_obj_set_oclass(dfs: *mut dfs_t, obj: *mut dfs_obj_t, flags: c_int, cid: u32) -> c_int;
+        dfs_obj_set_chunk_size(dfs: *mut dfs_t, obj: *mut dfs_obj_t, flags: c_int, csize: u64) -> c_int;
     }
 }

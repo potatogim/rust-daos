@@ -393,6 +393,105 @@ fn balanced_container_mounts() {
     c.close(T).unwrap();
 }
 
+/// Creation hints decide the classes DFS picks: files with one group,
+/// directories spread over the pool.
+fn container_hints() {
+    let (_e, pool) = setup();
+    let hints = "file:single,dir:max";
+    let tc = TestCont::create(
+        &pool,
+        "",
+        ContainerCreate::new()
+            .layout(Layout::Posix)
+            .redundancy_factor(0)
+            .hints(hints),
+    );
+    let c = tc.open();
+    let dfs = c.mount_dfs().unwrap();
+    let attributes = dfs.attributes().unwrap();
+    println!("attributes: {attributes:?}");
+    assert_eq!(attributes.hints, hints);
+    dfs.write("/dir/file", b"hinted").unwrap();
+    let file = dfs.layout("/dir/file").unwrap();
+    let dir = dfs.layout("/dir").unwrap();
+    println!("file: {file:?}\ndirectory: {dir:?}");
+    assert_eq!(file.object_id.groups(), 1, "file:single");
+    assert_eq!(file.object_id.shards_per_group(), Some(1));
+    let targets = pool.query().unwrap().targets;
+    if targets >= 2 {
+        assert!(dir.object_id.groups() > 1, "dir:max on {targets} targets");
+    } else {
+        println!("one target: dir:max cannot show");
+    }
+    // The root directory was made with the hints as well.
+    let root = dfs.layout("/").unwrap();
+    println!("root: {root:?}");
+    assert_eq!(root.file_default_class, dir.file_default_class);
+    dfs.close(T).unwrap();
+    c.close(T).unwrap();
+}
+
+/// An erasure-code class as the default of a directory, on a system that
+/// can place it (three engines, `rd_fac` 1 at rank level).
+fn multi_engine_directory_ec_defaults() {
+    let (_e, pool) = setup();
+    require_engines(&pool, 3, "EC_2P1G1 as a directory default");
+    let tc = TestCont::create(
+        &pool,
+        "",
+        ContainerCreate::new()
+            .layout(Layout::Posix)
+            .redundancy_factor(1)
+            .redundancy_level(RedundancyLevel::Rank),
+    );
+    let c = tc.open();
+    let dfs = c.mount_dfs().unwrap();
+    let ec = ObjectClass::EC_2P1G1;
+    dfs.write("/d/old", b"old").unwrap();
+    // The mount holds a handle of the directory.
+    dfs.metadata("/d/old").unwrap();
+    let old = dfs.layout("/d/old").unwrap();
+    let before = dfs.layout("/d").unwrap();
+    let mut defaults = daos::DirDefaults::default();
+    defaults.object_class = Some(ec);
+    let unsupported = |r: Result<(), Error>| matches!(r, Err(Error::Unsupported { .. }));
+    // A directory object of that class is refused on every release.
+    assert!(unsupported(dfs.create_dir_with("/ecdir", ec)));
+    assert!(!dfs.exists("/ecdir").unwrap());
+    if !daos::library_info().unwrap().has_connect_snap {
+        // DAOS 2.6: 2.6.4 would use the class for sub-directories too.
+        assert!(unsupported(dfs.set_dir_defaults("/d", &defaults)));
+        assert_eq!(dfs.layout("/d").unwrap(), before);
+        println!("DAOS 2.6: an erasure-code default is refused");
+    } else {
+        dfs.set_dir_defaults("/d", &defaults).unwrap();
+        let data = pattern(3 << 20, 9);
+        dfs.write("/d/new", &data).unwrap();
+        dfs.create_dir("/d/sub").unwrap();
+        let new = dfs.layout("/d/new").unwrap();
+        let sub = dfs.layout("/d/sub").unwrap();
+        println!("new file: {new:?} {:?}", new.object_id.geometry());
+        println!("new directory: {sub:?} {:?}", sub.object_id.geometry());
+        assert_eq!(new.object_class, ec);
+        assert_eq!(
+            new.object_id.geometry().unwrap().redundancy,
+            daos::obj::ClassRedundancy::ErasureCode { data: 2, parity: 1 }
+        );
+        assert_eq!(new.object_id.shards_per_group(), Some(3));
+        assert!(dfs.read("/d/new").unwrap() == data);
+        // The sub-directory itself is not erasure coded, and hands the
+        // default on to its files.
+        assert!(!sub.object_id.is_erasure_coded());
+        assert_eq!(sub.file_default_class, Some(ec));
+        dfs.write("/d/sub/deep", b"deep").unwrap();
+        assert_eq!(dfs.layout("/d/sub/deep").unwrap().object_class, ec);
+        assert_eq!(dfs.layout("/d/old").unwrap(), old);
+        assert_eq!(dfs.read_dir_plus("/d").unwrap().count(), 3);
+    }
+    dfs.close(T).unwrap();
+    c.close(T).unwrap();
+}
+
 fn posix_container_mount_and_objects() {
     let (_e, pool) = setup();
     let tc = TestCont::create(&pool, "", ContainerCreate::new().layout(Layout::Posix));
@@ -1410,6 +1509,11 @@ fn main() {
             run: mr_stress_objects,
             env: &[("CRT_MRC_ENABLE", None)],
         },
+        case("container_hints", container_hints),
+        case(
+            "multi_engine_directory_ec_defaults",
+            multi_engine_directory_ec_defaults,
+        ),
         case("stale_handle", stale_handle),
         case("defaults_record", defaults_record),
         case("multi_engine_rp2_objects", multi_engine_rp2_objects),

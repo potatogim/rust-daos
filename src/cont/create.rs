@@ -80,6 +80,7 @@ pub struct ContainerCreate {
     object_class: Option<ObjectClass>,
     dir_object_class: Option<ObjectClass>,
     file_object_class: Option<ObjectClass>,
+    hints: Option<String>,
 }
 
 /// Label rules of `daos_label_is_valid`: 1 to 127 characters of
@@ -166,6 +167,28 @@ impl ContainerCreate {
         self
     }
 
+    /// POSIX only: creation hints for the classes DFS picks when no class
+    /// is given, as a comma-separated list of `<kind>:<hint>` with the
+    /// kinds `file` and `dir` and the hints `single` and `max` (for example
+    /// `"file:single,dir:max"`: files with one group, directories spread
+    /// over all targets). libdfs parses the string; this crate only checks
+    /// that it has no NUL byte and at most 127 bytes. An empty string is no
+    /// hint. Read it back with
+    /// [`Dfs::attributes`](crate::Dfs::attributes).
+    ///
+    /// Creation with hints returns
+    /// [`Error::Unsupported`](crate::Error::Unsupported) with a libdfs
+    /// older than DAOS 2.6.4.
+    pub fn hints(mut self, hints: impl Into<String>) -> Self {
+        self.hints = Some(hints.into());
+        self
+    }
+
+    /// The hints to pass, if any.
+    fn given_hints(&self) -> Option<&str> {
+        self.hints.as_deref().filter(|h| !h.is_empty())
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if let Some(l) = &self.label {
             validate_label(l)?;
@@ -184,6 +207,20 @@ impl ContainerCreate {
             return Err(Error::InvalidArgument(
                 "chunk size and default object classes exist only for POSIX containers",
             ));
+        }
+        if let Some(h) = &self.hints {
+            if self.layout != Layout::Posix {
+                return Err(Error::InvalidArgument(
+                    "creation hints exist only for POSIX containers",
+                ));
+            }
+            if h.as_bytes().contains(&0) {
+                return Err(Error::InvalidArgument("hints must not contain NUL"));
+            }
+            // The field holds the string and its terminator.
+            if h.len() >= sys::DAOS_CONT_HINT_MAX_LEN {
+                return Err(Error::InvalidArgument("hints are at most 127 bytes long"));
+            }
         }
         Ok(())
     }
@@ -251,7 +288,19 @@ impl ContainerCreate {
         };
         let mut uuid: sys::uuid_t = [0; 16];
         if self.layout == Layout::Posix {
+            if self.given_hints().is_some() && !backend.line().offers_dir_options() {
+                return Err(Error::Unsupported {
+                    what: "container hints with this libdfs (DAOS 2.6.4 or newer is needed)",
+                });
+            }
             let mut attr = sys::dfs_attr_t::zeroed();
+            if let Some(h) = self.given_hints() {
+                // Shorter than the zeroed field (see `validate`), so the
+                // terminator is already there.
+                for (to, from) in attr.da_hints.iter_mut().zip(h.bytes()) {
+                    *to = from as std::ffi::c_char;
+                }
+            }
             attr.da_chunk_size = self.chunk_size.unwrap_or(0);
             attr.da_oclass_id = self.object_class.map_or(0, |c| c.id());
             attr.da_dir_oclass_id = self.dir_object_class.map_or(0, |c| c.id());

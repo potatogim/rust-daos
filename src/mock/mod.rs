@@ -85,6 +85,10 @@ struct Node {
     class: u32,
     /// Chunk size of a file.
     chunk: u64,
+    /// Recorded on the entry of a directory: the class and the chunk size
+    /// new entries in it get (0: none recorded).
+    def_class: u32,
+    def_chunk: u64,
     /// The directory this object was entered in last (for `..`).
     parent: u64,
     /// Directory entries that name this object.
@@ -98,6 +102,10 @@ struct MemMount {
     coh: u64,
     /// A move runs in a distributed transaction: every step or none.
     use_dtx: bool,
+    /// This mount's copy of the defaults of the root directory (class and
+    /// chunk size for new entries), filled at the mount. A create in the
+    /// root reads it; a setter on the root updates it for this mount only.
+    root: Mutex<(u32, u64)>,
 }
 
 struct MemObj {
@@ -108,6 +116,10 @@ struct MemObj {
     name: Vec<u8>,
     mode: u32,
     flags: c_int,
+    /// For a directory: the defaults recorded on its entry when the handle
+    /// was opened. Like libdfs, a create through the handle uses this copy,
+    /// which a later change of the entry does not reach.
+    defaults: (u32, u64),
 }
 
 /// Object id of the root directory.
@@ -149,6 +161,40 @@ fn group_shards(class: u32) -> Option<u64> {
         ClassRedundancy::Replicated { copies } => u64::from(copies),
         ClassRedundancy::ErasureCode { data, parity } => u64::from(data) + u64::from(parity),
     })
+}
+
+/// True for an erasure-code class id.
+fn is_ec(class: u32) -> bool {
+    matches!(
+        crate::ObjectClass::from_id(class).redundancy(),
+        Some(crate::obj::ClassRedundancy::ErasureCode { .. })
+    )
+}
+
+impl daos::PosixAttr {
+    /// The class of a directory made without one.
+    fn dir_class(&self) -> u32 {
+        match (self.dir_oclass, self.oclass) {
+            (0, 0) => DIR_CLASS,
+            (0, c) | (c, _) => c,
+        }
+    }
+
+    /// The class of a file made without one.
+    fn file_class(&self) -> u32 {
+        match (self.file_oclass, self.oclass) {
+            (0, 0) => FILE_CLASS,
+            (0, c) | (c, _) => c,
+        }
+    }
+
+    /// The chunk size of a file made without one.
+    fn chunk(&self) -> u64 {
+        match self.chunk_size {
+            0 => DEFAULT_CHUNK,
+            c => c,
+        }
+    }
 }
 
 /// True when the pool of this backend (8 targets) can place an object of
@@ -230,6 +276,8 @@ impl State {
                 link: link.to_vec(),
                 class,
                 chunk,
+                def_class: 0,
+                def_chunk: 0,
                 parent: dir,
                 names: 0,
                 children: BTreeMap::new(),
@@ -486,9 +534,9 @@ pub struct MemDfs {
     /// The step after which the next `dfs_move` fails.
     #[cfg(all(test, feature = "mock"))]
     move_fault: Mutex<Option<&'static str>>,
-    /// `dfs_query` answers as DAOS 2.6 does.
+    /// The library line this backend stands for.
     #[cfg(all(test, feature = "mock"))]
-    query_as_stored: AtomicBool,
+    line: Mutex<sys::Line>,
 }
 
 /// One line of the call log of the in-memory backend.
@@ -539,6 +587,8 @@ impl MemDfs {
                 link: Vec::new(),
                 class: DIR_CLASS,
                 chunk: 0,
+                def_class: 0,
+                def_chunk: 0,
                 parent: ROOT,
                 names: 0,
                 children: BTreeMap::new(),
@@ -585,7 +635,7 @@ impl MemDfs {
             #[cfg(all(test, feature = "mock"))]
             move_fault: Mutex::new(None),
             #[cfg(all(test, feature = "mock"))]
-            query_as_stored: AtomicBool::new(false),
+            line: Mutex::new(sys::Line::V28),
         }
     }
 
@@ -641,23 +691,22 @@ impl MemDfs {
         self.daos.add_posix(label, attr);
     }
 
-    /// Answer `dfs_query` as DAOS 2.6 does: the stored attributes, with 0
-    /// for a directory or file class that was not set. Without this the
-    /// answer is that of DAOS 2.8, which fills them in.
+    /// The library line this backend stands for from now on. Without this
+    /// it is that of DAOS 2.8.
     #[cfg(all(test, feature = "mock"))]
-    pub(crate) fn set_query_as_stored(&self, yes: bool) {
-        self.query_as_stored.store(yes, Ordering::SeqCst);
+    pub(crate) fn set_line(&self, line: sys::Line) {
+        *self.line.lock().unwrap() = line;
     }
 
-    /// True when `dfs_query` fills an unset directory or file class in.
-    fn query_fills_classes(&self) -> bool {
+    /// The library line this backend stands for.
+    fn model_line(&self) -> sys::Line {
         #[cfg(all(test, feature = "mock"))]
         {
-            !self.query_as_stored.load(Ordering::SeqCst)
+            *self.line.lock().unwrap()
         }
         #[cfg(not(all(test, feature = "mock")))]
         {
-            true
+            sys::Line::V28
         }
     }
 
@@ -1103,7 +1152,13 @@ impl MemDfs {
         Some(rc)
     }
 
-    fn new_obj(&self, found: Found, mode: u32, flags: c_int) -> *mut dfs_obj_t {
+    fn new_obj(
+        &self,
+        found: Found,
+        mode: u32,
+        flags: c_int,
+        defaults: (u32, u64),
+    ) -> *mut dfs_obj_t {
         self.objects.fetch_add(1, Ordering::SeqCst);
         self.created.fetch_add(1, Ordering::SeqCst);
         *self.handles.lock().unwrap().entry(found.oid).or_insert(0) += 1;
@@ -1113,7 +1168,80 @@ impl MemDfs {
             name: found.name,
             mode,
             flags,
+            defaults,
         })) as *mut dfs_obj_t
+    }
+
+    /// Change what the entry of directory handle `obj` records. Like DAOS
+    /// 2.6.4, no open handle learns of it, also not `obj`; for the root
+    /// directory the copy of mount `dfs` is updated, and of no other
+    /// mount.
+    ///
+    /// # Safety
+    ///
+    /// `dfs` is a mount and `obj` a handle of this backend.
+    unsafe fn record_default(
+        &self,
+        dfs: *mut dfs_t,
+        obj: *mut dfs_obj_t,
+        set: impl FnOnce(&mut Node),
+    ) -> std::result::Result<(), c_int> {
+        // SAFETY: pointers this backend created.
+        let (m, o) = unsafe { (&*(dfs as *const MemMount), &*(obj as *const MemObj)) };
+        if m.read_only {
+            return Err(libc::EPERM);
+        }
+        if o.mode & sys::S_IFMT != sys::S_IFDIR {
+            return Err(libc::ENOTSUP);
+        }
+        let mut st = self.state.lock().unwrap();
+        // The entry is updated by the directory and the name of the handle
+        // and must still be there.
+        let named = if o.oid == ROOT {
+            Some(ROOT)
+        } else {
+            st.child(o.parent, &o.name)
+        };
+        if named != Some(o.oid) {
+            return Err(libc::ENOENT);
+        }
+        let node = st.nodes.get_mut(&o.oid).ok_or(libc::ENOENT)?;
+        set(node);
+        if o.oid == ROOT {
+            *m.root.lock().unwrap() = (node.def_class, node.def_chunk);
+        }
+        Ok(())
+    }
+
+    /// The defaults a handle of object `oid` starts with: for the root the
+    /// copy of mount `dfs`, else what the entry records.
+    ///
+    /// # Safety
+    ///
+    /// `dfs` is a mount of this backend.
+    unsafe fn defaults_of(st: &State, dfs: *mut dfs_t, oid: u64) -> (u32, u64) {
+        if oid == ROOT {
+            // SAFETY: a pointer this backend created.
+            return *unsafe { &*(dfs as *const MemMount) }.root.lock().unwrap();
+        }
+        st.nodes
+            .get(&oid)
+            .map_or((0, 0), |n| (n.def_class, n.def_chunk))
+    }
+
+    /// The defaults a create through `parent` uses (NULL: the root copy of
+    /// mount `dfs`).
+    ///
+    /// # Safety
+    ///
+    /// `dfs` is a mount and `parent` NULL or a handle of this backend.
+    unsafe fn parent_defaults(dfs: *mut dfs_t, parent: *mut dfs_obj_t) -> (u32, u64) {
+        if parent.is_null() {
+            // SAFETY: a pointer this backend created.
+            return *unsafe { &*(dfs as *const MemMount) }.root.lock().unwrap();
+        }
+        // SAFETY: a pointer this backend created.
+        unsafe { &*(parent as *const MemObj) }.defaults
     }
 
     /// Drop every object of `candidates` that has neither a name nor an
@@ -1317,6 +1445,10 @@ unsafe impl Raw for MemDfs {
             drop(p);
             panic!("test action: panic {name}");
         }
+    }
+
+    fn line(&self) -> sys::Line {
+        self.model_line()
     }
 
     #[cfg(all(test, feature = "mock"))]
@@ -2349,6 +2481,12 @@ unsafe impl Raw for MemDfs {
                     flags & balanced != 0,
                     self.variable("DFS_USE_DTX").as_deref(),
                 );
+            let root = {
+                let st = self.state.lock().unwrap();
+                st.nodes
+                    .get(&ROOT)
+                    .map_or((0, 0), |n| (n.def_class, n.def_chunk))
+            };
             self.mounts.fetch_add(1, Ordering::SeqCst);
             // SAFETY: out-pointer from the caller.
             unsafe {
@@ -2356,6 +2494,7 @@ unsafe impl Raw for MemDfs {
                     read_only,
                     coh: coh.cookie,
                     use_dtx,
+                    root: Mutex::new(root),
                 })) as *mut dfs_t
             };
             0
@@ -2420,7 +2559,8 @@ unsafe impl Raw for MemDfs {
             // SAFETY: out-pointer from the caller.
             Self::fill_stat(e, unsafe { &mut *stbuf });
         }
-        let o = self.new_obj(found, e.mode, flags);
+        let defaults = unsafe { Self::defaults_of(&st, dfs, found.oid) };
+        let o = self.new_obj(found, e.mode, flags, defaults);
         // SAFETY: out-pointer from the caller.
         unsafe { *obj = o };
         0
@@ -2459,7 +2599,15 @@ unsafe impl Raw for MemDfs {
         // As libdfs: the object id for the class is prepared before the
         // entry is looked up, so a class that cannot be placed fails the
         // call whether the file exists or not.
-        if flags & libc::O_CREAT != 0 && cid != 0 && !class_fits(cid) {
+        // The class of a file is that of the call, else of the parent
+        // directory, else of the container.
+        let inherited = unsafe { Self::parent_defaults(dfs, parent) };
+        let class = match (cid, inherited.0) {
+            _ if kind == sys::S_IFLNK => cid,
+            (0, 0) => created.file_class(),
+            (0, c) | (c, _) => c,
+        };
+        if flags & libc::O_CREAT != 0 && class != 0 && !class_fits(class) {
             return libc::EINVAL;
         }
         let mut st = self.state.lock().unwrap();
@@ -2502,12 +2650,8 @@ unsafe impl Raw for MemDfs {
                     if flags & libc::O_CREAT == 0 {
                         return libc::ENOENT;
                     }
-                    let class = match (cid, created.file_oclass, created.oclass) {
-                        (0, 0, 0) => FILE_CLASS,
-                        (0, 0, c) | (0, c, _) | (c, _, _) => c,
-                    };
-                    let chunk = match (chunk_size, created.chunk_size) {
-                        (0, 0) => DEFAULT_CHUNK,
+                    let chunk = match (chunk_size, inherited.1) {
+                        (0, 0) => created.chunk(),
                         (0, c) | (c, _) => c,
                     };
                     st.add(dir, name, mode, b"", class, chunk)
@@ -2519,7 +2663,7 @@ unsafe impl Raw for MemDfs {
             parent: dir,
             name: name.to_vec(),
         };
-        let o = self.new_obj(found, mode, flags);
+        let o = self.new_obj(found, mode, flags, (0, 0));
         // SAFETY: out-pointer from the caller.
         unsafe { *obj = o };
         0
@@ -2773,11 +2917,20 @@ unsafe impl Raw for MemDfs {
         if st.child(dir, name).is_some() {
             return libc::EEXIST;
         }
-        let class = match (cid, created.dir_oclass, created.oclass) {
-            (0, 0, 0) => DIR_CLASS,
-            (0, 0, c) | (0, c, _) | (c, _, _) => c,
+        // The order of libdfs: the call, the parent directory, the
+        // container. An erasure-code default of the parent is not used for
+        // a directory (DAOS 2.6.5 and 2.8).
+        let inherited = unsafe { Self::parent_defaults(dfs, parent) };
+        let class = match (cid, inherited.0) {
+            (0, 0) => created.dir_class(),
+            (0, c) if is_ec(c) => created.dir_class(),
+            (0, c) | (c, _) => c,
         };
-        st.add(dir, name, sys::S_IFDIR | mode, b"", class, 0);
+        let oid = st.add(dir, name, sys::S_IFDIR | mode, b"", class, 0);
+        // The new directory starts with the defaults of its parent.
+        if let Some(n) = st.nodes.get_mut(&oid) {
+            (n.def_class, n.def_chunk) = inherited;
+        }
         0
     }
 
@@ -2932,7 +3085,8 @@ unsafe impl Raw for MemDfs {
                 // SAFETY: out-pointer from the caller.
                 Self::fill_stat(e, unsafe { &mut *stbuf });
             }
-            let o = self.new_obj(found, e.mode, flags);
+            let defaults = unsafe { Self::defaults_of(&st, dfs, found.oid) };
+            let o = self.new_obj(found, e.mode, flags, defaults);
             // SAFETY: out-pointer from the caller.
             unsafe { *obj = o };
             0
@@ -2955,16 +3109,20 @@ unsafe impl Raw for MemDfs {
             let created = tri!(unsafe { self.container_attr(dfs) });
             let mut out = dfs_attr_t::zeroed();
             out.da_mode = created.mode;
-            out.da_chunk_size = match created.chunk_size {
-                0 => DEFAULT_CHUNK,
+            out.da_chunk_size = created.chunk();
+            out.da_oclass_id = created.oclass;
+            // As libdfs keeps them: one class for all sets both.
+            out.da_dir_oclass_id = match created.dir_oclass {
+                0 => created.oclass,
                 c => c,
             };
-            out.da_oclass_id = created.oclass;
-            out.da_dir_oclass_id = created.dir_oclass;
-            out.da_file_oclass_id = created.file_oclass;
-            if self.query_fills_classes() {
+            out.da_file_oclass_id = match created.file_oclass {
+                0 => created.oclass,
+                c => c,
+            };
+            if self.model_line() == sys::Line::V28 {
                 // DAOS 2.8 asks for the class an object would get, without
-                // the hints of the container.
+                // the hints of the container; 2.6 returns the 0.
                 if out.da_dir_oclass_id == 0 {
                     out.da_dir_oclass_id = DIR_CLASS;
                 }
@@ -3247,16 +3405,21 @@ unsafe impl Raw for MemDfs {
             match o.mode & sys::S_IFMT {
                 m if m == sys::S_IFDIR => {
                     out.doi_oclass_id = placed_class(node.class);
-                    out.doi_dir_oclass_id = match (created.dir_oclass, created.oclass) {
-                        (0, 0) => DIR_CLASS,
-                        (0, c) | (c, _) => c,
-                    };
-                    out.doi_file_oclass_id = match (created.file_oclass, created.oclass) {
-                        (0, 0) => FILE_CLASS,
-                        (0, c) | (c, _) => c,
-                    };
-                    out.doi_chunk_size = match created.chunk_size {
-                        0 => DEFAULT_CHUNK,
+                    // From the copy of the handle, as libdfs: a recorded
+                    // class is the default of both kinds, except that an
+                    // erasure-code class is not used for directories.
+                    match o.defaults.0 {
+                        0 => {
+                            out.doi_dir_oclass_id = created.dir_class();
+                            out.doi_file_oclass_id = created.file_class();
+                        }
+                        c => {
+                            out.doi_dir_oclass_id = if is_ec(c) { created.dir_class() } else { c };
+                            out.doi_file_oclass_id = c;
+                        }
+                    }
+                    out.doi_chunk_size = match o.defaults.1 {
+                        0 => created.chunk(),
                         c => c,
                     };
                 }
@@ -3270,6 +3433,64 @@ unsafe impl Raw for MemDfs {
                 }
                 _ => return libc::EINVAL,
             }
+            0
+        };
+        Some(run())
+    }
+
+    unsafe fn dfs_obj_set_oclass(
+        &self,
+        dfs: *mut dfs_t,
+        obj: *mut dfs_obj_t,
+        _flags: c_int,
+        cid: u32,
+    ) -> Option<c_int> {
+        if self.gone("dfs_obj_set_oclass") {
+            return None;
+        }
+        let run = || {
+            if let Some(rc) = self.enter("dfs_obj_set_oclass") {
+                return rc;
+            }
+            if obj.is_null() {
+                return libc::EINVAL;
+            }
+            let created = tri!(unsafe { self.container_attr(dfs) });
+            if cid != 0 && crate::ObjectClass::from_id(cid).redundancy().is_none() {
+                return libc::EINVAL;
+            }
+            // 0 stands for the directory class of the container, which may
+            // itself be unset.
+            let recorded = match (cid, created.dir_oclass, created.oclass) {
+                (0, 0, c) | (0, c, _) | (c, _, _) => c,
+            };
+            tri!(unsafe { self.record_default(dfs, obj, |n| n.def_class = recorded) });
+            0
+        };
+        Some(run())
+    }
+
+    unsafe fn dfs_obj_set_chunk_size(
+        &self,
+        dfs: *mut dfs_t,
+        obj: *mut dfs_obj_t,
+        _flags: c_int,
+        csize: u64,
+    ) -> Option<c_int> {
+        if self.gone("dfs_obj_set_chunk_size") {
+            return None;
+        }
+        let run = || {
+            if let Some(rc) = self.enter("dfs_obj_set_chunk_size") {
+                return rc;
+            }
+            if obj.is_null() {
+                return libc::EINVAL;
+            }
+            let created = tri!(unsafe { self.container_attr(dfs) });
+            // 0 stands for the chunk size of the container.
+            let recorded = if csize == 0 { created.chunk() } else { csize };
+            tri!(unsafe { self.record_default(dfs, obj, |n| n.def_chunk = recorded) });
             0
         };
         Some(run())

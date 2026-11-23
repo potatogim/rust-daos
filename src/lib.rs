@@ -194,9 +194,9 @@ pub use classify::{ErrorClass, ErrorScope};
 pub use conn::{Access, Health};
 pub use cont::Container;
 pub use dfs::{
-    ConnectOptions, Consistency, CreateLayout, Dfs, DfsAttributes, DirEntry, EffectiveConsistency,
-    File, FileType, Layout, Metadata, MountOptions, OpenOptions, ReadDir, ReadDirPlus, Writer,
-    DEFAULT_DIR_CACHE_CAPACITY,
+    ConnectOptions, Consistency, CreateLayout, Dfs, DfsAttributes, DirDefaults, DirEntry,
+    EffectiveConsistency, File, FileType, Layout, Metadata, MountOptions, OpenOptions, ReadDir,
+    ReadDirPlus, Writer, DEFAULT_DIR_CACHE_CAPACITY,
 };
 pub use error::{DerCode, Error, Result};
 pub use kv::Kv;

@@ -207,6 +207,7 @@ reason at the end, so a skipped width is not counted as a pass.
 | `multi_engine_rp3_objects` | 3 engines (`RP_3G1`, `RP_3GX`) |
 | `multi_engine_ec_objects_ec_2p1` | 3 engines (`EC_2P1G1`); key enumeration of the object and of a KV returns `Unsupported` |
 | `multi_engine_ec_objects_ec_4p1` | 5 engines (`EC_4P1G1`); as above |
+| `multi_engine_directory_ec_defaults` | 3 engines (`EC_2P1G1` as the default of a directory on DAOS 2.8; refused on 2.6) |
 | `multi_engine_container_redundancy_rank` | 2 engines, `rd_fac` 1 at rank level |
 | `multi_engine_container_redundancy_node` | `rd_fac` 2 at node level: 3 engines on 3 nodes; runs only with `RUST_DAOS_TEST_NODES=3` (or more) |
 

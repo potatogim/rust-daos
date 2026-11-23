@@ -1597,3 +1597,67 @@ fn retire_leaves_a_kept_connection_and_opens_a_new_one() {
     c2.close(T).unwrap();
     assert_eq!(c1.close(T).unwrap_err().raw_os_error(), Some(libc::EIO));
 }
+
+#[test]
+fn container_hints_reach_the_create_call() {
+    let mem = backend();
+    let pool = Pool::connect_mock(mem.clone(), &PoolOptions::new("pool")).unwrap();
+    let posix = || ContainerCreate::new().layout(Layout::Posix);
+    // The longest string the field holds next to its terminator.
+    let longest = format!("file:single,dir:max,{}", "x".repeat(107));
+    assert_eq!(longest.len(), 127);
+    // With a label and without one: both creation calls carry the hints.
+    let labelled = pool
+        .create_container(&posix().label("hinted").hints("file:single,dir:max"))
+        .unwrap();
+    let unlabelled = pool
+        .create_container(&posix().hints(longest.clone()))
+        .unwrap();
+    assert_eq!(mem.calls("dfs_cont_create_with_label"), 1);
+    assert_eq!(mem.calls("dfs_cont_create"), 1);
+    let read_back = |name: &str| {
+        let dfs = Dfs::connect_mock_with(mem.clone(), &ConnectOptions::new("pool", name)).unwrap();
+        let hints = dfs.attributes().unwrap().hints;
+        dfs.close(T).unwrap();
+        hints
+    };
+    assert_eq!(read_back("hinted"), "file:single,dir:max");
+    assert_eq!(read_back(&labelled.to_string()), "file:single,dir:max");
+    assert_eq!(read_back(&unlabelled.to_string()), longest);
+    // No hints and empty hints are the same.
+    pool.create_container(&posix().label("plain-posix"))
+        .unwrap();
+    pool.create_container(&posix().label("empty-hints").hints(""))
+        .unwrap();
+    assert_eq!(read_back("plain-posix"), "");
+    assert_eq!(read_back("empty-hints"), "");
+
+    // Refused before any call: too long, a NUL byte, not a POSIX container.
+    let calls = mem.calls("dfs_cont_create_with_label") + mem.calls("daos_cont_create_with_label");
+    for bad in [
+        posix().label("too-long").hints(format!("{longest}y")),
+        posix().label("nul").hints("file:single\0dir:max"),
+        ContainerCreate::new()
+            .label("not-posix")
+            .hints("file:single"),
+        ContainerCreate::new().label("not-posix").hints(""),
+        ContainerCreate::new()
+            .label("not-posix")
+            .layout(Layout::Hdf5)
+            .hints("dir:max"),
+    ] {
+        let r = pool.create_container(&bad);
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    }
+    assert_eq!(
+        mem.calls("dfs_cont_create_with_label") + mem.calls("daos_cont_create_with_label"),
+        calls
+    );
+    for name in ["too-long", "nul", "not-posix"] {
+        assert!(!pool
+            .list_containers()
+            .unwrap()
+            .iter()
+            .any(|c| c.label == name));
+    }
+}

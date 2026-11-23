@@ -441,6 +441,33 @@ pub(crate) const DAOS_TX_NONE: daos_handle_t = daos_handle_t { cookie: 0 };
 
 /// `OC_UNKNOWN` (`daos_obj_class.h`): inherit the object class.
 pub(crate) const OC_UNKNOWN: daos_oclass_id_t = 0;
+/// The release line of the loaded library, as far as the crate can tell it
+/// from the two functions it looks for at load. Two releases of one line
+/// cannot be told apart: no function was added between them, and the
+/// version libdaos reports is that of its API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Line {
+    /// `daos_reinit` is present and `dfs_connect_snap` is not: DAOS 2.6.4
+    /// and 2.6.5.
+    V26,
+    /// `dfs_connect_snap` is present: DAOS 2.8.
+    V28,
+    /// Neither: DAOS 2.6.0 to 2.6.3, or a library the crate does not know.
+    Other,
+}
+
+impl Line {
+    /// The lines on which a directory can be given an object class or
+    /// defaults for its new entries, and a container creation hints: the
+    /// lines whose real-DAOS cases were run.
+    const DIR_OPTIONS_ON: &'static [Line] = &[Line::V26, Line::V28];
+
+    /// True when [`Line::DIR_OPTIONS_ON`] has this line.
+    pub(crate) fn offers_dir_options(self) -> bool {
+        Self::DIR_OPTIONS_ON.contains(&self)
+    }
+}
+
 /// `DFS_BALANCED` (`daos_fs.h`): mount flag and container mode in which
 /// DFS runs its multi-step updates in a distributed transaction.
 pub(crate) const DFS_BALANCED: c_int = 4;

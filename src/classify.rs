@@ -883,6 +883,8 @@ mod tests {
         ("dfs_mount", ErrorScope::Mount),
         ("dfs_obj2id", ErrorScope::Entry),
         ("dfs_obj_get_info", ErrorScope::Entry),
+        ("dfs_obj_set_chunk_size", ErrorScope::Entry),
+        ("dfs_obj_set_oclass", ErrorScope::Entry),
         ("dfs_open", ErrorScope::Entry),
         ("dfs_ostat", ErrorScope::Entry),
         ("dfs_query", ErrorScope::Mount),

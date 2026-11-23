@@ -29,10 +29,17 @@ pub const DEFAULT_LIBDFS: &str = "libdfs.so";
 pub struct LibraryInfo {
     /// Name or path that dlopen accepted.
     pub path: String,
-    /// `daos_reinit` is present (DAOS 2.6.4 or newer). Information only: the
-    /// crate never calls it.
+    /// `daos_reinit` is present (DAOS 2.6.4 or newer). The crate never calls
+    /// it. Together with [`has_connect_snap`](LibraryInfo::has_connect_snap)
+    /// it tells the crate which release line the library belongs to: with
+    /// neither function (DAOS 2.6.0 to 2.6.3) directory classes, directory
+    /// defaults and container hints are refused with
+    /// [`Error::Unsupported`](crate::Error::Unsupported).
     pub has_reinit: bool,
-    /// `dfs_connect_snap` is present (DAOS 2.8 or newer). Information only.
+    /// `dfs_connect_snap` is present (DAOS 2.8 or newer). The crate never
+    /// calls it; it marks the 2.8 line, on which an erasure-code class is
+    /// accepted as the default of a directory
+    /// ([`Dfs::set_dir_defaults`](crate::Dfs::set_dir_defaults)).
     pub has_connect_snap: bool,
     /// Functions found only under their plain header name, without the
     /// `*2` export the headers map them to (for example

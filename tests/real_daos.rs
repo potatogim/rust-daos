@@ -21,8 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::*;
 use daos::{
-    ConnectOptions, Consistency, CreateLayout, Dfs, EffectiveConsistency, Error, ErrorClass,
-    ErrorScope, FileType, Health, InitOptions, OpenOptions,
+    ConnectOptions, Consistency, CreateLayout, Dfs, DirDefaults, EffectiveConsistency, Error,
+    ErrorClass, ErrorScope, FileType, Health, InitOptions, OpenOptions,
 };
 
 const ROOT: &str = "/daos-crate-test";
@@ -1237,6 +1237,134 @@ fn layout_and_write_with() {
     finish(dfs, &base);
 }
 
+/// Defaults of a directory that the mount has in its handle cache.
+fn directory_defaults_on_a_warm_directory() {
+    use daos::ObjectClass;
+    let (_e, dfs, base) = setup();
+    let dir = format!("{base}/defaults");
+    let at = |rest: &str| format!("{dir}/{rest}");
+    dfs.write(&at("old"), b"old").unwrap();
+    // The mount now holds a handle of the directory.
+    dfs.metadata(&at("old")).unwrap();
+    let old = dfs.layout(&at("old")).unwrap();
+    let before = dfs.layout(&dir).unwrap();
+    println!("directory before: {before:?}");
+    // A class with the redundancy the container uses and another group
+    // count than its default, so that it fits the pool and shows.
+    let default_class = before.file_default_class.unwrap();
+    let groups = if old.object_id.groups() >= 2 { 2 } else { 1 };
+    let class = ObjectClass::from_id((default_class.id() >> 24) << 24 | groups);
+    let mut wanted = DirDefaults::default();
+    wanted.object_class = Some(class);
+    wanted.chunk_size = Some(128 << 10);
+    dfs.set_dir_defaults(&dir, &wanted).unwrap();
+    let after = dfs.layout(&dir).unwrap();
+    println!("directory after {wanted:?}: {after:?}");
+    assert_eq!(after.file_default_class, Some(class));
+    assert_eq!(after.dir_default_class, Some(class));
+    assert_eq!(after.chunk_size, 128 << 10);
+    assert_eq!(after.object_id, before.object_id);
+    // New entries have them; the older file does not change.
+    dfs.write(&at("new"), b"new").unwrap();
+    dfs.create_dir(&at("sub")).unwrap();
+    let new = dfs.layout(&at("new")).unwrap();
+    let sub = dfs.layout(&at("sub")).unwrap();
+    println!("new file: {new:?}\nnew directory: {sub:?}");
+    assert_eq!(new.object_class, class);
+    assert_eq!(new.chunk_size, 128 << 10);
+    assert_eq!(new.object_id.groups(), groups);
+    assert_eq!(sub.object_class, class);
+    assert_eq!(sub.file_default_class, Some(class));
+    assert_eq!(sub.chunk_size, 128 << 10);
+    assert_eq!(dfs.layout(&at("old")).unwrap(), old);
+    assert_eq!(dfs.read(&at("old")).unwrap(), b"old");
+    // The reset values bring the choice of the container back.
+    let mut reset = DirDefaults::default();
+    reset.object_class = Some(ObjectClass::UNKNOWN);
+    reset.chunk_size = Some(0);
+    dfs.set_dir_defaults(&dir, &reset).unwrap();
+    let back = dfs.layout(&dir).unwrap();
+    println!("directory after the reset: {back:?}");
+    assert_eq!(back.chunk_size, before.chunk_size);
+    dfs.write(&at("after-reset"), b"x").unwrap();
+    assert_eq!(
+        dfs.layout(&at("after-reset")).unwrap().chunk_size,
+        before.chunk_size
+    );
+    // A directory made with a class of its own.
+    dfs.create_dir_with(&at("classed"), class).unwrap();
+    assert_eq!(dfs.layout(&at("classed")).unwrap().object_class, class);
+    let unsupported = |r: Result<(), Error>| matches!(r, Err(Error::Unsupported { .. }));
+    assert!(unsupported(
+        dfs.create_dir_with(&at("ec"), ObjectClass::EC_2P1G1)
+    ));
+    assert!(!dfs.exists(&at("ec")).unwrap());
+    // DAOS 2.6 would hand an erasure-code default on to sub-directories.
+    if !daos::library_info().unwrap().has_connect_snap {
+        let mut ec = DirDefaults::default();
+        ec.object_class = Some(ObjectClass::EC_2P1G1);
+        assert!(unsupported(dfs.set_dir_defaults(&dir, &ec)));
+        assert_eq!(dfs.layout(&dir).unwrap(), back);
+    }
+    // The defaults of the root stay those of the container.
+    let root = dfs.layout("/").unwrap();
+    let mut chunk = DirDefaults::default();
+    chunk.chunk_size = Some(64 << 10);
+    assert!(unsupported(dfs.set_dir_defaults("/", &chunk)));
+    assert!(unsupported(dfs.set_dir_defaults("/", &wanted)));
+    dfs.set_dir_defaults("/", &DirDefaults::default()).unwrap();
+    assert_eq!(dfs.layout("/").unwrap(), root);
+    finish(dfs, &base);
+}
+
+/// A link to the directory above. The native lookup cannot end on it; the
+/// calls that resolve their path in the crate follow it, and the container
+/// closes afterwards.
+fn links_to_the_parent_leave_no_handle_open() {
+    use std::os::unix::fs::symlink;
+    let (e, dfs, base) = setup();
+    let local = std::env::temp_dir().join(format!("rust-daos-up-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    std::fs::create_dir_all(local.join("up/a/b")).unwrap();
+    std::fs::write(local.join("up/a/one"), b"1").unwrap();
+    symlink("..", local.join("up/a/b/up")).unwrap();
+    let src = local.join("up").display().to_string();
+    let dst = format!("daos://{}/{}{base}/up", e.pool, e.cont);
+    let out = daos_tool(&["filesystem", "copy", "--src", &src, "--dst", &dst]);
+    let _ = std::fs::remove_dir_all(&local);
+    assert!(
+        out.status.success(),
+        "daos filesystem copy: {:?}\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let link = format!("{base}/up/a/b/up");
+    assert_eq!(dfs.file_type(&link).unwrap(), FileType::Symlink);
+    let mut listed: Vec<String> = dfs
+        .read_dir_plus(&link)
+        .unwrap()
+        .map(|e| e.unwrap().0.file_name().to_string_lossy().into_owned())
+        .collect();
+    listed.sort();
+    assert_eq!(listed, ["b", "one"]);
+    let mut defaults = DirDefaults::default();
+    defaults.chunk_size = Some(256 << 10);
+    dfs.set_dir_defaults(&link, &defaults).unwrap();
+    let a = dfs.layout(&format!("{base}/up/a")).unwrap();
+    assert_eq!(a.chunk_size, 256 << 10);
+    assert_eq!(dfs.layout(&link).unwrap(), a);
+    let native = dfs.read_dir(&link).map(|_| ()).unwrap_err();
+    println!("the native lookup on the same path: {native}");
+    assert_eq!(native.raw_os_error(), Some(libc::ENOTSUP));
+    // Everything is released: the mount goes, and then the container
+    // handle.
+    let container = dfs.container_handle().unwrap();
+    dfs.remove_all(&base).unwrap();
+    dfs.close(T).unwrap();
+    container.close(T).unwrap();
+}
+
 /// Build a small local tree with symbolic links and copy it to
 /// `<base>/tree` of the test container with `daos filesystem copy`, which
 /// stores each link value as it is. Returns the path of the copy.
@@ -1570,6 +1698,14 @@ fn main() {
             env: &[("DFS_USE_DTX", None)],
         },
         case("layout_and_write_with", layout_and_write_with),
+        case(
+            "links_to_the_parent_leave_no_handle_open",
+            links_to_the_parent_leave_no_handle_open,
+        ),
+        case(
+            "directory_defaults_on_a_warm_directory",
+            directory_defaults_on_a_warm_directory,
+        ),
         case(
             "read_dir_plus_matches_metadata",
             read_dir_plus_matches_metadata,

@@ -249,6 +249,11 @@ impl<'a> Walk<'a> {
         self.stack.iter().map(|d| d.id)
     }
 
+    /// The object id of the root directory.
+    pub(crate) fn root_id(&self) -> ObjectId {
+        self.stack.first().map_or_else(ObjectId::default, |d| d.id)
+    }
+
     /// Take the directory the path names out of the walk: its last
     /// component, or for [`Last::Parent`] the directory on top of the
     /// stack. The caller owns the handle from here on; after this call the

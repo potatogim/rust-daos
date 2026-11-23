@@ -1379,3 +1379,48 @@ fn write_with_unusable_class_keeps_the_existing_file() {
         .unwrap();
     assert_eq!(f.size().unwrap(), 8);
 }
+
+/// The class a new file would inherit from its directory is checked like
+/// one named in the call: before the existing name is looked at.
+#[test]
+fn inherited_unusable_class_keeps_the_existing_file() {
+    use daos::{CreateLayout, DirDefaults, ObjectClass};
+    let (m, dfs) = mount();
+    dfs.create_dir("/d").unwrap();
+    dfs.write("/d/keep", b"precious").unwrap();
+    let before = dfs.layout("/d/keep").unwrap();
+    // Two replicas in 8 groups on the 8 targets of this backend.
+    let mut defaults = DirDefaults::default();
+    defaults.object_class = Some(ObjectClass::from_id(ObjectClass::RP_2G1.id() - 1 + 8));
+    dfs.set_dir_defaults("/d", &defaults).unwrap();
+    let writes = m.calls("dfs_write");
+    for e in [
+        dfs.write_with("/d/keep", b"lost", &CreateLayout::default())
+            .unwrap_err(),
+        dfs.write("/d/keep", b"lost").unwrap_err(),
+        dfs.write("/d/fresh", b"x").unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                e,
+                Error::Dfs {
+                    op: "dfs_open",
+                    errno: libc::EINVAL,
+                    ..
+                }
+            ),
+            "{e}"
+        );
+    }
+    assert_eq!(m.calls("dfs_write"), writes);
+    assert_eq!(dfs.read("/d/keep").unwrap(), b"precious");
+    assert_eq!(dfs.layout("/d/keep").unwrap(), before);
+    assert!(!dfs.exists("/d/fresh").unwrap());
+    // A class in the call comes first, and an open without create does not
+    // look at any.
+    let mut fits = CreateLayout::default();
+    fits.object_class = Some(ObjectClass::RP_2G1);
+    dfs.write_with("/d/keep", b"new", &fits).unwrap();
+    assert_eq!(dfs.read("/d/keep").unwrap(), b"new");
+    assert_eq!(dfs.layout("/d/keep").unwrap(), before);
+}

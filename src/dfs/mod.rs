@@ -26,7 +26,7 @@ mod writer;
 
 pub use dir::{DirEntry, ReadDir, ReadDirPlus};
 pub use file::{File, OpenOptions};
-pub use layout::{CreateLayout, DfsAttributes, Layout};
+pub use layout::{CreateLayout, DfsAttributes, DirDefaults, Layout};
 pub use metadata::{FileType, Metadata};
 pub use writer::Writer;
 
@@ -1762,10 +1762,11 @@ impl Dfs {
             return Err(Error::dfs("dfs_mkdir", libc::EEXIST, p));
         }
         let op = self.mount.enter()?;
-        self.mkdir_one(&op, &p)
+        self.mkdir_one(&op, &p, sys::OC_UNKNOWN)
     }
 
-    fn mkdir_one(&self, op: &Op<'_>, p: &str) -> Result<()> {
+    /// `dfs_mkdir` of `p` with object class `class` (0: inherited).
+    pub(crate) fn mkdir_one(&self, op: &Op<'_>, p: &str, class: u32) -> Result<()> {
         self.mount.with_parent(op, p, true, |parent, name| {
             // SAFETY: parent NULL or live under the gate; NUL-terminated name.
             let rc = unsafe {
@@ -1774,7 +1775,7 @@ impl Dfs {
                     parent,
                     name.as_ptr(),
                     sys::S_IFDIR | DIR_MODE,
-                    sys::OC_UNKNOWN,
+                    class,
                 )
             };
             if rc != 0 {
@@ -1802,7 +1803,7 @@ impl Dfs {
         let mut pending: Vec<&str> = Vec::new();
         let mut cur = p;
         loop {
-            match self.mkdir_one(op, cur) {
+            match self.mkdir_one(op, cur, sys::OC_UNKNOWN) {
                 Ok(()) => break,
                 Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
                     self.require_dir(op, cur, e)?;
@@ -1820,7 +1821,7 @@ impl Dfs {
             }
         }
         while let Some(dir) = pending.pop() {
-            match self.mkdir_one(op, dir) {
+            match self.mkdir_one(op, dir, sys::OC_UNKNOWN) {
                 Ok(()) => {}
                 Err(e) if e.raw_os_error() == Some(libc::EEXIST) => self.require_dir(op, dir, e)?,
                 Err(e) => return Err(e),

@@ -433,6 +433,12 @@ impl ObjectClass {
         ObjectClass(id)
     }
 
+    /// True for an erasure-code class (redundancy values from `OR_RS_2P1`
+    /// up to the end of the erasure-code range).
+    pub(crate) fn is_erasure_coded(self) -> bool {
+        (sys::OR_RS_2P1..OC_BACK_COMPAT).contains(&(self.0 >> OC_REDUN_SHIFT))
+    }
+
     /// The redundancy this class id stands for, decoded without the
     /// library: none, a number of replicas, or the data and parity cells of
     /// an erasure code. Works for every class id of DAOS 2.6.4 to 2.8.1,

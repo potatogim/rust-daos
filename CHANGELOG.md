@@ -121,6 +121,11 @@ minor-version change and are listed here.
 - `Dfs::write_with(path, data, &CreateLayout)`: `write` with an object
   class, chunk size and mode for a file the call creates. `CreateLayout` is
   built from `default()` and field assignment.
+- `Dfs::create_dir_with(path, class)` for a directory whose own object has
+  a given class, `Dfs::set_dir_defaults(path, &DirDefaults)` for the object
+  class and chunk size of new entries of a directory, and
+  `cont::ContainerCreate::hints` for creation hints. They need DAOS 2.6.4
+  or newer; an erasure-code class as a directory default needs 2.8.
 - Class geometry without the library: `ObjectClass::redundancy()` returns a
   `ClassRedundancy` (`None`, `Replicated { copies }`, `ErasureCode { data,
   parity }`), `ObjectId::geometry()` a `Geometry` with the group count
@@ -137,6 +142,10 @@ minor-version change and are listed here.
   in the balanced mode mounts. A read-write request that libdfs refuses with
   `EPERM` for another reason gets the result of that second call. Every
   mount is followed by one `dfs_query`.
+- `LibraryInfo::has_reinit` and `has_connect_snap` are no longer for
+  information only: the crate tells the release line of the library from
+  them and refuses directory classes, directory defaults and container
+  hints on a library with neither (DAOS 2.6.0 to 2.6.3).
 - A directory move (`rename_dir`) empties the directory handle caches of
   every mount of the process; the note on `ConnectOptions::dir_cache_capacity`
   now concerns moves by other processes only.
@@ -181,8 +190,15 @@ minor-version change and are listed here.
   a mount with DTX; a mount without it gets `ENOENT` although the entry
   exists.
 - Calls that leave their path to libdfs return `EINVAL` when the path uses
-  a symbolic link with an absolute value that is located in a subdirectory
-  (see "Paths and symbolic links" in the README).
+  a symbolic link with an absolute value that is located in a subdirectory,
+  and `ENOTSUP` when it follows a link whose value ends in `..`, at the
+  end of a `read_dir` path or as a directory inside any such path (see
+  "Paths and symbolic links" in the README). `layout`, `rename`,
+  `rename_dir`, `read_dir_plus` and `set_dir_defaults` resolve their paths
+  in the crate and are not affected.
+- The defaults of the container root cannot be changed after the container
+  was created (`set_dir_defaults` returns `Unsupported`), and no directory
+  object is made with an erasure-code class.
 - `read_dir_plus` returns `Unsupported` for a directory whose own object
   class is an erasure-code class.
 - The MR cache state describes the request this process saw before its own

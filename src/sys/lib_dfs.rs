@@ -106,6 +106,15 @@ impl LibDfs {
         Ok(lib)
     }
 
+    /// The release line, from the two functions looked for at load.
+    pub(crate) fn line(&self) -> super::Line {
+        match (self.has_connect_snap, self.has_reinit) {
+            (true, _) => super::Line::V28,
+            (false, true) => super::Line::V26,
+            (false, false) => super::Line::Other,
+        }
+    }
+
     /// `MissingSymbol` for the first absent symbol of `group`.
     pub(crate) fn missing_error(&self, group: Group) -> Option<Error> {
         self.fns.missing[group as usize].map(|name| Error::MissingSymbol {

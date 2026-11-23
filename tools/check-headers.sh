@@ -33,7 +33,8 @@ daos_fs.h:dfs_lookup daos_fs.h:dfs_open daos_fs.h:dfs_release daos_fs.h:dfs_read
 daos_fs.h:dfs_write daos_fs.h:dfs_get_size daos_fs.h:dfs_iterate daos_fs.h:dfs_mkdir
 daos_fs.h:dfs_remove daos_fs.h:dfs_stat daos_fs.h:dfs_ostat daos_fs.h:dfs_query
 daos_fs.h:dfs_lookup_rel daos_fs.h:dfs_obj2id daos_fs.h:dfs_get_symlink_value daos_fs.h:dfs_move
-daos_fs.h:dfs_readdirplus daos_fs.h:dfs_obj_get_info
+daos_fs.h:dfs_readdirplus daos_fs.h:dfs_obj_get_info daos_fs.h:dfs_obj_set_oclass
+daos_fs.h:dfs_obj_set_chunk_size
 daos_pool.h:daos_pool_connect daos_pool.h:daos_pool_disconnect daos_pool.h:daos_pool_query
 daos_pool.h:daos_pool_query_target daos_pool.h:daos_pool_list_cont
 daos_cont.h:daos_cont_open daos_cont.h:daos_cont_close daos_cont.h:daos_cont_create

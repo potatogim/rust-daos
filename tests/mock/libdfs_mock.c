@@ -11,7 +11,9 @@
 // fails with EINVAL on a container that is not a POSIX container.
 //
 // Build variants: -DOMIT_DFS_STAT leaves out a required symbol;
-// -DOMIT_DFS_QUERY and -DOMIT_DFS_READDIRPLUS leave out optional ones.
+// -DOMIT_DFS_QUERY and -DOMIT_DFS_READDIRPLUS leave out optional ones;
+// -DWITH_CONNECT_SNAP adds dfs_connect_snap, the function by which the
+// crate recognises DAOS 2.8.
 //
 // A POSIX container keeps the dfs_attr_t it was created with (in
 // libdaos_mock). dfs_mount refuses a container created with DFS_BALANCED
@@ -150,8 +152,10 @@ struct entry {
 	mode_t   mode;
 	char    *data;
 	size_t   size;
-	uint32_t cid;   /* object class the entry was made with */
-	uint64_t chunk; /* chunk size of a file */
+	uint32_t cid;       /* object class the entry was made with */
+	uint64_t chunk;     /* chunk size of a file */
+	uint32_t def_cid;   /* directory: class recorded for new entries */
+	uint64_t def_chunk; /* directory: chunk size recorded for new files */
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -865,9 +869,9 @@ dfs_obj_get_info(dfs_t *dfs, dfs_obj_t *obj, dfs_obj_info_t *info)
 		}
 		info->doi_oclass_id = e->cid;
 		if (S_ISDIR(e->mode)) {
-			info->doi_dir_oclass_id  = MOCK_DIR_CLASS;
-			info->doi_file_oclass_id = MOCK_FILE_CLASS;
-			info->doi_chunk_size     = MOCK_CHUNK;
+			info->doi_dir_oclass_id  = e->def_cid ? e->def_cid : MOCK_DIR_CLASS;
+			info->doi_file_oclass_id = e->def_cid ? e->def_cid : MOCK_FILE_CLASS;
+			info->doi_chunk_size     = e->def_chunk ? e->def_chunk : MOCK_CHUNK;
 		} else {
 			info->doi_chunk_size = e->chunk;
 		}
@@ -973,6 +977,67 @@ dfs_move(dfs_t *dfs, dfs_obj_t *parent, const char *name, dfs_obj_t *new_parent,
 	pthread_mutex_unlock(&lock);
 	return rc;
 }
+
+/*
+ * The setters of the defaults of a directory. As libdfs: only a directory
+ * has them (ENOTSUP), and the flags are not used.
+ */
+int
+dfs_obj_set_oclass(dfs_t *dfs, dfs_obj_t *obj, int flags, uint32_t cid)
+{
+	int rc;
+
+	(void)flags;
+	ENTER("dfs_obj_set_oclass");
+	EVENT();
+	if (!dfs || !obj)
+		return EINVAL;
+	if (!S_ISDIR(obj->mode))
+		return ENOTSUP;
+	pthread_mutex_lock(&lock);
+	struct entry *e = obj_entry(obj, &rc);
+	if (e)
+		e->def_cid = cid;
+	pthread_mutex_unlock(&lock);
+	return rc;
+}
+
+int
+dfs_obj_set_chunk_size(dfs_t *dfs, dfs_obj_t *obj, int flags, uint64_t csize)
+{
+	int rc;
+
+	(void)flags;
+	ENTER("dfs_obj_set_chunk_size");
+	EVENT();
+	if (!dfs || !obj)
+		return EINVAL;
+	if (!S_ISDIR(obj->mode))
+		return ENOTSUP;
+	pthread_mutex_lock(&lock);
+	struct entry *e = obj_entry(obj, &rc);
+	if (e)
+		e->def_chunk = csize;
+	pthread_mutex_unlock(&lock);
+	return rc;
+}
+
+#ifdef WITH_CONNECT_SNAP
+/* Present only so that the crate takes this library for DAOS 2.8. */
+int
+dfs_connect_snap(const char *pool, const char *sys, const char *cont, int flags, uint64_t epoch,
+		 const char *name, dfs_t **dfs)
+{
+	(void)pool;
+	(void)sys;
+	(void)cont;
+	(void)flags;
+	(void)epoch;
+	(void)name;
+	(void)dfs;
+	return ENOTSUP;
+}
+#endif
 
 #ifndef OMIT_DFS_READDIRPLUS
 /* When set, the next dfs_readdirplus fails in the middle of its batch. */

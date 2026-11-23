@@ -888,8 +888,116 @@ fn structures_cross_the_library_as_c_lays_them_out() {
     // The arguments of dfs_move, in the order of the prototype.
     dfs.rename("/lay/second", "/lay/third/renamed").unwrap();
     assert_eq!(ctl.last_move(), "/lay|second|/lay/third|renamed|1");
+
+    // The two setters of a directory, and what dfs_obj_get_info then says.
+    let mut defaults = daos::DirDefaults::default();
+    defaults.object_class = Some(ObjectClass::RP_2G1);
+    defaults.chunk_size = Some(1 << 16);
+    dfs.set_dir_defaults("/lay/third", &defaults).unwrap();
+    let third = dfs.layout("/lay/third").unwrap();
+    assert_eq!(third.file_default_class, Some(ObjectClass::RP_2G1));
+    assert_eq!(third.dir_default_class, Some(ObjectClass::RP_2G1));
+    assert_eq!(third.chunk_size, 1 << 16);
+    dfs.create_dir_with("/lay/classed", ObjectClass::RP_3G1)
+        .unwrap();
+    assert_eq!(
+        dfs.layout("/lay/classed").unwrap().object_class,
+        ObjectClass::RP_3G1
+    );
     dfs.close(T).unwrap();
     assert_eq!(ctl.live_objects(), 0);
+
+    // dfs_attr_t: hints written at dfs_cont_create_with_label, with their
+    // terminator, and read back through dfs_query.
+    let pool = Pool::connect("pool").unwrap();
+    let hints = "file:single,dir:max";
+    let spec = daos::cont::ContainerCreate::new()
+        .label("hinted")
+        .layout(daos::cont::Layout::Posix)
+        .chunk_size(1 << 14)
+        .object_class(ObjectClass::RP_2G1)
+        .hints(hints);
+    pool.create_container(&spec).unwrap();
+    let hinted = Dfs::connect("pool", "hinted").unwrap();
+    let attributes = hinted.attributes().unwrap();
+    assert_eq!(attributes.hints, hints);
+    assert_eq!(attributes.chunk_size, 1 << 14);
+    assert_eq!(attributes.object_class, ObjectClass::RP_2G1);
+    assert_eq!(attributes.consistency, Consistency::Relaxed);
+    hinted.close(T).unwrap();
+}
+
+/// The crate tells the library line from two functions and applies its
+/// rules per line. Each line is one library, so one process each.
+fn line_follows_the_library_markers() {
+    for (variant, line) in [("full", "v26"), ("snap", "v28"), ("noreinit", "other")] {
+        assert!(
+            run_helper(
+                "line_marker",
+                &[
+                    ("RUST_DAOS_HELPER_VARIANT", variant),
+                    ("RUST_DAOS_HELPER_LINE", line),
+                ],
+            ),
+            "{variant}"
+        );
+    }
+}
+
+fn helper_line_marker() {
+    use daos::DirDefaults;
+    let variant = match std::env::var("RUST_DAOS_HELPER_VARIANT").unwrap().as_str() {
+        "full" => MockVariant::Full,
+        "snap" => MockVariant::ConnectSnap,
+        "noreinit" => MockVariant::NoReinit,
+        other => panic!("{other}"),
+    };
+    let line = std::env::var("RUST_DAOS_HELPER_LINE").unwrap();
+    let report = init_mock(variant);
+    assert_eq!(report.library.has_connect_snap, line == "v28");
+    assert_eq!(report.library.has_reinit, line != "other");
+    let ctl = MockCtl::open(variant);
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    dfs.create_dir("/d").unwrap();
+    let mut ec = DirDefaults::default();
+    ec.object_class = Some(ObjectClass::EC_2P1G1);
+    let mut plain = DirDefaults::default();
+    plain.chunk_size = Some(4096);
+    let unsupported = |r: Result<(), Error>| matches!(r, Err(Error::Unsupported { .. }));
+    match line.as_str() {
+        // DAOS 2.6.4 would pass an erasure-code default on to
+        // sub-directories.
+        "v26" => {
+            assert!(unsupported(dfs.set_dir_defaults("/d", &ec)));
+            assert_eq!(ctl.calls("dfs_obj_set_oclass"), 0);
+            dfs.set_dir_defaults("/d", &plain).unwrap();
+            dfs.create_dir_with("/c", ObjectClass::RP_2G1).unwrap();
+        }
+        "v28" => {
+            dfs.set_dir_defaults("/d", &ec).unwrap();
+            assert_eq!(ctl.calls("dfs_obj_set_oclass"), 1);
+            dfs.set_dir_defaults("/d", &plain).unwrap();
+            dfs.create_dir_with("/c", ObjectClass::RP_2G1).unwrap();
+        }
+        // An older library: none of these is offered.
+        _ => {
+            assert!(unsupported(dfs.set_dir_defaults("/d", &ec)));
+            assert!(unsupported(dfs.set_dir_defaults("/d", &plain)));
+            assert!(unsupported(dfs.create_dir_with("/c", ObjectClass::RP_2G1)));
+            assert_eq!(ctl.calls("dfs_obj_set_oclass"), 0);
+            assert_eq!(ctl.calls("dfs_obj_set_chunk_size"), 0);
+            assert_eq!(ctl.calls("dfs_mkdir"), 1);
+            // What is not tied to a line works.
+            dfs.write("/d/f", b"x").unwrap();
+            dfs.rename("/d/f", "/d/g").unwrap();
+            dfs.layout("/d/g").unwrap();
+        }
+    }
+    // An erasure-code class for a directory object is refused everywhere.
+    assert!(unsupported(
+        dfs.create_dir_with("/e", ObjectClass::EC_2P1G1)
+    ));
+    dfs.close(T).unwrap();
 }
 
 /// Moves reach `dfs_move` once, with the handles and names of the two
@@ -2134,6 +2242,11 @@ fn main() {
             run: mount_modes_through_the_library,
             env: &[("DFS_USE_DTX", None)],
         },
+        case(
+            "line_follows_the_library_markers",
+            line_follows_the_library_markers,
+        ),
+        case("helper_line_marker", helper_line_marker),
         Case {
             name: "structures_cross_the_library_as_c_lays_them_out",
             run: structures_cross_the_library_as_c_lays_them_out,

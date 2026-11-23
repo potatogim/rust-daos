@@ -30,6 +30,16 @@ Supported DAOS client libraries:
 | 2.6.4 | Tested: full integration suite against a DAOS 2.6.4 system (2.6.4 client and server). | Tested on DAOS 2.6.4 (one engine) with non-redundant object classes. |
 | 2.6.0 to 2.6.3 | Loading verified with the 2.6.0 client (all symbols resolve, `daos_init` reached; no `daos_reinit` before 2.6.4); layout verified by the ABI probe against the 2.6.0 headers; I/O not run. | Declarations and prototypes verified by the ABI probe and the header check against the 2.6.0 headers; not run. |
 
+Tested: the DFS calls added after 0.1, by library line. The crate tells the
+lines apart by two functions it looks for at load (`daos_reinit`, from
+2.6.4, and `dfs_connect_snap`, from 2.8); two releases of one line cannot be
+told apart.
+
+| Calls | 2.8 | 2.6.4 and 2.6.5 | 2.6.0 to 2.6.3 |
+|---|---|---|---|
+| Consistency modes, `rename`, `rename_dir`, `file_type`, `read_dir_plus`, `layout`, `attributes`, `write_with` | Run against DAOS 2.8.1 (three and five engines). | Run against DAOS 2.6.4 (five engines). | Offered; not run. |
+| `create_dir_with`, `set_dir_defaults`, `ContainerCreate::hints` | Run against DAOS 2.8.1; an erasure-code class is accepted as the default of a directory. | Run against DAOS 2.6.4; an erasure-code default is refused. | Refused with `Unsupported`. |
+
 Three-way replication (`RP_3*`), erasure-code (`EC_*`) object classes and
 redundancy at node level are offered and untested: they need at least three
 engines, and the test systems have one (2.6.4) and two (2.8.1). The cases
@@ -140,6 +150,7 @@ cargo run --example kv -- tank objects
 | `Dfs::metadata`, `try_metadata`, `exists` | `stat`. |
 | `Dfs::file_type`, `try_file_type`, `ReadDir::file_type_of` | The type of an entry without its size (see "Listing"). |
 | `Dfs::create_dir`, `create_dir_all`, `read_dir`, `read_dir_plus` | Directories. |
+| `Dfs::create_dir_with`, `set_dir_defaults(&DirDefaults)`, `ContainerCreate::hints` | Object class of a directory, defaults for its new entries, creation hints (see "Layout"). |
 | `Dfs::remove_file`, `remove_dir`, `remove_dir_all`, `remove_all` | Removal. |
 | `Dfs::rename`, `rename_dir` | Move a file or a directory inside the mount (see "Moving entries"). |
 | `Dfs::layout`, `File::layout`, `ObjectId::geometry`, `Dfs::attributes` | Object id, class and chunk size of an entry; attributes of the container (see "Layout"). |
@@ -229,15 +240,24 @@ path (for calls on a directory, the whole path) and follows links there.
 That lookup returns `EINVAL` when it follows a link with an absolute value
 that is located in a subdirectory: only a link in the root directory may be
 absolute. So a call fails with `EINVAL` when such a link is used as a
-directory inside its path, and `read_dir` and `read_dir_plus` fail when
-their path ends in one. Relative values work everywhere.
+directory inside its path, and `read_dir` fails when its path ends in one.
+Relative values work, with one exception: a value that is `..` or ends in
+`/..`. libdfs looks the value of a followed link up as a path of its own,
+before it goes on to what comes after the link, and that lookup cannot end
+on `..`. It returns `ENOTSUP`; in DAOS 2.6.4 and 2.8.1 it also returns
+without closing the directory object it had opened, a small leak inside
+libdfs per call (the container can still be closed afterwards on DAOS
+2.8.1). So with `/a/b/up` holding the value `..`, `read_dir("/a/b/up")`
+fails, and so does every call that uses the link as a directory inside its
+path, such as `read_dir("/a/b/up/b")` or `metadata("/a/b/up/b/f")`.
 
 `metadata`, `open` and the remove calls give the last component to a libdfs
 function that does not follow it, so a link there is seen as a link
 (`metadata(link)` is `FileType::Symlink`, also for a dangling one).
-`Dfs::layout`, `rename` and `rename_dir` resolve their paths in the crate,
-one component at a time, and follow links of both kinds in any directory;
-`layout` follows the last component as well.
+`Dfs::layout`, `rename`, `rename_dir`, `read_dir_plus` and
+`set_dir_defaults` resolve their paths in the crate, one component at a
+time, and follow links of both kinds in any directory, also links to a
+directory above; all but the two moves follow the last component as well.
 
 ### Layout
 
@@ -285,6 +305,41 @@ keeps its class, chunk size and mode and gets new content. libdfs prepares
 the object id for the requested class before it looks for the file, so a
 class the pool cannot place fails the call also for an existing file, which
 then keeps its content.
+
+`Dfs::set_dir_defaults(path, &DirDefaults)` changes what new entries of one
+directory get: the object class of new files and sub-directories, and the
+chunk size of new files. Entries that exist keep what they have.
+
+- A directory records one class. A create below it uses that class for a
+  file and for a sub-directory before it looks at the container, and a new
+  sub-directory starts with the defaults of its parent.
+- libdfs sets class and chunk size with two calls. When the second fails,
+  the first stays applied; the error names the failing call.
+- `object_class: Some(ObjectClass::UNKNOWN)` records the directory class of
+  the container. When the container has a directory class and a different
+  file class, new files below the directory then get the directory class:
+  the reset does not bring back separate defaults per kind. When the
+  container has no directory class of its own, nothing is recorded and both
+  kinds fall back to the container. `chunk_size: Some(0)` records the chunk
+  size of the container.
+- An erasure-code class is accepted on DAOS 2.8: new files get it, new
+  sub-directories get the directory class of the container. On DAOS 2.6 it
+  is refused with `Unsupported`, because 2.6.4 would use it for
+  sub-directories as well.
+- The defaults of the container root cannot be changed (`Unsupported`).
+  Every mount keeps its own copy of them, and libdfs updates only the copy
+  of the mount the change was made on, without a lock. They are what the
+  container was created with: its classes, chunk size and hints
+  (`ContainerCreate::object_class`, `chunk_size`, `hints`).
+- Afterwards every mount of this process looks its directories up again;
+  other processes use the old defaults until they do.
+
+`Dfs::create_dir_with(path, class)` makes a directory whose own object has
+the given class. That is the object that holds the entries, not a default
+for them, and an erasure-code class is refused. `ContainerCreate::hints`
+passes creation hints such as `"file:single,dir:max"` for the classes DFS
+picks by itself. These three need DAOS 2.6.4 or newer (see the table under
+"Tested").
 
 `Dfs::attributes()` returns the attributes of the container as the loaded
 library reports them (`dfs_query`): default chunk size and object classes,

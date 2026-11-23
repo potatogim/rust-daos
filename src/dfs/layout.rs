@@ -89,6 +89,54 @@ pub struct CreateLayout {
     pub mode: Option<u32>,
 }
 
+/// Defaults for the entries created in a directory from now on
+/// ([`Dfs::set_dir_defaults`]). Start from [`DirDefaults::default`] and set
+/// what is to change; a field left `None` is not touched.
+///
+/// A directory records one object class. A create below it uses that class
+/// for a new file and for a new sub-directory before it looks at the
+/// container, and a new sub-directory starts with the defaults of its
+/// parent. For a sub-directory an erasure-code class is not used: DAOS
+/// 2.6.5 and 2.8 give it the directory class of the container instead.
+///
+/// The reset values:
+///
+/// - `object_class: Some(ObjectClass::UNKNOWN)` records the directory class
+///   of the container on the directory. When the container was created
+///   with a directory class and a different file class, new files below
+///   the directory then get the directory class: the reset does not bring
+///   back separate defaults per kind. When the container has no directory
+///   class of its own, nothing is recorded and both kinds fall back to the
+///   choice of the container.
+/// - `chunk_size: Some(0)` records the chunk size of the container, the
+///   value a create would have fallen back to.
+///
+/// ```
+/// let mut defaults = daos::DirDefaults::default();
+/// defaults.object_class = Some(daos::ObjectClass::RP_2G1);
+/// defaults.chunk_size = Some(4 << 20);
+/// ```
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct DirDefaults {
+    /// Object class of new files and sub-directories.
+    pub object_class: Option<ObjectClass>,
+    /// Chunk size of new files, in bytes.
+    pub chunk_size: Option<u64>,
+}
+
+/// The refusal of the calls that set directory options on a library line
+/// they were not run on.
+fn require_dir_options(op_backend: &dyn crate::sys::api::Raw) -> Result<()> {
+    if op_backend.line().offers_dir_options() {
+        Ok(())
+    } else {
+        Err(Error::Unsupported {
+            what: "directory classes and defaults with this libdfs (DAOS 2.6.4 or newer is needed)",
+        })
+    }
+}
+
 /// `dfs_obj_get_info` on an open entry. `is_dir` says which fields libdfs
 /// writes: it leaves the default classes of a file untouched.
 pub(crate) fn obj_layout(op: &Op<'_>, obj: ObjPtr, is_dir: bool, path: &str) -> Result<Layout> {
@@ -229,6 +277,151 @@ impl Dfs {
     }
 }
 
+impl Dfs {
+    /// Create a directory whose own object has class `class` (mode 0755).
+    /// The parent must exist; an existing entry is `EEXIST`.
+    /// [`ObjectClass::UNKNOWN`] inherits, as [`create_dir`](Dfs::create_dir)
+    /// does.
+    ///
+    /// The class is that of the directory object, which holds the entries.
+    /// It does not set the default for files created in the directory; that
+    /// is [`set_dir_defaults`](Dfs::set_dir_defaults).
+    ///
+    /// [`Error::Unsupported`] for an erasure-code class (a listing of such
+    /// a directory keeps memory in libdaos until it reaches its end, and
+    /// [`read_dir_plus`](Dfs::read_dir_plus) refuses it), and with a libdfs
+    /// older than DAOS 2.6.4.
+    pub fn create_dir_with(&self, path: &str, class: ObjectClass) -> Result<()> {
+        self.mount.stamp.check()?;
+        let p = path::normalize(path)?;
+        if p == "/" {
+            return Err(Error::dfs("dfs_mkdir", libc::EEXIST, p));
+        }
+        require_dir_options(self.mount.backend.as_ref())?;
+        if class.is_erasure_coded() {
+            return Err(Error::Unsupported {
+                what: "a directory whose own object class is an erasure-code class",
+            });
+        }
+        let op = self.mount.enter()?;
+        self.mkdir_one(&op, &p, class.id())
+    }
+
+    /// Change the defaults that new entries of the directory `path` get:
+    /// the object class of new files and sub-directories, and the chunk
+    /// size of new files. Entries that exist keep what they have. See
+    /// [`DirDefaults`] for the two reset values.
+    ///
+    /// libdfs changes each of the two with a call of its own
+    /// (`dfs_obj_set_oclass`, then `dfs_obj_set_chunk_size`). When the
+    /// second fails, the first stays applied; the error names the failing
+    /// call in its `op`. With both fields `None` the call only checks that
+    /// `path` is a directory.
+    ///
+    /// Symbolic links in `path` are followed by the crate, also in the last
+    /// component and with absolute values in any directory.
+    ///
+    /// The defaults of the container root cannot be changed:
+    /// [`Error::Unsupported`], also through a symbolic link that leads to
+    /// the root. Every mount keeps its own copy of the root's defaults,
+    /// which libdfs updates only for the mount the change was made on and
+    /// without a lock, so other mounts of the container would keep creating
+    /// root-level entries with the old values. The defaults of the root are
+    /// those the container was created with (its classes, chunk size and
+    /// hints).
+    ///
+    /// On DAOS 2.6 an erasure-code class is refused with
+    /// [`Error::Unsupported`]: 2.6.4 would use it for new sub-directories
+    /// as well. On 2.8 it is accepted; new files get it and new
+    /// sub-directories the directory class of the container.
+    ///
+    /// Afterwards every mount of this process drops its cached directory
+    /// handles, so the next create below `path` sees the new defaults.
+    /// Mounts in other processes keep using the old ones until they look
+    /// the directory up again.
+    ///
+    /// Other errors: a read-only mount (`EPERM`); the last component of
+    /// `path` missing (`ENOENT`) or `path` not a directory (`ENOTDIR`),
+    /// both with `op` `"set_dir_defaults"`; a component before the last
+    /// missing (`ENOENT` with `op` `"dfs_lookup_rel"`); a libdfs older
+    /// than DAOS 2.6.4 ([`Error::Unsupported`]); [`Error::MissingSymbol`]
+    /// when a function the call needs is absent, checked before the first
+    /// change.
+    pub fn set_dir_defaults(&self, path: &str, defaults: &DirDefaults) -> Result<()> {
+        let mount = &self.mount;
+        mount.stamp.check()?;
+        if mount.read_only {
+            return Err(Error::dfs("dfs_obj_set_oclass", libc::EPERM, path));
+        }
+        let backend = mount.backend.as_ref();
+        require_dir_options(backend)?;
+        let class = defaults.object_class;
+        if backend.line() == sys::Line::V26 && class.is_some_and(|c| c.is_erasure_coded()) {
+            return Err(Error::Unsupported {
+                what: "an erasure-code class as the default of a directory on DAOS 2.6",
+            });
+        }
+        let p = path::normalize(path)?;
+        let changes = class.is_some() || defaults.chunk_size.is_some();
+        let op = mount.enter()?;
+        // Every function the call will use, before the first change.
+        let needed = [
+            (changes, "dfs_obj2id"),
+            (class.is_some(), "dfs_obj_set_oclass"),
+            (defaults.chunk_size.is_some(), "dfs_obj_set_chunk_size"),
+        ];
+        for (used, name) in needed {
+            if let Some(e) = backend.lacks(name).filter(|_| used) {
+                return Err(e);
+            }
+        }
+        // A handle of its own, never the cached one: libdfs addresses the
+        // entry by the directory and the name the handle was opened
+        // through. The path is resolved here and not by `dfs_lookup`,
+        // which fails with `ENOTSUP` for a link that ends in `..` and does
+        // not close the directory object it had opened.
+        let mut walk = Walk::resolve(mount, &op, &p, true, "set_dir_defaults")?;
+        let root_id = walk.root_id();
+        let dir = mount.adopt_dir(walk.take_dir("set_dir_defaults", &p)?);
+        walk.finish()?;
+        if !changes {
+            return Ok(());
+        }
+        if object_id(&op, dir.obj, &p)? == root_id {
+            return Err(Error::Unsupported {
+                what: "changing the defaults of the container root",
+            });
+        }
+        let result = apply_defaults(&op, dir.obj, defaults, &p);
+        // Whatever libdfs answered: cached handles of this directory, in
+        // any mount of the backend, still carry the old defaults.
+        backend
+            .registry()
+            .dir_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        result
+    }
+}
+
+/// The setters of [`Dfs::set_dir_defaults`], class first.
+fn apply_defaults(op: &Op<'_>, dir: ObjPtr, defaults: &DirDefaults, path: &str) -> Result<()> {
+    if let Some(class) = defaults.object_class {
+        // SAFETY: live handles under the gate; flags are not used by libdfs.
+        let rc = unsafe { opt::dfs_obj_set_oclass(op.backend(), op.dfs(), dir.0, 0, class.id()) }?;
+        if rc != 0 {
+            return Err(Error::dfs("dfs_obj_set_oclass", rc, path));
+        }
+    }
+    if let Some(size) = defaults.chunk_size {
+        // SAFETY: as above.
+        let rc = unsafe { opt::dfs_obj_set_chunk_size(op.backend(), op.dfs(), dir.0, 0, size) }?;
+        if rc != 0 {
+            return Err(Error::dfs("dfs_obj_set_chunk_size", rc, path));
+        }
+    }
+    Ok(())
+}
+
 impl File {
     /// The layout of this file: object id, object class and chunk size
     /// (`dfs_obj_get_info` on the open handle; no request to the servers).
@@ -331,6 +524,464 @@ mod tests {
         }
     }
 
+    fn defaults(class: Option<ObjectClass>, chunk_size: Option<u64>) -> DirDefaults {
+        DirDefaults {
+            object_class: class,
+            chunk_size,
+        }
+    }
+
+    fn is_unsupported<T: std::fmt::Debug>(r: Result<T>) {
+        assert!(matches!(r, Err(Error::Unsupported { .. })), "{r:?}");
+    }
+
+    #[test]
+    fn directory_defaults_apply_to_new_children() {
+        let mem = Arc::new(MemDfs::new());
+        let a = Dfs::connect_mock(mem.clone()).unwrap();
+        let balanced = ConnectOptions::new("mock", "mock").consistency(Consistency::Balanced);
+        let b = Dfs::connect_mock_with(mem.clone(), &balanced).unwrap();
+        a.write("/d/old", b"old").unwrap();
+        // Both mounts cache /d.
+        a.metadata("/d/old").unwrap();
+        b.metadata("/d/old").unwrap();
+        let old = a.layout("/d/old").unwrap();
+        let dir_before = a.layout("/d").unwrap();
+        assert_eq!(dir_before.file_default_class, Some(ObjectClass::SX));
+
+        a.set_dir_defaults("/d", &defaults(Some(ObjectClass::RP_2G1), Some(8192)))
+            .unwrap();
+        assert_eq!(mem.calls("dfs_obj_set_oclass"), 1);
+        assert_eq!(mem.calls("dfs_obj_set_chunk_size"), 1);
+        // The directory reports them for both kinds of new entries.
+        let dir = a.layout("/d").unwrap();
+        assert_eq!(dir.dir_default_class, Some(ObjectClass::RP_2G1));
+        assert_eq!(dir.file_default_class, Some(ObjectClass::RP_2G1));
+        assert_eq!(dir.chunk_size, 8192);
+        assert_eq!(dir.object_id, dir_before.object_id);
+        assert_eq!(dir.object_class, dir_before.object_class);
+        // New entries through either mount have them, although both had a
+        // handle of the directory in their caches.
+        for (dfs, tag) in [(&a, "a"), (&b, "b")] {
+            let file = format!("/d/new-{tag}");
+            let sub = format!("/d/sub-{tag}");
+            dfs.write(&file, b"new").unwrap();
+            dfs.create_dir(&sub).unwrap();
+            let f = dfs.layout(&file).unwrap();
+            assert_eq!(f.object_class, ObjectClass::RP_2G1, "{tag}");
+            assert_eq!(f.chunk_size, 8192, "{tag}");
+            let s = dfs.layout(&sub).unwrap();
+            assert_eq!(s.object_class, ObjectClass::RP_2G1, "{tag}");
+            // A sub-directory starts with the defaults of its parent.
+            assert_eq!(s.file_default_class, Some(ObjectClass::RP_2G1), "{tag}");
+            assert_eq!(s.chunk_size, 8192, "{tag}");
+            dfs.write(&format!("{sub}/deep"), b"x").unwrap();
+            let deep = dfs.layout(&format!("{sub}/deep")).unwrap();
+            assert_eq!(deep.object_class, ObjectClass::RP_2G1, "{tag}");
+        }
+        // What existed keeps its layout, and the call's own values win.
+        assert_eq!(a.layout("/d/old").unwrap(), old);
+        let own = CreateLayout {
+            object_class: Some(ObjectClass::RP_3G1),
+            chunk_size: Some(4096),
+            mode: None,
+        };
+        a.write_with("/d/own", b"x", &own).unwrap();
+        let l = a.layout("/d/own").unwrap();
+        assert_eq!((l.object_class, l.chunk_size), (ObjectClass::RP_3G1, 4096));
+        // One field alone leaves the other.
+        b.set_dir_defaults("/d", &defaults(None, Some(1 << 16)))
+            .unwrap();
+        assert_eq!(mem.calls("dfs_obj_set_oclass"), 1);
+        a.write("/d/third", b"x").unwrap();
+        let third = a.layout("/d/third").unwrap();
+        assert_eq!(
+            (third.object_class, third.chunk_size),
+            (ObjectClass::RP_2G1, 1 << 16)
+        );
+        // Nothing to change: only the kind of the path is checked.
+        let calls = mem.calls("dfs_obj_set_oclass") + mem.calls("dfs_obj_set_chunk_size");
+        a.set_dir_defaults("/d", &DirDefaults::default()).unwrap();
+        a.set_dir_defaults("/", &DirDefaults::default()).unwrap();
+        assert_eq!(
+            a.set_dir_defaults("/d/old", &DirDefaults::default())
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOTDIR)
+        );
+        assert!(a
+            .set_dir_defaults("/missing", &defaults(None, Some(1)))
+            .unwrap_err()
+            .is_not_found());
+        assert_eq!(
+            mem.calls("dfs_obj_set_oclass") + mem.calls("dfs_obj_set_chunk_size"),
+            calls
+        );
+        // A read-only mount changes nothing.
+        let ro = ConnectOptions::new("mock", "mock").read_only(true);
+        let ro = Dfs::connect_mock_with(mem.clone(), &ro).unwrap();
+        let e = ro
+            .set_dir_defaults("/d", &defaults(None, Some(4096)))
+            .unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(
+            mem.calls("dfs_obj_set_oclass") + mem.calls("dfs_obj_set_chunk_size"),
+            calls
+        );
+    }
+
+    #[test]
+    fn root_defaults_are_not_changed() {
+        let mem = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        dfs.create_dir("/d").unwrap();
+        mem.symlink(&dfs, "/d/to_root", "/");
+        mem.symlink(&dfs, "/d/up", "..");
+        mem.symlink(&dfs, "/top", "/");
+        let before = dfs.layout("/").unwrap();
+        // By its own path, and through links that lead to the root: with
+        // an absolute value in the root directory and below it, and with
+        // a relative one.
+        for target in ["/", "//", "/d/..", "/top", "/d/to_root", "/d/up"] {
+            for change in [
+                defaults(Some(ObjectClass::RP_2G1), None),
+                defaults(None, Some(4096)),
+                defaults(Some(ObjectClass::UNKNOWN), Some(0)),
+            ] {
+                is_unsupported(dfs.set_dir_defaults(target, &change));
+            }
+            // Nothing to change is not a change of the root.
+            dfs.set_dir_defaults(target, &DirDefaults::default())
+                .unwrap();
+        }
+        assert_eq!(mem.calls("dfs_obj_set_oclass"), 0);
+        assert_eq!(mem.calls("dfs_obj_set_chunk_size"), 0);
+        assert_eq!(dfs.layout("/").unwrap(), before);
+        dfs.write("/f", b"x").unwrap();
+        assert_eq!(dfs.layout("/f").unwrap().object_class.redundancy(), {
+            ObjectClass::SX.redundancy()
+        });
+        // A directory next to the root is not the root.
+        dfs.set_dir_defaults("/d", &defaults(None, Some(4096)))
+            .unwrap();
+        assert_eq!(dfs.layout("/d").unwrap().chunk_size, 4096);
+    }
+
+    #[test]
+    fn directory_defaults_resolve_links_and_leave_nothing_open() {
+        let mem = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        dfs.create_dir_all("/a/b").unwrap();
+        // A link to the directory above: the native lookup cannot end on
+        // it.
+        mem.symlink(&dfs, "/a/b/up", "..");
+        mem.symlink(&dfs, "/a/b/abs", "/a/b");
+        dfs.set_dir_defaults("/a/b/up", &defaults(None, Some(8192)))
+            .unwrap();
+        assert_eq!(dfs.layout("/a").unwrap().chunk_size, 8192);
+        dfs.set_dir_defaults("/a/b/abs", &defaults(Some(ObjectClass::RP_2G1), None))
+            .unwrap();
+        assert_eq!(
+            dfs.layout("/a/b").unwrap().file_default_class,
+            Some(ObjectClass::RP_2G1)
+        );
+        dfs.set_dir_defaults("/a/b/up", &DirDefaults::default())
+            .unwrap();
+        let errno = |path: &str| match dfs.set_dir_defaults(path, &defaults(None, Some(4096))) {
+            Err(Error::Dfs {
+                op: "set_dir_defaults",
+                errno,
+                ..
+            }) => errno,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(errno("/a/missing"), libc::ENOENT);
+        dfs.write("/a/file", b"x").unwrap();
+        assert_eq!(errno("/a/file"), libc::ENOTDIR);
+        // The mount and its container close.
+        dfs.close(std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(mem.open_objects(), 0);
+        assert_eq!(mem.open_container_handles(), 0);
+    }
+
+    #[test]
+    fn directory_defaults_follow_the_path_not_a_cached_handle() {
+        use crate::sys::api::Raw;
+        let mem = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        dfs.write("/a/sub/f", b"x").unwrap();
+        // The mount holds a handle of /a/sub in its cache.
+        dfs.metadata("/a/sub/f").unwrap();
+        let before = dfs.layout("/a/sub").unwrap();
+        // Another client moves /a to /b: a call of the backend that the
+        // crate does not see.
+        let raw = dfs.mount.cookie() as *mut sys::dfs_t;
+        // SAFETY: a live mount of this backend; NULL names the root
+        // directory; NUL-terminated names; no object id wanted.
+        let rc = unsafe {
+            mem.dfs_move(
+                raw,
+                std::ptr::null_mut(),
+                c"a".as_ptr(),
+                std::ptr::null_mut(),
+                c"b".as_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, Some(0));
+        // The path no longer names a directory: nothing is set, although
+        // the cached handle still reaches the moved one.
+        let e = dfs
+            .set_dir_defaults("/a/sub", &defaults(Some(ObjectClass::RP_2G1), Some(4096)))
+            .unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOENT), "{e}");
+        assert_eq!(mem.calls("dfs_obj_set_oclass"), 0);
+        assert_eq!(mem.calls("dfs_obj_set_chunk_size"), 0);
+        let after = dfs.layout("/b/sub").unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn class_reset_records_the_directory_class() {
+        let mem = Arc::new(MemDfs::new());
+        // A directory class and a different file class.
+        mem.add_container_with(
+            "two",
+            PosixAttr {
+                dir_oclass: ObjectClass::RP_3G1.id(),
+                file_oclass: ObjectClass::RP_2G1.id(),
+                chunk_size: 16384,
+                ..PosixAttr::default()
+            },
+        );
+        let dfs = Dfs::connect_mock_with(mem.clone(), &ConnectOptions::new("p", "two")).unwrap();
+        dfs.create_dir("/d").unwrap();
+        dfs.write("/d/first", b"x").unwrap();
+        assert_eq!(
+            dfs.layout("/d/first").unwrap().object_class,
+            ObjectClass::RP_2G1
+        );
+        dfs.set_dir_defaults("/d", &defaults(Some(ObjectClass::S1), Some(4096)))
+            .unwrap();
+        dfs.write("/d/second", b"x").unwrap();
+        let second = dfs.layout("/d/second").unwrap();
+        assert_eq!(
+            (second.object_class, second.chunk_size),
+            (ObjectClass::S1, 4096)
+        );
+        // The reset records the directory class of the container.
+        dfs.set_dir_defaults("/d", &defaults(Some(ObjectClass::UNKNOWN), Some(0)))
+            .unwrap();
+        let dir = dfs.layout("/d").unwrap();
+        assert_eq!(dir.dir_default_class, Some(ObjectClass::RP_3G1));
+        assert_eq!(dir.file_default_class, Some(ObjectClass::RP_3G1));
+        assert_eq!(dir.chunk_size, 16384);
+        // A new file below it gets that class, not the file class of the
+        // container.
+        dfs.write("/d/third", b"x").unwrap();
+        let third = dfs.layout("/d/third").unwrap();
+        assert_eq!(
+            (third.object_class, third.chunk_size),
+            (ObjectClass::RP_3G1, 16384)
+        );
+        // A directory that never had a class of its own still separates
+        // the two kinds.
+        dfs.create_dir("/plain").unwrap();
+        dfs.write("/plain/f", b"x").unwrap();
+        dfs.create_dir("/plain/sub").unwrap();
+        assert_eq!(
+            dfs.layout("/plain/f").unwrap().object_class,
+            ObjectClass::RP_2G1
+        );
+        assert_eq!(
+            dfs.layout("/plain/sub").unwrap().object_class,
+            ObjectClass::RP_3G1
+        );
+
+        // A container without a directory class: the reset records none.
+        let other = Dfs::connect_mock(mem.clone()).unwrap();
+        other.create_dir("/e").unwrap();
+        other
+            .set_dir_defaults("/e", &defaults(Some(ObjectClass::RP_2G1), None))
+            .unwrap();
+        other
+            .set_dir_defaults("/e", &defaults(Some(ObjectClass::UNKNOWN), None))
+            .unwrap();
+        let e = other.layout("/e").unwrap();
+        assert_eq!(e.dir_default_class, Some(ObjectClass::S1));
+        assert_eq!(e.file_default_class, Some(ObjectClass::SX));
+    }
+
+    #[test]
+    fn directory_default_failure_names_the_call() {
+        let mem = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        dfs.create_dir("/d").unwrap();
+        dfs.metadata("/d/x").unwrap_err();
+        let both = defaults(Some(ObjectClass::RP_2G1), Some(8192));
+        // The second setter fails: the class stays applied.
+        mem.fail_next("dfs_obj_set_chunk_size", libc::EIO);
+        match dfs.set_dir_defaults("/d", &both) {
+            Err(Error::Dfs {
+                op: "dfs_obj_set_chunk_size",
+                errno: libc::EIO,
+                ..
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        let dir = dfs.layout("/d").unwrap();
+        assert_eq!(dir.file_default_class, Some(ObjectClass::RP_2G1));
+        assert_eq!(dir.chunk_size, 1 << 20);
+        // A create after the failure works and sees what was applied.
+        dfs.write("/d/f", b"x").unwrap();
+        let f = dfs.layout("/d/f").unwrap();
+        assert_eq!(
+            (f.object_class, f.chunk_size),
+            (ObjectClass::RP_2G1, 1 << 20)
+        );
+        // The first setter fails: the second is not called.
+        let chunks = mem.calls("dfs_obj_set_chunk_size");
+        mem.fail_next("dfs_obj_set_oclass", libc::EIO);
+        match dfs.set_dir_defaults("/d", &both) {
+            Err(Error::Dfs {
+                op: "dfs_obj_set_oclass",
+                errno: libc::EIO,
+                ..
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(mem.calls("dfs_obj_set_chunk_size"), chunks);
+        // An id that is no class is refused by the library.
+        let e = dfs
+            .set_dir_defaults(
+                "/d",
+                &defaults(Some(ObjectClass::from_id(0x3100_0001)), None),
+            )
+            .unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EINVAL));
+        // A function that is absent is found before any change.
+        mem.set_absent("dfs_obj_set_chunk_size", true);
+        let classes = mem.calls("dfs_obj_set_oclass");
+        match dfs.set_dir_defaults("/d", &both) {
+            Err(Error::MissingSymbol { name, .. }) => assert_eq!(name, "dfs_obj_set_chunk_size"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(mem.calls("dfs_obj_set_oclass"), classes);
+        // The class alone does not need it.
+        dfs.set_dir_defaults("/d", &defaults(Some(ObjectClass::S1), None))
+            .unwrap();
+        mem.set_absent("dfs_obj_set_chunk_size", false);
+        mem.set_absent("dfs_obj2id", true);
+        assert!(matches!(
+            dfs.set_dir_defaults("/d", &both),
+            Err(Error::MissingSymbol {
+                name: "dfs_obj2id",
+                ..
+            })
+        ));
+        assert_eq!(mem.calls("dfs_obj_set_oclass"), classes + 1);
+    }
+
+    #[test]
+    fn ec_classes_and_directories() {
+        let ec = ObjectClass::EC_2P1G1;
+        for line in [sys::Line::V26, sys::Line::V28] {
+            let mem = Arc::new(MemDfs::new());
+            mem.set_line(line);
+            let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+            dfs.create_dir("/d").unwrap();
+            // A directory object of an erasure-code class is never made.
+            is_unsupported(dfs.create_dir_with("/ecdir", ec));
+            is_unsupported(dfs.create_dir_with("/d/ecdir", ObjectClass::EC_16P2GX));
+            assert_eq!(mem.calls("dfs_mkdir"), 1, "{line:?}");
+            // Other classes are, and UNKNOWN inherits.
+            dfs.create_dir_with("/rp", ObjectClass::RP_2G1).unwrap();
+            dfs.create_dir_with("/inherit", ObjectClass::UNKNOWN)
+                .unwrap();
+            assert_eq!(dfs.layout("/rp").unwrap().object_class, ObjectClass::RP_2G1);
+            assert_eq!(
+                dfs.layout("/inherit").unwrap().object_class,
+                ObjectClass::S1
+            );
+            // The class of the directory object is not a default for its
+            // entries.
+            dfs.write("/rp/f", b"x").unwrap();
+            assert_eq!(
+                dfs.layout("/rp/f").unwrap().object_class.redundancy(),
+                ObjectClass::SX.redundancy()
+            );
+            let e = dfs.create_dir_with("/rp", ObjectClass::RP_2G1).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::EEXIST), "{line:?}");
+            let e = dfs.create_dir_with("/", ObjectClass::S1).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::EEXIST), "{line:?}");
+            let e = dfs
+                .create_dir_with("/no/parent", ObjectClass::S1)
+                .unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::ENOENT), "{line:?}");
+
+            // An erasure-code class as the default of a directory.
+            let r = dfs.set_dir_defaults("/d", &defaults(Some(ec), Some(4096)));
+            if line == sys::Line::V26 {
+                is_unsupported(r);
+                assert_eq!(mem.calls("dfs_obj_set_oclass"), 0);
+                assert_eq!(mem.calls("dfs_obj_set_chunk_size"), 0);
+                assert_eq!(
+                    dfs.layout("/d").unwrap().file_default_class,
+                    Some(ObjectClass::SX)
+                );
+                // A class that is not erasure coded is set there too.
+                dfs.set_dir_defaults("/d", &defaults(Some(ObjectClass::RP_2G1), None))
+                    .unwrap();
+            } else {
+                r.unwrap();
+                dfs.write("/d/f", b"x").unwrap();
+                dfs.create_dir("/d/sub").unwrap();
+                let f = dfs.layout("/d/f").unwrap();
+                assert_eq!(f.object_class, ec);
+                assert!(f.object_id.is_erasure_coded());
+                assert_eq!(f.object_id.shards_per_group(), Some(3));
+                // A sub-directory gets the directory class of the
+                // container, and passes the default on to its files.
+                let sub = dfs.layout("/d/sub").unwrap();
+                assert_eq!(sub.object_class, ObjectClass::S1);
+                assert!(!sub.object_id.is_erasure_coded());
+                assert_eq!(sub.file_default_class, Some(ec));
+                assert_eq!(sub.dir_default_class, Some(ObjectClass::S1));
+                dfs.read_dir_plus("/d/sub").unwrap();
+            }
+        }
+
+        // A library of neither line: the three entry points are refused
+        // before any call.
+        let mem = Arc::new(MemDfs::new());
+        mem.set_line(sys::Line::Other);
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        dfs.create_dir("/d").unwrap();
+        is_unsupported(dfs.create_dir_with("/x", ObjectClass::S1));
+        is_unsupported(dfs.create_dir_with("/x", ObjectClass::UNKNOWN));
+        is_unsupported(dfs.set_dir_defaults("/d", &defaults(None, Some(4096))));
+        is_unsupported(dfs.set_dir_defaults("/d", &DirDefaults::default()));
+        assert_eq!(mem.calls("dfs_mkdir"), 1);
+        assert_eq!(mem.calls("dfs_obj_set_chunk_size"), 0);
+        let pool = dfs.pool_handle().unwrap();
+        let spec = crate::cont::ContainerCreate::new()
+            .label("hinted")
+            .layout(crate::cont::Layout::Posix)
+            .hints("file:single");
+        is_unsupported(pool.create_container(&spec));
+        assert_eq!(mem.calls("dfs_cont_create_with_label"), 0);
+        // Without hints the same creation works there, and so does the
+        // rest of the DFS calls.
+        pool.create_container(&spec.clone().hints("")).unwrap();
+        assert_eq!(mem.calls("dfs_cont_create_with_label"), 1);
+        dfs.create_dir("/plain").unwrap();
+        dfs.write("/plain/f", b"x").unwrap();
+        dfs.rename("/plain/f", "/plain/g").unwrap();
+        dfs.layout("/plain/g").unwrap();
+        dfs.attributes().unwrap();
+        dfs.read_dir_plus("/plain").unwrap();
+    }
+
     #[test]
     fn a_class_sized_by_the_pool_is_usable() {
         // RP_XSF has no replica count of its own.
@@ -382,7 +1033,7 @@ mod tests {
         assert_eq!(dfs.requested_consistency(), Consistency::Auto);
         assert_eq!(dfs.effective_consistency(), EffectiveConsistency::Dtx);
         // As DAOS 2.6 answers: the stored values, unset classes as 0.
-        mem.set_query_as_stored(true);
+        mem.set_line(sys::Line::V26);
         let a = dfs.attributes().unwrap();
         assert_eq!(a.consistency, Consistency::Balanced);
         assert_eq!(a.chunk_size, 4096);
@@ -391,7 +1042,7 @@ mod tests {
         assert_eq!(a.dir_object_class, ObjectClass::UNKNOWN);
         assert_eq!(a.file_object_class, ObjectClass::UNKNOWN);
         // As DAOS 2.8 answers: the two classes filled in.
-        mem.set_query_as_stored(false);
+        mem.set_line(sys::Line::V28);
         let b = dfs.attributes().unwrap();
         assert_eq!(b.object_class, ObjectClass::UNKNOWN);
         assert_eq!(b.dir_object_class, ObjectClass::S1);
@@ -451,7 +1102,8 @@ mod tests {
         assert_eq!(c.consistency, Consistency::Relaxed);
         assert_eq!(c.object_class, ObjectClass::RP_2G1);
         assert_eq!(c.dir_object_class, ObjectClass::RP_3G1);
-        assert_eq!(c.file_object_class, ObjectClass::SX);
+        // A class for all objects is the file class unless one was given.
+        assert_eq!(c.file_object_class, ObjectClass::RP_2G1);
         assert_eq!(c.hints, "");
         assert_eq!(c.chunk_size, 1 << 20);
         let root = other.layout("/").unwrap();
