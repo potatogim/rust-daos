@@ -492,6 +492,69 @@ fn multi_engine_directory_ec_defaults() {
     c.close(T).unwrap();
 }
 
+/// `RUST_DAOS_EXPECT_DAOS` when it names an exact release (`2.8.1`).
+fn exact_release() -> Option<String> {
+    let v = std::env::var("RUST_DAOS_EXPECT_DAOS").ok()?;
+    (v.split('.').count() == 3).then_some(v)
+}
+
+/// What `daos_array_set_size` does for a size one cell past the start of a
+/// chunk. libdaos before 2.8.1 keeps the rest of that chunk and zeroes the
+/// cell that was to stay; this is why `File::set_len` and `File::punch`
+/// refuse such sizes.
+fn array_set_size_one_past_chunk_start() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new().redundancy_factor(0));
+    let c = tc.open();
+    let content = b"ABCDEFGHIJ";
+    let fresh = || {
+        let a = c
+            .array_create(oid(&c, ObjectType::Array, ObjectClass::S1), 1, 4)
+            .unwrap();
+        a.write_at(None, 0, content).unwrap();
+        assert_eq!(a.size(None).unwrap(), 10);
+        a
+    };
+    let read_all = |a: &daos::Array| {
+        let size = a.size(None).unwrap();
+        let mut buf = vec![0xffu8; size as usize];
+        if size > 0 {
+            a.read_at(None, 0, &mut buf).unwrap();
+        }
+        (size, buf)
+    };
+    // A size in the middle of a chunk is right on every release.
+    let a = fresh();
+    a.set_size(None, 6).unwrap();
+    let (size, bytes) = read_all(&a);
+    println!(
+        "set_size(6): size {size}, bytes {:?}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!((size, bytes.as_slice()), (6, &b"ABCDEF"[..]));
+    a.close().unwrap();
+    // One cell past the start of the second chunk.
+    let a = fresh();
+    a.set_size(None, 5).unwrap();
+    let (size, bytes) = read_all(&a);
+    println!(
+        "set_size(5) on chunks of 4: size {size}, bytes {:?}",
+        bytes.iter().map(|b| *b as char).collect::<String>()
+    );
+    let correct = (size, bytes.as_slice()) == (5, &b"ABCDE"[..]);
+    match exact_release().as_deref() {
+        Some("2.8.1") => assert!(correct, "DAOS 2.8.1 sets this size correctly"),
+        Some("2.6.4") | Some("2.6.5") | Some("2.8.0") => assert!(
+            !correct,
+            "this release was expected to keep the rest of the chunk; \
+             the sizes File::set_len refuses need another look"
+        ),
+        _ => println!("no exact release in RUST_DAOS_EXPECT_DAOS: only recorded"),
+    }
+    a.close().unwrap();
+    c.close(T).unwrap();
+}
+
 fn posix_container_mount_and_objects() {
     let (_e, pool) = setup();
     let tc = TestCont::create(&pool, "", ContainerCreate::new().layout(Layout::Posix));
@@ -1510,6 +1573,10 @@ fn main() {
             env: &[("CRT_MRC_ENABLE", None)],
         },
         case("container_hints", container_hints),
+        case(
+            "array_set_size_one_past_chunk_start",
+            array_set_size_one_past_chunk_start,
+        ),
         case(
             "multi_engine_directory_ec_defaults",
             multi_engine_directory_ec_defaults,

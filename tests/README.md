@@ -68,6 +68,9 @@ single-engine DAOS system in a Rocky Linux 9 container on the runner:
   `RUST_DAOS_SERVER_CLIENT_ENV` empty (`start.sh` gives the servers no
   client variables); `fork` runs the fork detection unit tests
   (`cargo test --lib fork::tests::`) with `RUST_DAOS_REQUIRE_WIPE=1`.
+  The output of every case is printed (`RUST_DAOS_SHOW_OUTPUT=1`), and
+  after `real_daos_obj` the symbols the library exports are compared with
+  `abi/symbols-installed-<release>.txt`.
 - `ci/daos/down.sh`: stops DAOS, removes the container and puts back the
   host settings `up.sh` changed (see below). On failure the job uploads the
   server, engine, agent and client logs as `daos-logs-<version>`.
@@ -152,6 +155,17 @@ and whether a mount without a transaction can remove an entry that a replace
 left (DAOS 2.8.1: `ENOENT`; the case then removes it through the other
 mount). `links_types_and_layout` adds moves through symbolic links.
 
+## Resizing
+
+`file_resize_and_punch` (`real_daos`) runs `set_len` and `punch` on a file
+with chunks of 4 bytes and on one with the chunk size of the container.
+`array_set_size_one_past_chunk_start` (`real_daos_obj`) records what
+`daos_array_set_size` does for a size one cell past the start of a chunk,
+the reason for the sizes `File::set_len` refuses: with
+`RUST_DAOS_EXPECT_DAOS=2.8.1` the result must be correct, with `2.6.4`,
+`2.6.5` or `2.8.0` it must not be (the case prints size and bytes), and
+without an exact release it is only printed.
+
 ## A pool shared with others
 
 With `RUST_DAOS_NAMED_FIXTURES=1`, `real_daos_obj` touches only containers
@@ -188,7 +202,7 @@ binary.
 ## Cases that run only with `--ignored`
 
 `real_daos_obj` cases named `multi_engine_*` need a DAOS system with more
-engines than the single-engine test system has. They are skipped unless the
+engines than the single-engine CI system has. They are skipped unless the
 binary gets `--ignored` (or `--include-ignored`):
 
 ```sh
@@ -210,6 +224,15 @@ reason at the end, so a skipped width is not counted as a pass.
 | `multi_engine_directory_ec_defaults` | 3 engines (`EC_2P1G1` as the default of a directory on DAOS 2.8; refused on 2.6) |
 | `multi_engine_container_redundancy_rank` | 2 engines, `rd_fac` 1 at rank level |
 | `multi_engine_container_redundancy_node` | `rd_fac` 2 at node level: 3 engines on 3 nodes; runs only with `RUST_DAOS_TEST_NODES=3` (or more) |
+
+All seven were run, and passed, on a DAOS 2.6.4 and a DAOS 2.8.1 system of
+five engines with one target each, in three fault domains (two, two and one
+engine), with a pool that spans all five and `RUST_DAOS_TEST_NODES=3`. The
+30 cases of `real_daos` and the 20 other cases of `real_daos_obj` passed on
+the same systems. The 2.8.1 system kept its metadata on a file bdev
+(MD-on-SSD), the 2.6.4 system in memory only. The pool had the property
+`rd_fac:0`: the cases that name a class without redundancy need containers
+whose default redundancy factor is 0.
 
 ## Manual cases
 

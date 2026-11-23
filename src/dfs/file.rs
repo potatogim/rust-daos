@@ -327,6 +327,104 @@ impl File {
         Ok(Metadata::from_stat(&st))
     }
 
+    /// Set the size of the file to `size` bytes (`dfs_punch` to the end of
+    /// the file). A smaller size drops the bytes behind it; a larger one
+    /// extends the file, and the new part reads as zeros.
+    ///
+    /// A `size` that is one byte past the start of a chunk (`1`, and
+    /// `k * chunk_size + 1` for the chunk size of this file, see
+    /// [`File::layout`]) is refused with [`Error::Unsupported`]. libdaos
+    /// before 2.8.1 does not truncate to such a size correctly: it keeps
+    /// the rest of that chunk and writes a zero over the byte that was to
+    /// stay. The crate cannot tell whether the loaded library has the
+    /// correction, so it refuses these sizes on every library; size 0 and
+    /// every other size are offered.
+    ///
+    /// Other errors: `EPERM` from libdfs for a file opened read-only or a
+    /// read-only mount; [`Error::Unsupported`] with a libdfs older than
+    /// DAOS 2.6.4; [`Error::MissingSymbol`] when the library lacks
+    /// `dfs_punch` or `dfs_obj_get_info`.
+    pub fn set_len(&self, size: u64) -> Result<()> {
+        self.punch_range(size, sys::DFS_MAX_FSIZE)
+    }
+
+    /// Punch `len` bytes at `offset` (`dfs_punch`).
+    ///
+    /// - A range inside the file becomes a hole that reads as zeros; the
+    ///   size stays.
+    /// - A range that reaches or passes the end of the file truncates the
+    ///   file to `offset`.
+    /// - A range that starts at or after the end does nothing.
+    /// - An empty range (`len == 0`) does nothing and is not sent to libdfs:
+    ///   libdaos does not return from a punch of zero bytes inside a file
+    ///   (DAOS 2.8.1). The call returns `Ok` after its own checks,
+    ///   also for a file opened read-only.
+    ///
+    /// `len == u64::MAX` is [`Error::InvalidArgument`]: libdfs reads that
+    /// length as "set the size", which is [`File::set_len`].
+    ///
+    /// For a range that is not empty, an `offset` one byte past the start
+    /// of a chunk is refused with [`Error::Unsupported`], whatever the
+    /// length: whether the range reaches the end of the file, and so
+    /// truncates, is decided inside libdfs from a size the caller cannot
+    /// pin, and such a truncation is wrong on libdaos before 2.8.1 (see
+    /// [`File::set_len`]).
+    ///
+    /// Other errors as for [`File::set_len`].
+    pub fn punch(&self, offset: u64, len: u64) -> Result<()> {
+        if len == sys::DFS_MAX_FSIZE {
+            return Err(Error::InvalidArgument(
+                "a length of u64::MAX means \"set the size\": use set_len",
+            ));
+        }
+        self.punch_range(offset, len)
+    }
+
+    /// `dfs_punch(offset, len)` after the checks both public calls share.
+    fn punch_range(&self, offset: u64, len: u64) -> Result<()> {
+        self.mount.stamp.check()?;
+        let backend = self.mount.backend.as_ref();
+        if !backend.line().offers_ranges() {
+            return Err(Error::Unsupported {
+                what:
+                    "resizing and punching files with this libdfs (DAOS 2.6.4 or newer is needed)",
+            });
+        }
+        let op = self.mount.enter()?;
+        for name in ["dfs_obj_get_info", "dfs_punch"] {
+            if let Some(e) = backend.lacks(name) {
+                return Err(e);
+            }
+        }
+        // Nothing to punch. libdfs would hand an empty range inside the
+        // file to libdaos, which does not return from that request.
+        if len == 0 {
+            return Ok(());
+        }
+        // A read of the open handle, no request to the servers.
+        let chunk = super::layout::obj_layout(&op, self.obj, false, &self.path)?.chunk_size;
+        if chunk == 0 {
+            return Err(Error::dfs(
+                "dfs_obj_get_info",
+                libc::EIO,
+                self.path.as_str(),
+            ));
+        }
+        if one_past_chunk_start(offset, chunk) {
+            return Err(Error::Unsupported {
+                what: "a size one byte past the start of a chunk \
+                       (libdaos before 2.8.1 does not truncate to it correctly)",
+            });
+        }
+        // SAFETY: live dfs_t and dfs_obj_t under the gate.
+        let rc =
+            unsafe { sys::api::opt::dfs_punch(op.backend(), op.dfs(), self.obj.0, offset, len) }?;
+        if rc != 0 {
+            return Err(Error::dfs("dfs_punch", rc, self.path.as_str()));
+        }
+        Ok(())
+    }
+
     /// Release the handle (`dfs_release`) and report an error. After
     /// [`Dfs::close`](crate::Dfs::close) this does nothing and returns `Ok`.
     /// A failed release is reported once; the handle is gone either way, and
@@ -337,6 +435,132 @@ impl File {
         self.mount.stamp.check_cold()?;
         self.released = true;
         self.mount.release_slot(self.slot)
+    }
+}
+
+/// True when a resize to `size` would keep, as its last byte, the first
+/// byte of a chunk.
+fn one_past_chunk_start(size: u64, chunk_size: u64) -> bool {
+    size != 0 && (size - 1) % chunk_size == 0
+}
+
+#[cfg(all(test, feature = "mock"))]
+mod tests {
+    use super::*;
+    use crate::dfs::{ConnectOptions, Dfs};
+    use crate::mock::MemDfs;
+
+    #[test]
+    fn range_argument_and_line_errors() {
+        let mem = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        dfs.write("/f", b"ABCDEFGH").unwrap();
+        let rw = dfs
+            .open_with("/f", OpenOptions::new().read(true).write(true))
+            .unwrap();
+        // The reserved length is refused before anything else.
+        for offset in [0, 1, 4, u64::MAX] {
+            assert!(matches!(
+                rw.punch(offset, u64::MAX),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+        assert_eq!(mem.calls("dfs_punch") + mem.calls("dfs_obj_get_info"), 0);
+        // The chunk size is read from the handle, once per call that has a
+        // range.
+        rw.punch(2, 2).unwrap();
+        assert_eq!(mem.calls("dfs_obj_get_info"), 1);
+        assert_eq!(mem.calls("dfs_punch"), 1);
+        // An empty range is not sent: libdaos would not return from it.
+        // Also not where a range with bytes in it would be refused.
+        for offset in [0, 1, 3, 5, 8, 100] {
+            rw.punch(offset, 0).unwrap();
+        }
+        assert_eq!(mem.calls("dfs_obj_get_info"), 1);
+        assert_eq!(mem.calls("dfs_punch"), 1);
+
+        // A file opened read-only, and a read-only mount.
+        let errno = |r: Result<()>| match r {
+            Err(Error::Dfs {
+                op: "dfs_punch",
+                errno,
+                ..
+            }) => errno,
+            other => panic!("{other:?}"),
+        };
+        let ro_file = dfs.open("/f").unwrap();
+        assert_eq!(errno(ro_file.set_len(4)), libc::EPERM);
+        assert_eq!(errno(ro_file.punch(2, 2)), libc::EPERM);
+        // Without a call there is no answer of libdfs for an empty range.
+        ro_file.punch(2, 0).unwrap();
+        let ro_mount = ConnectOptions::new("mock", "mock").read_only(true);
+        let ro_mount = Dfs::connect_mock_with(mem.clone(), &ro_mount).unwrap();
+        let on_ro = ro_mount.open("/f").unwrap();
+        assert_eq!(errno(on_ro.set_len(0)), libc::EPERM);
+        assert_eq!(dfs.read("/f").unwrap(), b"AB\0\0EFGH");
+        // A failure of the call itself.
+        mem.fail_next("dfs_punch", libc::EIO);
+        assert_eq!(errno(rw.set_len(4)), libc::EIO);
+
+        // A function that is absent, before the size is looked at.
+        for name in ["dfs_punch", "dfs_obj_get_info"] {
+            mem.set_absent(name, true);
+            for r in [rw.set_len(1), rw.set_len(4), rw.punch(2, 0)] {
+                match r {
+                    Err(Error::MissingSymbol { name: got, .. }) => assert_eq!(got, name),
+                    other => panic!("{other:?}"),
+                }
+            }
+            mem.set_absent(name, false);
+        }
+        // A library of neither line: refused before any call, also where
+        // the size itself would be refused.
+        let calls = mem.calls("dfs_punch") + mem.calls("dfs_obj_get_info");
+        mem.set_line(sys::Line::Other);
+        for r in [rw.set_len(4), rw.set_len(1), rw.punch(2, 2), rw.punch(2, 0)] {
+            assert!(matches!(r, Err(Error::Unsupported { .. })), "{r:?}");
+        }
+        assert!(matches!(
+            rw.punch(0, u64::MAX),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            mem.calls("dfs_punch") + mem.calls("dfs_obj_get_info"),
+            calls
+        );
+        // Both tested lines offer it.
+        for line in [sys::Line::V26, sys::Line::V28] {
+            mem.set_line(line);
+            rw.set_len(8).unwrap();
+            assert!(matches!(rw.set_len(1), Err(Error::Unsupported { .. })));
+        }
+        assert_eq!(rw.size().unwrap(), 8);
+        // The rule itself.
+        for (size, chunk, refused) in [
+            (0, 4, false),
+            (1, 4, true),
+            (2, 4, false),
+            (4, 4, false),
+            (5, 4, true),
+            (9, 4, true),
+            (0, 1, false),
+            (1, 1, true),
+            (3, 1, true),
+            (1, 1 << 20, true),
+            ((1 << 20) + 1, 1 << 20, true),
+            (1 << 20, 1 << 20, false),
+            (u64::MAX, 4, false),
+            (u64::MAX, 2, true),
+        ] {
+            assert_eq!(
+                one_past_chunk_start(size, chunk),
+                refused,
+                "{size} with chunks of {chunk}"
+            );
+        }
+        // After a close of the mount.
+        dfs.close(std::time::Duration::from_secs(1)).unwrap();
+        assert!(matches!(rw.set_len(4), Err(Error::Closed)));
     }
 }
 

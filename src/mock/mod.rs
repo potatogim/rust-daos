@@ -3495,4 +3495,64 @@ unsafe impl Raw for MemDfs {
         };
         Some(run())
     }
+
+    unsafe fn dfs_punch(
+        &self,
+        dfs: *mut dfs_t,
+        obj: *mut dfs_obj_t,
+        offset: u64,
+        len: u64,
+    ) -> Option<c_int> {
+        if self.gone("dfs_punch") {
+            return None;
+        }
+        let run = || {
+            if let Some(rc) = self.enter("dfs_punch") {
+                return rc;
+            }
+            if tri!(unsafe { self.mount_ro(dfs) }) {
+                return libc::EPERM;
+            }
+            let mut st = self.state.lock().unwrap();
+            let (o, e) = tri!(unsafe { Self::obj_node(&mut st, obj) });
+            if o.mode & sys::S_IFMT != sys::S_IFREG {
+                return libc::EINVAL;
+            }
+            if o.flags & libc::O_ACCMODE == libc::O_RDONLY {
+                return libc::EPERM;
+            }
+            let (Ok(start), size) = (usize::try_from(offset), e.data.len()) else {
+                return libc::EFBIG;
+            };
+            // libdaos does not return from a punch of zero bytes inside a
+            // file. This backend cannot hang; it fails the call, so a
+            // caller that issues it is noticed.
+            if len == 0 && start < size {
+                return libc::EIO;
+            }
+            // The three cases of libdfs, with a correct truncation.
+            if len == sys::DFS_MAX_FSIZE {
+                // To the end of the file: the size becomes the offset.
+                if start > MAX_FILE_SIZE {
+                    return libc::EFBIG;
+                }
+                e.data.resize(start, 0);
+            } else if size <= start {
+                // Nothing behind the end.
+            } else {
+                match offset
+                    .checked_add(len)
+                    .and_then(|hi| usize::try_from(hi).ok())
+                {
+                    // A hole inside the file.
+                    Some(hi) if hi < size => e.data[start..hi].fill(0),
+                    // The range covers the end: truncate to the offset.
+                    _ => e.data.truncate(start),
+                }
+            }
+            e.mtime = now_secs();
+            0
+        };
+        Some(run())
+    }
 }

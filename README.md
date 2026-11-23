@@ -26,8 +26,8 @@ Supported DAOS client libraries:
 
 | Line | DFS | Pool, container, object, KV, array, transaction |
 |---|---|---|
-| 2.8.x | Tested: full integration suite against a DAOS 2.8.1 system. | Tested on DAOS 2.8.1 (two engines) with non-redundant classes and with `RP_2G1`/`RP_2GX` in a container with redundancy factor 1 at rank level. |
-| 2.6.4 | Tested: full integration suite against a DAOS 2.6.4 system (2.6.4 client and server). | Tested on DAOS 2.6.4 (one engine) with non-redundant object classes. |
+| 2.8.x | Tested: full integration suite against a DAOS 2.8.1 system. | Tested on DAOS 2.8.1 (five engines in three fault domains) with non-redundant, replicated (`RP_2*`, `RP_3*`) and erasure-code (`EC_2P1G1`, `EC_4P1G1`) classes, with redundancy factor 1 at rank level and 2 at node level. |
+| 2.6.4 | Tested: full integration suite against a DAOS 2.6.4 system (2.6.4 client and server). | Tested on DAOS 2.6.4 (five engines in three fault domains) with the same classes and redundancy factors. |
 | 2.6.0 to 2.6.3 | Loading verified with the 2.6.0 client (all symbols resolve, `daos_init` reached; no `daos_reinit` before 2.6.4); layout verified by the ABI probe against the 2.6.0 headers; I/O not run. | Declarations and prototypes verified by the ABI probe and the header check against the 2.6.0 headers; not run. |
 
 Tested: the DFS calls added after 0.1, by library line. The crate tells the
@@ -39,12 +39,15 @@ told apart.
 |---|---|---|---|
 | Consistency modes, `rename`, `rename_dir`, `file_type`, `read_dir_plus`, `layout`, `attributes`, `write_with` | Run against DAOS 2.8.1 (three and five engines). | Run against DAOS 2.6.4 (five engines). | Offered; not run. |
 | `create_dir_with`, `set_dir_defaults`, `ContainerCreate::hints` | Run against DAOS 2.8.1; an erasure-code class is accepted as the default of a directory. | Run against DAOS 2.6.4; an erasure-code default is refused. | Refused with `Unsupported`. |
+| `File::set_len`, `File::punch` | Run against DAOS 2.8.1. Sizes one byte past the start of a chunk are refused on every line. | Run against DAOS 2.6.4, with the same refusal. | Refused with `Unsupported`. |
 
-Three-way replication (`RP_3*`), erasure-code (`EC_*`) object classes and
-redundancy at node level are offered and untested: they need at least three
-engines, and the test systems have one (2.6.4) and two (2.8.1). The cases
-that need several engines are in the suite and run only with `--ignored`
-(see `tests/README.md`).
+Replication (`RP_2*`, `RP_3*`), the erasure-code classes `EC_2P1G1` and
+`EC_4P1G1`, and redundancy at rank and at node level were run on DAOS 2.6.4
+and 2.8.1 systems with five engines in three fault domains. The cases that
+need several engines are in the suite and run only with `--ignored` (see
+`tests/README.md`); the CI system has one engine and does not run them.
+Other erasure-code classes, and a rebuild after the loss of an engine, are
+untested.
 
 Differences seen between the 2.6.4 and 2.8.1 runs, none of which needed a
 change in the crate: `LibraryInfo::has_connect_snap` is false on 2.6;
@@ -145,6 +148,7 @@ cargo run --example kv -- tank objects
 | `ConnectOptions::consistency`, `Dfs::requested_consistency`, `effective_consistency` | Ask for a consistency mode and read the one in effect (see "Consistency"). |
 | `Dfs::open`, `create`, `open_with(&OpenOptions)` | Open files. |
 | `File::read_at`, `read_exact_at`, `write_all_at`, `size`, `metadata` | Positional I/O on `&self`. |
+| `File::set_len`, `punch` | Resize a file, punch a byte range (see "Resizing"). |
 | `Dfs::writer` / `Writer` | Sequential writer, implements `std::io::Write`. |
 | `Dfs::read`, `read_range_into`, `write`, `write_with(&CreateLayout)` | Whole-object helpers. |
 | `Dfs::metadata`, `try_metadata`, `exists` | `stat`. |
@@ -347,6 +351,36 @@ the consistency mode it was created with, and its creation hints. DAOS 2.6
 returns `ObjectClass::UNKNOWN` for a class that was not set; 2.8 fills an
 unset directory or file class with the class the container would choose,
 without regard to the hints. What an entry really got is in its `layout()`.
+
+### Resizing
+
+`File::set_len(size)` sets the size of an open file: a smaller size drops
+the bytes behind it, a larger one extends the file with bytes that read as
+zeros. `File::punch(offset, len)` removes a byte range:
+
+| Range | Result |
+|---|---|
+| Inside the file | A hole that reads as zeros; the size stays. |
+| Reaches or passes the end | The file is truncated to `offset`. |
+| Starts at or after the end | Nothing. |
+| Empty (`len == 0`) | Nothing, and nothing is sent to libdfs. |
+| `len == u64::MAX` | `InvalidArgument`: libdfs reads that length as "set the size"; use `set_len`. |
+
+Refused sizes. libdaos before 2.8.1 (2.6.4, 2.6.5 and 2.8.0) does not
+truncate correctly to a size that is one byte past the start of a chunk
+(`1`, and `k * chunk_size + 1`): it keeps the rest of that chunk and writes
+a zero over the byte that was to stay. No function or version number tells
+a corrected library from the others, so `set_len` refuses these sizes with
+`Unsupported` on every library, and `punch` refuses a non-empty range whose
+`offset` is such a size, because libdfs decides inside the call whether the
+range truncates. Every other size, and size 0, is offered. The chunk size
+of a file is in its `layout()`; with the default of 1 MiB the refused sizes
+are 1, 1048577, 2097153 and so on. `Array::set_size` passes its size to the
+same libdaos function and is not guarded yet: avoid `k * chunk_size + 1`
+cells there on those releases.
+
+An empty range is not sent because libdaos 2.8.1 does not return from a
+punch of zero bytes inside a file.
 
 ### Moving entries
 
@@ -976,12 +1010,12 @@ tools/abi-probe/run.sh ~/src/daos v2.6.4 v2.8.1      # sizes, offsets, constants
 v0.1 covers DFS files and directories and the DAOS pool, container, object,
 key-value, array and transaction APIs, with blocking calls. Not covered:
 event queues and asynchronous I/O; unified namespace paths; ACLs,
-ownership, xattrs, symlink creation, moves of symbolic links and punch in
-DFS; pool creation and other management calls; handle sharing between
+ownership, xattrs, symlink creation and moves of symbolic links in DFS;
+pool creation and other management calls; handle sharing between
 processes; non-Linux platforms at run time; the items under "Known
 limitations".
 
-Roadmap: `set_len`, vectored I/O and directory handles; extent maps and key enumeration of erasure-code objects; container
+Roadmap: vectored I/O and directory handles; extent maps and key enumeration of erasure-code objects; container
 and pool attributes; symlinks and xattrs; unified namespace paths; an
 event-queue layer for asynchronous calls; fork support that reconnects in the
 child; several systems per process.

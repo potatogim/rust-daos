@@ -466,11 +466,23 @@ impl Line {
     pub(crate) fn offers_dir_options(self) -> bool {
         Self::DIR_OPTIONS_ON.contains(&self)
     }
+
+    /// The lines on which a file can be resized and a byte range of it
+    /// punched: the lines whose real-DAOS cases were run.
+    const RANGES_ON: &'static [Line] = &[Line::V26, Line::V28];
+
+    /// True when [`Line::RANGES_ON`] has this line.
+    pub(crate) fn offers_ranges(self) -> bool {
+        Self::RANGES_ON.contains(&self)
+    }
 }
 
 /// `DFS_BALANCED` (`daos_fs.h`): mount flag and container mode in which
 /// DFS runs its multi-step updates in a distributed transaction.
 pub(crate) const DFS_BALANCED: c_int = 4;
+/// `DFS_MAX_FSIZE` (`daos_fs.h`): as the length of `dfs_punch`, "to the end
+/// of the file", which makes the call set the file size.
+pub(crate) const DFS_MAX_FSIZE: u64 = u64::MAX;
 /// `DFS_MAX_NAME` (`daos_fs.h`).
 pub(crate) const DFS_MAX_NAME: usize = 255;
 /// `DFS_MAX_PATH` (`daos_fs.h`).
@@ -905,6 +917,7 @@ mod tests {
         v.push(format!("const DAOS_TF_RDONLY {}", DAOS_TF_RDONLY));
         v.push(format!("const DAOS_TF_ZERO_COPY {}", DAOS_TF_ZERO_COPY));
         v.push(format!("const DFS_BALANCED {}", DFS_BALANCED));
+        v.push(format!("const DFS_MAX_FSIZE {}", DFS_MAX_FSIZE as i64));
         // Object types, compiled-in class ids, class hints and object id
         // vectors of crate::obj.
         v.extend(crate::obj::probe_lines());

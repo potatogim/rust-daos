@@ -1317,6 +1317,109 @@ fn directory_defaults_on_a_warm_directory() {
     finish(dfs, &base);
 }
 
+/// Size and content of an open file, through its handle and through a new
+/// open.
+fn file_content(dfs: &Dfs, f: &daos::File) -> Vec<u8> {
+    let size = f.size().unwrap() as usize;
+    let mut through_handle = vec![0u8; size];
+    f.read_exact_at(&mut through_handle, 0).unwrap();
+    let reopened = dfs.read(f.path()).unwrap();
+    assert!(through_handle == reopened, "handle and new open differ");
+    assert_eq!(dfs.metadata(f.path()).unwrap().len(), size as u64);
+    reopened
+}
+
+/// Resizes and punches on a file with chunks of 4 bytes and on one with
+/// the chunk size of the container.
+fn file_resize_and_punch() {
+    let (_e, dfs, base) = setup();
+    let open_new = |name: &str, chunk: u64, data: &[u8]| {
+        let f = dfs
+            .open_with(
+                &format!("{base}/{name}"),
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .chunk_size(chunk),
+            )
+            .unwrap();
+        f.write_all_at(data, 0).unwrap();
+        f
+    };
+    let f = open_new("four", 4, b"ABCDEFGH");
+    assert_eq!(f.layout().unwrap().chunk_size, 4);
+    f.set_len(2).unwrap();
+    assert_eq!(file_content(&dfs, &f), b"AB");
+    f.set_len(6).unwrap();
+    assert_eq!(file_content(&dfs, &f), b"AB\0\0\0\0");
+    // Written again, so that both punches have data to remove.
+    f.write_all_at(b"ABCDEFGH", 0).unwrap();
+    assert_eq!(file_content(&dfs, &f), b"ABCDEFGH");
+    f.punch(2, 2).unwrap();
+    assert_eq!(file_content(&dfs, &f), b"AB\0\0EFGH");
+    f.punch(6, 10).unwrap();
+    assert_eq!(file_content(&dfs, &f), b"AB\0\0EF");
+    // At the end, and empty ranges (which the crate does not send:
+    // libdaos does not return from a punch of zero bytes inside a file):
+    // nothing changes.
+    f.punch(6, 1).unwrap();
+    f.punch(3, 0).unwrap();
+    f.punch(5, 0).unwrap();
+    assert_eq!(file_content(&dfs, &f), b"AB\0\0EF");
+    f.punch(2, u64::MAX - 1).unwrap();
+    assert_eq!(file_content(&dfs, &f), b"AB");
+    f.set_len(0).unwrap();
+    assert_eq!(file_content(&dfs, &f), b"");
+    f.set_len(4).unwrap();
+    assert_eq!(file_content(&dfs, &f), b"\0\0\0\0");
+    f.close().unwrap();
+
+    // The chunk size of the container, across a chunk border.
+    let data = pattern(3 << 20, 4);
+    let big = open_new("default", 0, &data);
+    let chunk = big.layout().unwrap().chunk_size;
+    println!("chunk size of the container: {chunk}");
+    big.set_len(2 * chunk + 2).unwrap();
+    let kept = file_content(&dfs, &big);
+    assert!(kept == data[..(2 * chunk + 2) as usize]);
+    big.set_len(chunk + 2).unwrap();
+    assert!(file_content(&dfs, &big) == data[..(chunk + 2) as usize]);
+    // A hole over a chunk border, then growth: both read as zeros.
+    big.punch(chunk - 3, 5).unwrap();
+    big.set_len(chunk + 10).unwrap();
+    let mut expected = data[..(chunk + 2) as usize].to_vec();
+    expected[(chunk - 3) as usize..(chunk + 2) as usize].fill(0);
+    expected.resize((chunk + 10) as usize, 0);
+    assert!(file_content(&dfs, &big) == expected);
+    big.close().unwrap();
+
+    // Sizes one byte past the start of a chunk are refused, and nothing
+    // is sent.
+    let abc = open_new("abc", 0, b"ABC");
+    let unsupported = |r: Result<(), Error>| matches!(r, Err(Error::Unsupported { .. }));
+    assert!(unsupported(abc.set_len(1)));
+    assert!(unsupported(abc.punch(1, 2)));
+    assert!(unsupported(abc.set_len(chunk + 1)));
+    assert!(matches!(
+        abc.punch(0, u64::MAX),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(file_content(&dfs, &abc), b"ABC");
+    abc.close().unwrap();
+    // A file opened read-only.
+    let ro = dfs.open(&format!("{base}/abc")).unwrap();
+    for r in [ro.set_len(2), ro.punch(0, 2)] {
+        let e = r.unwrap_err();
+        println!("on a file opened read-only: {e}");
+        assert_eq!(e.raw_os_error(), Some(libc::EPERM), "{e}");
+        assert!(e.is_permission_denied());
+    }
+    assert_eq!(dfs.read(&format!("{base}/abc")).unwrap(), b"ABC");
+    ro.close().unwrap();
+    finish(dfs, &base);
+}
+
 /// A link to the directory above. The native lookup cannot end on it; the
 /// calls that resolve their path in the crate follow it, and the container
 /// closes afterwards.
@@ -1702,6 +1805,7 @@ fn main() {
             "links_to_the_parent_leave_no_handle_open",
             links_to_the_parent_leave_no_handle_open,
         ),
+        case("file_resize_and_punch", file_resize_and_punch),
         case(
             "directory_defaults_on_a_warm_directory",
             directory_defaults_on_a_warm_directory,

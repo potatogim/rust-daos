@@ -5,7 +5,8 @@
 #                                      unit tests
 #   ci/daos/test.sh fork               run the fork detection unit tests
 #   ci/daos/test.sh real_daos          run one suite
-#   ci/daos/test.sh real_daos_obj
+#   ci/daos/test.sh real_daos_obj      ... and compare the exported symbols
+#                                      with the list recorded for the release
 #   ci/daos/test.sh                    all of the above
 
 set -euo pipefail
@@ -31,6 +32,10 @@ export D_LOG_FILE=/var/log/daos/client.log
 export D_LOG_MASK=${D_LOG_MASK:-ERR}
 # The fork detection must use the page the kernel clears in children.
 export RUST_DAOS_REQUIRE_WIPE=1
+# Print what each case printed, also when it passes: some cases record what
+# this release does (the bytes after a resize, what a reader of a replaced
+# file gets), and the job log is where that is kept.
+export RUST_DAOS_SHOW_OUTPUT=1
 
 # The image is rebuilt only when its Dockerfile changes, so its stable
 # toolchain can be months old; the other CI jobs use the current stable.
@@ -39,7 +44,30 @@ build() {
     cargo test --no-run --lib --test real_daos --test real_daos_obj
 }
 fork() { cargo test --lib fork::tests::; }
-suite() { cargo test --test "$1"; }
+suite() {
+    if [ "$1" != real_daos_obj ]; then
+        cargo test --test "$1"
+        return
+    fi
+    # The symbols this library exports, against the list recorded for the
+    # release (abi/symbols-installed-<version>[-<package release>].txt).
+    local seen=/build/symbols-seen.txt recorded f
+    rm -f "$seen"
+    RUST_DAOS_SYMBOLS_OUT=$seen cargo test --test "$1"
+    recorded=
+    for f in abi/symbols-installed-"$DAOS_VERSION".txt abi/symbols-installed-"$DAOS_VERSION"-*.txt; do
+        if [ -f "$f" ]; then
+            recorded=$f
+            break
+        fi
+    done
+    if [ -z "$recorded" ]; then
+        echo "no abi/symbols-installed file for DAOS $DAOS_VERSION" >&2
+        exit 1
+    fi
+    diff -u "$recorded" "$seen"
+    echo "symbols of DAOS $DAOS_VERSION match $recorded"
+}
 
 case ${1:-all} in
 build) build ;;

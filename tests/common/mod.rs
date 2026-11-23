@@ -852,6 +852,18 @@ impl MockCtl {
         unsafe { f(libc::c_int::from(on)) }
     }
 
+    /// The arguments of the last `dfs_punch` the mock saw:
+    /// `<path>|<offset>|<len>`.
+    pub fn last_punch(&self) -> String {
+        let f: unsafe extern "C" fn(*mut libc::c_char, libc::size_t) -> libc::size_t =
+            self.sym("mock_last_punch");
+        let mut buf = vec![0u8; 1 << 13];
+        // SAFETY: buffer of the given length.
+        let n = unsafe { f(buf.as_mut_ptr().cast(), buf.len()) };
+        buf.truncate(n);
+        String::from_utf8(buf).unwrap()
+    }
+
     /// The arguments of the last `dfs_move` the mock saw:
     /// `<parent path>|<name>|<new parent path>|<new name>|<oid is NULL>`.
     pub fn last_move(&self) -> String {

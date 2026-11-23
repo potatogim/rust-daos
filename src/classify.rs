@@ -887,6 +887,7 @@ mod tests {
         ("dfs_obj_set_oclass", ErrorScope::Entry),
         ("dfs_open", ErrorScope::Entry),
         ("dfs_ostat", ErrorScope::Entry),
+        ("dfs_punch", ErrorScope::Entry),
         ("dfs_query", ErrorScope::Mount),
         ("dfs_read", ErrorScope::Entry),
         ("dfs_readdirplus", ErrorScope::Entry),

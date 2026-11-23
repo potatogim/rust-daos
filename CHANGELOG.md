@@ -126,6 +126,10 @@ minor-version change and are listed here.
   class and chunk size of new entries of a directory, and
   `cont::ContainerCreate::hints` for creation hints. They need DAOS 2.6.4
   or newer; an erasure-code class as a directory default needs 2.8.
+- `File::set_len(size)` and `File::punch(offset, len)` (`dfs_punch`): a
+  hole inside the file reads as zeros, a range that reaches the end
+  truncates, an empty range does nothing and makes no call, and a length of
+  `u64::MAX` is `InvalidArgument`. They need DAOS 2.6.4 or newer.
 - Class geometry without the library: `ObjectClass::redundancy()` returns a
   `ClassRedundancy` (`None`, `Replicated { copies }`, `ErasureCode { data,
   parity }`), `ObjectId::geometry()` a `Geometry` with the group count
@@ -199,6 +203,13 @@ minor-version change and are listed here.
 - The defaults of the container root cannot be changed after the container
   was created (`set_dir_defaults` returns `Unsupported`), and no directory
   object is made with an erasure-code class.
+- `File::set_len` to a size that is one byte past the start of a chunk
+  (`1`, `k * chunk_size + 1`), and `File::punch` of a non-empty range that
+  starts at such an offset, return `Unsupported` on every library: libdaos
+  before 2.8.1 keeps the rest of that chunk and zeroes the byte that was to
+  stay, and the crate cannot tell a corrected library from the others.
+  `Array::set_size` to `k * chunk_size + 1` cells is wrong in the same way
+  on libdaos before 2.8.1 and is not guarded.
 - `read_dir_plus` returns `Unsupported` for a directory whose own object
   class is an erasure-code class.
 - The MR cache state describes the request this process saw before its own
@@ -213,6 +224,9 @@ minor-version change and are listed here.
   its creation. `RUST_DAOS_NAMED_FIXTURES=1` keeps the suite to those
   containers in a pool that others use: nothing is removed by label prefix,
   and `container_lifecycle` makes no unlabelled container.
+- The seven `multi_engine_*` cases, `real_daos` and the other cases of
+  `real_daos_obj` passed on DAOS 2.6.4 and DAOS 2.8.1 systems with five
+  engines in three fault domains.
 
 ## [0.1.1] - 2026-11-20
 ### Fixed

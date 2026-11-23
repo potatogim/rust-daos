@@ -254,6 +254,7 @@ main(void)
 	CONST(DAOS_TF_RDONLY);
 	CONST(DAOS_TF_ZERO_COPY);
 	CONST(DFS_BALANCED);
+	CONST(DFS_MAX_FSIZE);
 
 	/* Object types and the compiled-in class ids (crate::obj). */
 	OBJ_TYPE(DAOS_OT_MULTI_HASHED);

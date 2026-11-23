@@ -413,6 +413,12 @@ impl Array {
 
     /// Set the size in cells (`daos_array_set_size`): shrinking punches,
     /// growing extends with a hole.
+    ///
+    /// On libdaos before 2.8.1 (2.6.4, 2.6.5 and 2.8.0) a size that is one
+    /// cell past the start of a chunk (`k * chunk_size + 1` cells, also 1)
+    /// is not set correctly: the rest of that chunk stays and the cell that
+    /// was to be kept reads as zero. Shrink to another size, or to 0, on
+    /// those libraries.
     pub fn set_size(&self, tx: Option<&Tx<'_>>, cells: u64) -> Result<()> {
         let inner = &self.inner;
         // SAFETY: live handle; ev NULL.

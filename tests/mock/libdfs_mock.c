@@ -1022,6 +1022,74 @@ dfs_obj_set_chunk_size(dfs_t *dfs, dfs_obj_t *obj, int flags, uint64_t csize)
 	return rc;
 }
 
+/* The arguments of the last dfs_punch, for mock_last_punch. */
+static char last_punch[4096 + 128];
+
+/* "<path>|<offset>|<len>" of the last dfs_punch call. */
+size_t
+mock_last_punch(char *buf, size_t len)
+{
+	size_t n;
+
+	pthread_mutex_lock(&lock);
+	n = strlen(last_punch);
+	if (n >= len)
+		n = len ? len - 1 : 0;
+	if (len) {
+		memcpy(buf, last_punch, n);
+		buf[n] = 0;
+	}
+	pthread_mutex_unlock(&lock);
+	return n;
+}
+
+/*
+ * As libdfs: a length of all ones sets the size; a range that covers the
+ * end truncates to the offset; a range inside the file is zeroed.
+ */
+int
+dfs_punch(dfs_t *dfs, dfs_obj_t *obj, uint64_t offset, uint64_t len)
+{
+	int rc;
+
+	ENTER("dfs_punch");
+	EVENT();
+	if (!dfs)
+		return EINVAL;
+	if (dfs->ro)
+		return EPERM;
+	if (!obj || !S_ISREG(obj->mode))
+		return EINVAL;
+	if ((obj->flags & O_ACCMODE) == O_RDONLY)
+		return EPERM;
+	pthread_mutex_lock(&lock);
+	snprintf(last_punch, sizeof(last_punch), "%s|%llu|%llu", obj->path,
+		 (unsigned long long)offset, (unsigned long long)len);
+	struct entry *e = obj_entry(obj, &rc);
+	if (e) {
+		uint64_t hi = offset + len < offset ? UINT64_MAX : offset + len;
+
+		if (len == 0 && offset < e->size) {
+			/* libdaos never returns from this; fail it here. */
+			rc = EIO;
+		} else if (len == UINT64_MAX) {
+			if (offset > e->size) {
+				e->data = realloc(e->data, offset);
+				memset(e->data + e->size, 0, offset - e->size);
+			}
+			e->size = offset;
+		} else if (e->size <= offset) {
+			/* nothing behind the end */
+		} else if (e->size <= hi) {
+			e->size = offset;
+		} else {
+			memset(e->data + offset, 0, len);
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return rc;
+}
+
 #ifdef WITH_CONNECT_SNAP
 /* Present only so that the crate takes this library for DAOS 2.8. */
 int

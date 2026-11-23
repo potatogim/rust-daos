@@ -889,6 +889,29 @@ fn structures_cross_the_library_as_c_lays_them_out() {
     dfs.rename("/lay/second", "/lay/third/renamed").unwrap();
     assert_eq!(ctl.last_move(), "/lay|second|/lay/third|renamed|1");
 
+    // The arguments of dfs_punch: offset before length, and the length
+    // that stands for "to the end".
+    let ranged = dfs
+        .open_with("/lay/f", OpenOptions::new().read(true).write(true))
+        .unwrap();
+    ranged.punch(100, 28).unwrap();
+    assert_eq!(ctl.last_punch(), "/lay/f|100|28");
+    let mut buf = [1u8; 200];
+    ranged.read_exact_at(&mut buf, 0).unwrap();
+    assert!(buf[..100].iter().chain(&buf[128..]).all(|b| *b == 7));
+    assert!(buf[100..128].iter().all(|b| *b == 0));
+    ranged.set_len(600).unwrap();
+    assert_eq!(ctl.last_punch(), "/lay/f|600|18446744073709551615");
+    assert_eq!(ranged.size().unwrap(), 600);
+    // One byte past the start of a chunk (4096 here) is refused before
+    // the call.
+    assert!(matches!(
+        ranged.set_len(4097),
+        Err(Error::Unsupported { .. })
+    ));
+    assert_eq!(ctl.last_punch(), "/lay/f|600|18446744073709551615");
+    ranged.close().unwrap();
+
     // The two setters of a directory, and what dfs_obj_get_info then says.
     let mut defaults = daos::DirDefaults::default();
     defaults.object_class = Some(ObjectClass::RP_2G1);
@@ -964,6 +987,10 @@ fn helper_line_marker() {
     let mut plain = DirDefaults::default();
     plain.chunk_size = Some(4096);
     let unsupported = |r: Result<(), Error>| matches!(r, Err(Error::Unsupported { .. }));
+    dfs.write("/resized", b"ABCDEFGH").unwrap();
+    let resized = dfs
+        .open_with("/resized", OpenOptions::new().read(true).write(true))
+        .unwrap();
     match line.as_str() {
         // DAOS 2.6.4 would pass an erasure-code default on to
         // sub-directories.
@@ -972,18 +999,27 @@ fn helper_line_marker() {
             assert_eq!(ctl.calls("dfs_obj_set_oclass"), 0);
             dfs.set_dir_defaults("/d", &plain).unwrap();
             dfs.create_dir_with("/c", ObjectClass::RP_2G1).unwrap();
+            resized.set_len(2).unwrap();
+            resized.punch(0, 1).unwrap();
+            assert_eq!(ctl.calls("dfs_punch"), 2);
         }
         "v28" => {
             dfs.set_dir_defaults("/d", &ec).unwrap();
             assert_eq!(ctl.calls("dfs_obj_set_oclass"), 1);
             dfs.set_dir_defaults("/d", &plain).unwrap();
             dfs.create_dir_with("/c", ObjectClass::RP_2G1).unwrap();
+            resized.set_len(2).unwrap();
+            resized.punch(0, 1).unwrap();
+            assert_eq!(ctl.calls("dfs_punch"), 2);
         }
         // An older library: none of these is offered.
         _ => {
             assert!(unsupported(dfs.set_dir_defaults("/d", &ec)));
             assert!(unsupported(dfs.set_dir_defaults("/d", &plain)));
             assert!(unsupported(dfs.create_dir_with("/c", ObjectClass::RP_2G1)));
+            assert!(unsupported(resized.set_len(2)));
+            assert!(unsupported(resized.punch(0, 1)));
+            assert_eq!(ctl.calls("dfs_punch"), 0);
             assert_eq!(ctl.calls("dfs_obj_set_oclass"), 0);
             assert_eq!(ctl.calls("dfs_obj_set_chunk_size"), 0);
             assert_eq!(ctl.calls("dfs_mkdir"), 1);
@@ -997,6 +1033,7 @@ fn helper_line_marker() {
     assert!(unsupported(
         dfs.create_dir_with("/e", ObjectClass::EC_2P1G1)
     ));
+    resized.close().unwrap();
     dfs.close(T).unwrap();
 }
 

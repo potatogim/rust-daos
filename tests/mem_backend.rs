@@ -1424,3 +1424,116 @@ fn inherited_unusable_class_keeps_the_existing_file() {
     assert_eq!(dfs.read("/d/keep").unwrap(), b"new");
     assert_eq!(dfs.layout("/d/keep").unwrap(), before);
 }
+
+/// A file with chunk size `chunk` and content `data`, open read-write.
+fn chunked_file(dfs: &Dfs, path: &str, chunk: u64, data: &[u8]) -> daos::File {
+    let f = dfs
+        .open_with(
+            path,
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .chunk_size(chunk),
+        )
+        .unwrap();
+    f.write_all_at(data, 0).unwrap();
+    f
+}
+
+/// Size and content through the open handle and through a new open.
+fn content(dfs: &Dfs, f: &daos::File) -> Vec<u8> {
+    let size = f.size().unwrap() as usize;
+    let mut through_handle = vec![0u8; size];
+    f.read_exact_at(&mut through_handle, 0).unwrap();
+    let reopened = dfs.read(f.path()).unwrap();
+    assert_eq!(through_handle, reopened);
+    assert_eq!(dfs.metadata(f.path()).unwrap().len(), size as u64);
+    reopened
+}
+
+#[test]
+fn set_len_and_punch_results() {
+    let (m, dfs) = mount();
+    let f = chunked_file(&dfs, "/f", 4, b"ABCDEFGH");
+    assert_eq!(f.layout().unwrap().chunk_size, 4);
+    // Shrink, then extend: the new part reads as zeros.
+    f.set_len(2).unwrap();
+    assert_eq!(content(&dfs, &f), b"AB");
+    f.set_len(6).unwrap();
+    assert_eq!(content(&dfs, &f), b"AB\0\0\0\0");
+    // Written again, so that the two punches below have data to remove.
+    f.write_all_at(b"ABCDEFGH", 0).unwrap();
+    assert_eq!(content(&dfs, &f), b"ABCDEFGH");
+    // A hole inside the file keeps the size.
+    f.punch(2, 2).unwrap();
+    assert_eq!(content(&dfs, &f), b"AB\0\0EFGH");
+    // A range that passes the end truncates to its offset.
+    f.punch(6, 10).unwrap();
+    assert_eq!(content(&dfs, &f), b"AB\0\0EF");
+    // At the end and behind it: nothing changes.
+    let calls = m.calls("dfs_punch");
+    f.punch(6, 1).unwrap();
+    f.punch(7, 100).unwrap();
+    assert_eq!(m.calls("dfs_punch"), calls + 2);
+    // Empty ranges (also at an offset the size rule would refuse for a
+    // range with bytes in it) change nothing and are not sent to DFS.
+    f.punch(3, 0).unwrap();
+    f.punch(5, 0).unwrap();
+    f.punch(6, 0).unwrap();
+    assert_eq!(m.calls("dfs_punch"), calls + 2);
+    assert_eq!(content(&dfs, &f), b"AB\0\0EF");
+    // The largest length that is not the reserved one.
+    f.punch(2, u64::MAX - 1).unwrap();
+    assert_eq!(content(&dfs, &f), b"AB");
+    f.set_len(0).unwrap();
+    assert_eq!(content(&dfs, &f), b"");
+    f.set_len(4).unwrap();
+    assert_eq!(content(&dfs, &f), b"\0\0\0\0");
+    // A range that ends exactly at the end truncates as well.
+    f.write_all_at(b"ABCDEFGH", 0).unwrap();
+    f.punch(4, 4).unwrap();
+    assert_eq!(content(&dfs, &f), b"ABCD");
+    f.close().unwrap();
+}
+
+#[test]
+fn sizes_one_past_a_chunk_start_are_refused() {
+    let (m, dfs) = mount();
+    let unsupported = |r: Result<(), Error>| {
+        assert!(matches!(r, Err(Error::Unsupported { .. })), "{r:?}");
+    };
+    // The default chunk size: only size 1 is one past a chunk start here.
+    let abc = chunked_file(&dfs, "/abc", 0, b"ABC");
+    unsupported(abc.set_len(1));
+    unsupported(abc.punch(1, 2));
+    unsupported(abc.punch(1, 1));
+    unsupported(abc.set_len((1 << 20) + 1));
+    // Chunk size 4: 1, 5, 9, ...
+    let four = chunked_file(&dfs, "/four", 4, b"ABC");
+    unsupported(four.set_len(1));
+    unsupported(four.set_len(5));
+    unsupported(four.punch(5, 1));
+    unsupported(four.punch(9, 100));
+    // Chunk size 1: every byte starts a chunk, so every size but 0 is one
+    // past a chunk start.
+    let one = chunked_file(&dfs, "/one", 1, b"ABC");
+    unsupported(one.set_len(3));
+    unsupported(one.set_len(2));
+    unsupported(one.punch(2, 1));
+    assert_eq!(m.calls("dfs_punch"), 0);
+    for f in [&abc, &four, &one] {
+        assert_eq!(content(&dfs, f), b"ABC");
+    }
+    // What is not in that class goes through.
+    four.set_len(4).unwrap();
+    four.set_len(6).unwrap();
+    four.set_len(3).unwrap();
+    one.set_len(0).unwrap();
+    one.punch(1, 0).unwrap();
+    abc.set_len(2).unwrap();
+    assert_eq!(m.calls("dfs_punch"), 5);
+    assert_eq!(content(&dfs, &four), b"ABC");
+    assert_eq!(content(&dfs, &one), b"");
+    assert_eq!(content(&dfs, &abc), b"AB");
+}
