@@ -377,6 +377,13 @@ fn balanced_container_mounts() {
     );
     auto.write("/dir/f", b"balanced").unwrap();
     assert_eq!(explicit.read("/dir/f").unwrap(), b"balanced");
+    // The default request replaces a file there, in a transaction.
+    auto.write("/dir/g", b"replacement").unwrap();
+    auto.rename("/dir/g", "/dir/f").unwrap();
+    assert_eq!(explicit.read("/dir/f").unwrap(), b"replacement");
+    assert!(!auto.exists("/dir/g").unwrap());
+    auto.rename_dir("/dir", "/moved").unwrap();
+    assert_eq!(explicit.read("/moved/f").unwrap(), b"replacement");
     explicit.close(T).unwrap();
     auto.close(T).unwrap();
     c.close(T).unwrap();

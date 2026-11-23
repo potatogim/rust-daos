@@ -141,6 +141,17 @@ filesystem copy`, which stores link values as they are. It needs the `daos`
 tool like the case above. The in-memory backend makes links through its
 `dfs_open`, which the unit tests call directly.
 
+## Moves
+
+`rename_files_and_directories` (`real_daos`) moves files and directories on
+a mount without a distributed transaction and on one that asks for it, and
+prints what the system does where the documentation states a fact about
+libdfs: what a reader opened on a replaced destination reads (nothing), what
+`File::metadata()` returns through a handle opened before a move (`ENOENT`),
+and whether a mount without a transaction can remove an entry that a replace
+left (DAOS 2.8.1: `ENOENT`; the case then removes it through the other
+mount). `links_types_and_layout` adds moves through symbolic links.
+
 ## A pool shared with others
 
 With `RUST_DAOS_NAMED_FIXTURES=1`, `real_daos_obj` touches only containers

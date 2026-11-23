@@ -734,6 +734,49 @@ fn mount_modes_through_the_library() {
     assert_eq!(ctl.live_conts(), 0);
 }
 
+/// Moves reach `dfs_move` once, with the handles and names of the two
+/// parents in the order of the C prototype.
+fn moves_through_the_library() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let plain = Dfs::connect("pool", "cont").unwrap();
+    let options = ConnectOptions::new("pool", "cont").consistency(Consistency::Balanced);
+    let dtx = Dfs::connect_with(&options).unwrap();
+    plain.write("/from/dir/a", b"moved").unwrap();
+    plain.create_dir("/to").unwrap();
+    plain.rename("/from/dir/a", "/to/b").unwrap();
+    assert_eq!(ctl.last_move(), "/from/dir|a|/to|b|1");
+    assert_eq!(plain.read("/to/b").unwrap(), b"moved");
+    assert!(!plain.exists("/from/dir/a").unwrap());
+    assert_eq!(ctl.calls("dfs_move"), 1);
+    // The same entry and a refused replace make no call.
+    plain.rename("/to/b", "/to/b").unwrap();
+    plain.write("/to/c", b"kept").unwrap();
+    assert!(matches!(
+        plain.rename("/to/b", "/to/c"),
+        Err(Error::Unsupported { .. })
+    ));
+    assert!(matches!(
+        plain.rename_dir("/from", "/gone"),
+        Err(Error::Unsupported { .. })
+    ));
+    assert_eq!(ctl.calls("dfs_move"), 1);
+    // With a transaction: a replace and a directory move.
+    dtx.rename("/to/b", "/to/c").unwrap();
+    assert_eq!(ctl.last_move(), "/to|b|/to|c|1");
+    assert_eq!(dtx.read("/to/c").unwrap(), b"moved");
+    dtx.write("/from/dir/deep", b"below").unwrap();
+    dtx.rename_dir("/from", "/to/sub").unwrap();
+    assert_eq!(ctl.last_move(), "/|from|/to|sub|1");
+    assert_eq!(dtx.read("/to/sub/dir/deep").unwrap(), b"below");
+    assert_eq!(ctl.calls("dfs_move"), 3);
+    // Every handle of the walks was released: only cached directories of
+    // the two mounts remain, and they go with the mounts.
+    plain.close(T).unwrap();
+    dtx.close(T).unwrap();
+    assert_eq!(ctl.live_objects(), 0);
+}
+
 fn registry_rules() {
     init_mock(MockVariant::Full);
     let ctl = MockCtl::open(MockVariant::Full);
@@ -1931,6 +1974,11 @@ fn main() {
         Case {
             name: "mount_modes_through_the_library",
             run: mount_modes_through_the_library,
+            env: &[("DFS_USE_DTX", None)],
+        },
+        Case {
+            name: "moves_through_the_library",
+            run: moves_through_the_library,
             env: &[("DFS_USE_DTX", None)],
         },
         case("registry_rules", registry_rules),

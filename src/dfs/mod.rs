@@ -19,6 +19,8 @@
 mod dir;
 mod file;
 mod metadata;
+mod rename;
+mod walk;
 mod writer;
 
 pub use dir::{DirEntry, ReadDir};
@@ -101,8 +103,10 @@ pub struct ConnectOptions {
     ///
     /// Cached handles are checked with one `dfs_ostat` before creates and
     /// listings, so a directory removed and recreated elsewhere is noticed. A
-    /// rename of an ancestor by another writer is not noticed; use 0 when
-    /// other writers rename directories this process uses.
+    /// directory move through any mount of this process
+    /// ([`Dfs::rename_dir`]) empties the caches of all of them. A move of an
+    /// ancestor by another process is not noticed; use 0 when other
+    /// processes move directories this process uses.
     pub dir_cache_capacity: usize,
     /// Consistency mode asked of libdfs; default [`Consistency::Auto`].
     pub consistency: Consistency,
@@ -420,6 +424,9 @@ pub(crate) struct Mount {
     next_slot: AtomicU64,
     dir_cache: Mutex<HashMap<String, Arc<DirHandle>>>,
     dir_cache_capacity: usize,
+    /// The value of the registry's `dir_epoch` this cache was last emptied
+    /// for. Read and written under the cache lock.
+    seen_epoch: AtomicU64,
     /// Where the mount stands: mounted, being unmounted, unmounted, or left
     /// mounted for good (see `crate::conn::state`). One atomic value,
     /// readable without a lock.
@@ -840,15 +847,30 @@ impl Mount {
 
     /// Directory handle for `dir` (normalised, not root): from the cache, or
     /// looked up and cached. Returns whether it came from the cache.
+    ///
+    /// A directory move anywhere on this backend raises the registry's
+    /// `dir_epoch`. A cache that was filled before that is emptied first,
+    /// and a handle whose lookup overlapped such a move is returned but not
+    /// cached: both could name a directory under a path it no longer has.
     fn dir_handle(&self, op: &Op<'_>, dir: &str) -> Result<(Arc<DirHandle>, bool)> {
+        let registry = self.backend.registry();
+        let epoch = registry.dir_epoch.load(Ordering::SeqCst);
         if self.dir_cache_capacity > 0 {
-            if let Some(h) = self
-                .dir_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(dir)
-            {
-                return Ok((h.clone(), true));
+            // The comparison, the new value and the emptying are one hold
+            // of the cache lock; the handles are dropped after it.
+            let (outdated, hit) = {
+                let mut cache = self.dir_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let outdated = if self.seen_epoch.load(Ordering::SeqCst) < epoch {
+                    self.seen_epoch.store(epoch, Ordering::SeqCst);
+                    std::mem::take(&mut *cache)
+                } else {
+                    HashMap::new()
+                };
+                (outdated, cache.get(dir).cloned())
+            };
+            drop(outdated);
+            if let Some(h) = hit {
+                return Ok((h, true));
             }
         }
         let h = self.lookup_dir(op, dir)?;
@@ -857,13 +879,18 @@ impl Mount {
             // lock is released: its drop may release its object.
             let (evicted, replaced) = {
                 let mut cache = self.dir_cache.lock().unwrap_or_else(|e| e.into_inner());
-                let evicted = if cache.len() >= self.dir_cache_capacity {
-                    std::mem::take(&mut *cache)
+                // Read again together with the insert.
+                if registry.dir_epoch.load(Ordering::SeqCst) != epoch {
+                    (HashMap::new(), None)
                 } else {
-                    HashMap::new()
-                };
-                let replaced = cache.insert(dir.to_string(), h.clone());
-                (evicted, replaced)
+                    let evicted = if cache.len() >= self.dir_cache_capacity {
+                        std::mem::take(&mut *cache)
+                    } else {
+                        HashMap::new()
+                    };
+                    let replaced = cache.insert(dir.to_string(), h.clone());
+                    (evicted, replaced)
+                }
             };
             drop(replaced);
             drop(evicted);
@@ -1046,7 +1073,7 @@ fn mount_raw(
 /// variable turns a flag off only when `strtoll(value, &end, 10)` reads the
 /// whole value, at least one digit, without a range error, and gives 0. An
 /// unset variable keeps `flag`.
-fn apply_bool_variable(flag: bool, value: Option<&[u8]>) -> bool {
+pub(crate) fn apply_bool_variable(flag: bool, value: Option<&[u8]>) -> bool {
     let Some(value) = value else {
         return flag;
     };
@@ -1347,6 +1374,7 @@ fn new_mount(
             next_slot: AtomicU64::new(1),
             dir_cache: Mutex::new(HashMap::new()),
             dir_cache_capacity,
+            seen_epoch: AtomicU64::new(cont.backend.registry().dir_epoch.load(Ordering::SeqCst)),
             state: AtomicU64::new(state::pack(state::MOUNTED, 0)),
             view: view.clone(),
             cont: Mutex::new(Some(cont.clone())),

@@ -986,3 +986,105 @@ fn init_state_is_untouched_by_mock_backends() {
         daos::InitState::NotInitialized
     ));
 }
+
+/// Two mounts of one in-memory container: the default one, which runs
+/// without a distributed transaction, and one that asks for it.
+fn mounts_with_and_without_dtx() -> (Arc<MemDfs>, Dfs, Dfs) {
+    use daos::{Consistency, EffectiveConsistency};
+    let mem = Arc::new(MemDfs::new());
+    let options = ConnectOptions::new("mock", "mock");
+    let plain = Dfs::connect_mock_with(mem.clone(), &options).unwrap();
+    let dtx =
+        Dfs::connect_mock_with(mem.clone(), &options.consistency(Consistency::Balanced)).unwrap();
+    assert_eq!(plain.effective_consistency(), EffectiveConsistency::NoDtx);
+    assert_eq!(dtx.effective_consistency(), EffectiveConsistency::Dtx);
+    (mem, plain, dtx)
+}
+
+#[test]
+fn rename_moves_and_replaces() {
+    let (mem, plain, dtx) = mounts_with_and_without_dtx();
+    // A file to a fresh name needs no transaction.
+    plain.write("/a/one", b"one").unwrap();
+    plain.rename("/a/one", "/a/uno").unwrap();
+    assert_eq!(plain.read("/a/uno").unwrap(), b"one");
+    assert!(!plain.exists("/a/one").unwrap());
+    // Across parents whose paths share a prefix.
+    plain.create_dir_all("/a/b").unwrap();
+    plain.create_dir("/ab").unwrap();
+    plain.rename("/a/uno", "/ab/uno").unwrap();
+    plain.rename("/ab/uno", "/a/b/uno").unwrap();
+    assert_eq!(names(&plain, "/a"), ["b"]);
+    assert_eq!(names(&plain, "/ab"), Vec::<String>::new());
+    assert_eq!(plain.read("/a/b/uno").unwrap(), b"one");
+    assert_eq!(mem.calls("dfs_move"), 3);
+
+    // A replace, with a reader on the destination and one on the source
+    // opened before it.
+    dtx.write("/src", b"new content").unwrap();
+    dtx.write("/dst", b"old").unwrap();
+    let on_dst = dtx.open("/dst").unwrap();
+    let on_src = dtx.open("/src").unwrap();
+    let mut buf = [0u8; 16];
+    assert_eq!(on_dst.read_at(&mut buf, 0).unwrap(), 3);
+    assert!(matches!(
+        plain.rename("/src", "/dst"),
+        Err(Error::Unsupported { .. })
+    ));
+    assert_eq!(plain.read("/dst").unwrap(), b"old");
+    dtx.rename("/src", "/dst").unwrap();
+    // The old destination was emptied under its reader.
+    assert_eq!(on_dst.read_at(&mut buf, 0).unwrap(), 0);
+    assert_eq!(on_dst.size().unwrap(), 0);
+    // A new open sees the new content; the source name is gone.
+    assert_eq!(dtx.read("/dst").unwrap(), b"new content");
+    assert!(!dtx.exists("/src").unwrap());
+    // The reader of the source keeps its object, but not its entry.
+    assert_eq!(on_src.read_at(&mut buf, 0).unwrap(), 11);
+    assert_eq!(&buf[..11], b"new content");
+    assert_eq!(on_src.size().unwrap(), 11);
+    assert_eq!(on_src.path(), "/src");
+    assert_eq!(
+        errno(&on_src.metadata().unwrap_err()),
+        Some(libc::ENOENT),
+        "the entry is asked for by its old directory and name"
+    );
+    dtx.write("/src", b"another").unwrap();
+    assert_eq!(errno(&on_src.metadata().unwrap_err()), Some(libc::ENOENT));
+    on_src.close().unwrap();
+    on_dst.close().unwrap();
+
+    // Directories: to a fresh name, over an empty directory, and not over
+    // one with entries.
+    dtx.write("/d1/in/f", b"deep").unwrap();
+    dtx.rename_dir("/d1", "/d2").unwrap();
+    assert_eq!(dtx.read("/d2/in/f").unwrap(), b"deep");
+    assert!(!dtx.exists("/d1").unwrap());
+    dtx.create_dir("/empty").unwrap();
+    dtx.rename_dir("/d2", "/empty").unwrap();
+    assert_eq!(dtx.read("/empty/in/f").unwrap(), b"deep");
+    assert!(!dtx.exists("/d2").unwrap());
+    dtx.create_dir("/full").unwrap();
+    dtx.write("/full/x", b"x").unwrap();
+    dtx.create_dir("/mover").unwrap();
+    let e = dtx.rename_dir("/mover", "/full").unwrap_err();
+    assert!(
+        matches!(
+            e,
+            Error::Dfs {
+                op: "dfs_move",
+                errno: libc::ENOTEMPTY,
+                ..
+            }
+        ),
+        "{e}"
+    );
+    assert_eq!(dtx.read("/full/x").unwrap(), b"x");
+    assert!(dtx.exists("/mover").unwrap());
+    // Without a transaction no directory moves at all.
+    assert!(matches!(
+        plain.rename_dir("/mover", "/elsewhere"),
+        Err(Error::Unsupported { .. })
+    ));
+    assert!(plain.exists("/mover").unwrap());
+}

@@ -81,5 +81,8 @@ daos_tx_restart
 daos_tx_hdl2epoch
 dfs_query
 dfs_lookup_rel
+dfs_obj2id
+dfs_get_symlink_value
+dfs_move
 daos_fini
 dfs_fini

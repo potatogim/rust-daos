@@ -141,6 +141,7 @@ cargo run --example kv -- tank objects
 | `Dfs::file_type`, `try_file_type`, `ReadDir::file_type_of` | The type of an entry without its size (see "Listing"). |
 | `Dfs::create_dir`, `create_dir_all`, `read_dir` | Directories. |
 | `Dfs::remove_file`, `remove_dir`, `remove_dir_all`, `remove_all` | Removal. |
+| `Dfs::rename`, `rename_dir` | Move a file or a directory inside the mount (see "Moving entries"). |
 | `Dfs::close(timeout)` | Release every handle of the mount and unmount. |
 | `Dfs::container_handle`, `pool_handle` | The connection a mount uses, for the object API. |
 | `Pool::connect`, `query`, `list_containers`, `create_container`, `destroy_container` | Pools and container management. |
@@ -184,10 +185,14 @@ without it:
 | MD-on-SSD (ram + file bdev with wal, meta, data) | 5810 us vs 6332 us | 237 us vs 817 us | 368 us vs 1063 us |
 | DAOS 2.6.4, RAM SCM + file bdev | 515 us vs 1019 us | 234 us vs 853 us | 377 us vs 993 us |
 
-Remaining limit: a rename of an ancestor directory by someone else is not
-detected. The cached handle still points at the renamed directory, so paths
+A directory move through any mount of this process (`Dfs::rename_dir`)
+empties the caches of all its mounts, so paths below the old name stop
+resolving at once.
+
+Remaining limit: a move of an ancestor directory by another process is not
+detected. The cached handle still points at the moved directory, so paths
 below the old name keep resolving to its new place until the handle leaves
-the cache. Set `dir_cache_capacity` to 0 when other writers rename
+the cache. Set `dir_cache_capacity` to 0 when other processes move
 directories that this process uses.
 
 ### Listing
@@ -205,6 +210,62 @@ without the size query that `metadata` makes for a file:
 Neither follows a symbolic link in the last component: a link is
 `FileType::Symlink`, also when its target is missing. Both need
 `dfs_lookup_rel` in the loaded library.
+
+### Moving entries
+
+`Dfs::rename(from, to)` moves a regular file and `Dfs::rename_dir(from, to)`
+a directory, inside one mount, with one `dfs_move`. libdfs checks little
+before it moves (in DAOS 2.6.4 and 2.8.0 a move of an entry onto itself
+removes it; a directory can replace a file or be moved below itself), so the
+crate resolves both paths itself, one component at a time, and refuses what
+would damage the tree:
+
+| Case | Result |
+|---|---|
+| The same entry (also through different links in the directories) | `Ok`, nothing is sent |
+| File to an absent name | moved, on any mount |
+| File over a file | replaced; needs `effective_consistency() == Dtx`, else `Unsupported` |
+| Directory to an absent name or over an empty directory | moved; needs `Dtx`, else `Unsupported` |
+| File over a directory, directory over anything else | `EISDIR`, `ENOTDIR` |
+| Directory into itself (compared by object id after links) | `EINVAL` |
+| A symbolic link as source, or as the entry to replace | `Unsupported` |
+
+What to know:
+
+- The checks and the move are separate requests. The caller keeps other
+  writers from changing the two entries and the directories of both paths
+  until the call returns; atomic replacement is promised only with `Dtx` and
+  under that condition.
+- Without DTX libdfs enters the new name and then removes the old one. A
+  failure in between leaves two names that share one object. Reads and
+  writes work through either; `remove_file` on one empties the object, so
+  the other then reads as an empty file. To recover, read the content
+  through either name, write it to a third name and remove both. Extended
+  attributes are copied to the new name after it is entered; when they
+  matter, take them from the original name. `rename` between the two names
+  is refused. This is why a directory never moves without DTX: two names for
+  one directory could later be moved into each other.
+- `effective_consistency() == Dtx` is the test for an atomic move. A
+  `Consistency::Balanced` request is not enough: `DFS_USE_DTX=0` overrides it
+  on a container created relaxed.
+- A replace empties the object of the old destination. A `File` opened on
+  the destination before keeps its handle to that object: it reads no data
+  afterwards and never sees the new content. Finish such readers first.
+- A `File` opened on the source before the move keeps its object: `read_at`,
+  `read_exact_at`, `write_all_at` and `size` work. `File::metadata()`
+  returns `ENOENT`, because libdfs looks the entry up by the directory and
+  name the handle was opened with; open the new name instead.
+- On DAOS 2.8.1 the name that a replace leaves can be removed or moved only
+  through a mount with DTX. A mount without it gets `ENOENT` from
+  `remove_file`, `remove_dir` and `remove_all` (also for a directory above
+  it) while the entry exists and reads normally, and a `rename` of it
+  leaves both names. Clients that mount relaxed, such as a default dfuse
+  mount, are affected in the same way.
+- Symbolic links are not moved. Links in the directories of the two paths
+  are followed by the crate, with absolute values in any directory.
+- `rename_dir` empties the directory handle caches of every mount of this
+  process. Other processes keep theirs until they notice (see "Directory
+  handle cache"). Handles a caller holds follow their object.
 
 ### Consistency
 
@@ -777,11 +838,12 @@ tools/abi-probe/run.sh ~/src/daos v2.6.4 v2.8.1      # sizes, offsets, constants
 v0.1 covers DFS files and directories and the DAOS pool, container, object,
 key-value, array and transaction APIs, with blocking calls. Not covered:
 event queues and asynchronous I/O; unified namespace paths; ACLs,
-ownership, xattrs, symlink creation, rename and punch in DFS; pool creation
-and other management calls; handle sharing between processes; non-Linux
-platforms at run time; the items under "Known limitations".
+ownership, xattrs, symlink creation, moves of symbolic links and punch in
+DFS; pool creation and other management calls; handle sharing between
+processes; non-Linux platforms at run time; the items under "Known
+limitations".
 
-Roadmap: `read_dir_plus`, `rename`, `set_len`, vectored I/O and directory
+Roadmap: `read_dir_plus`, `set_len`, vectored I/O and directory
 handles; extent maps and key enumeration of erasure-code objects; container
 and pool attributes; symlinks and xattrs; unified namespace paths; an
 event-queue layer for asynchronous calls; fork support that reconnects in the

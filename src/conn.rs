@@ -2131,6 +2131,11 @@ pub(crate) struct Registry {
     pub(crate) changed: Condvar,
     /// The counters of `crate::stats`.
     pub(crate) gauges: Arc<Gauges>,
+    /// Raised by every change that can leave a cached directory handle of
+    /// a mount of this backend under a path it no longer has: a directory
+    /// move. A mount whose own copy is older drops its cache (see
+    /// `Mount::dir_handle`).
+    pub(crate) dir_epoch: AtomicU64,
     /// Starts of the helper thread that fail on purpose.
     #[cfg(all(test, feature = "mock"))]
     pub(crate) helper_fails: Arc<AtomicUsize>,

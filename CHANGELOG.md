@@ -104,6 +104,14 @@ minor-version change and are listed here.
   listing and the bytes of the listed name. One `dfs_lookup_rel` each; a
   symbolic link in the last component is reported as `FileType::Symlink` and
   not followed.
+- `Dfs::rename(from, to)` for regular files and `Dfs::rename_dir(from, to)`
+  for directories, inside one mount (`dfs_move`). Both paths are resolved by
+  the crate, one component at a time and through symbolic links in their
+  directories. A move onto the same entry returns `Ok` without a call; a
+  file over a directory is `EISDIR`, a directory over anything but an empty
+  directory `ENOTDIR` or `ENOTEMPTY`, a directory into itself `EINVAL`
+  (compared by object id), a symbolic link `Unsupported`. A replace and
+  every directory move need `effective_consistency() == Dtx`.
 
 ### Changed
 - The crate may start one helper thread ("daos-helper") per backend, at the
@@ -113,6 +121,9 @@ minor-version change and are listed here.
   in the balanced mode mounts. A read-write request that libdfs refuses with
   `EPERM` for another reason gets the result of that second call. Every
   mount is followed by one `dfs_query`.
+- A directory move (`rename_dir`) empties the directory handle caches of
+  every mount of the process; the note on `ConnectOptions::dir_cache_capacity`
+  now concerns moves by other processes only.
 - The registry key of a mount includes the consistency request: a second
   request on one container is a second mount on the same container handle,
   with its own generation. `Container::close` unmounts all of them, and a
@@ -144,6 +155,15 @@ minor-version change and are listed here.
   is false for a DFS `ERESTART`.
 
 ### Known limitations
+- The checks of `rename` and `rename_dir` are not atomic with the move: the
+  caller keeps other writers away from the entries and directories involved.
+  Without DTX a failed file move can leave two names for one object; the
+  documentation of `rename` gives the recovery. Symbolic links are not
+  moved, and nothing moves between mounts.
+- On DAOS 2.8.1 the name that a replace leaves (`rename` over a file,
+  `rename_dir` over an empty directory) can be removed or moved only through
+  a mount with DTX; a mount without it gets `ENOENT` although the entry
+  exists.
 - The MR cache state describes the request this process saw before its own
   `daos_init`. When another component initialised libdaos first, or the
   servers supply `CRT_MRC_ENABLE`, the value applied by the library can

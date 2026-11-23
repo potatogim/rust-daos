@@ -70,6 +70,7 @@ pub type MemDaos = MemDfs;
 const MAX_FILE_SIZE: usize = 1 << 34;
 
 /// One object of the tree: a file, a directory or a symbolic link.
+#[derive(Clone)]
 struct Node {
     mode: u32,
     data: Vec<u8>,
@@ -87,6 +88,8 @@ struct Node {
 struct MemMount {
     read_only: bool,
     coh: u64,
+    /// A move runs in a distributed transaction: every step or none.
+    use_dtx: bool,
 }
 
 struct MemObj {
@@ -383,6 +386,9 @@ pub struct MemDfs {
     /// flags, and whether the stat pointer was NULL.
     #[cfg(all(test, feature = "mock"))]
     rel_lookups: Mutex<Vec<(Vec<u8>, c_int, bool)>>,
+    /// The step after which the next `dfs_move` fails.
+    #[cfg(all(test, feature = "mock"))]
+    move_fault: Mutex<Option<&'static str>>,
 }
 
 /// One line of the call log of the in-memory backend.
@@ -474,6 +480,8 @@ impl MemDfs {
             mount_flags: Mutex::new(Vec::new()),
             #[cfg(all(test, feature = "mock"))]
             rel_lookups: Mutex::new(Vec::new()),
+            #[cfg(all(test, feature = "mock"))]
+            move_fault: Mutex::new(None),
         }
     }
 
@@ -517,6 +525,47 @@ impl MemDfs {
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn add_balanced_container(&self, label: &str) {
         self.daos.add_balanced(label);
+    }
+
+    /// An environment variable as this backend sees it. Outside the unit
+    /// tests no variable is set.
+    fn variable(&self, name: &str) -> Option<Vec<u8>> {
+        #[cfg(all(test, feature = "mock"))]
+        {
+            self.variables.lock().unwrap().get(name).cloned()
+        }
+        #[cfg(not(all(test, feature = "mock")))]
+        {
+            let _ = name;
+            None
+        }
+    }
+
+    /// Make the next `dfs_move` fail with `EIO` after its step `step`:
+    /// `"remove"` (the destination was removed) or `"insert"` (the new name
+    /// was entered and the old one is still there).
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn fail_move_after(&self, step: &'static str) {
+        *self.move_fault.lock().unwrap() = Some(step);
+    }
+
+    /// True when the next `dfs_move` is to fail after `step`; the request is
+    /// used up.
+    fn move_fails_after(&self, step: &str) -> bool {
+        #[cfg(all(test, feature = "mock"))]
+        {
+            let mut fault = self.move_fault.lock().unwrap();
+            if *fault == Some(step) {
+                *fault = None;
+                return true;
+            }
+            false
+        }
+        #[cfg(not(all(test, feature = "mock")))]
+        {
+            let _ = step;
+            false
+        }
     }
 
     /// True when the optional function `name` is reported absent.
@@ -1114,7 +1163,7 @@ unsafe impl Raw for MemDfs {
 
     #[cfg(all(test, feature = "mock"))]
     fn test_variable(&self, name: &str) -> Option<Option<Vec<u8>>> {
-        Some(self.variables.lock().unwrap().get(name).cloned())
+        Some(self.variable(name))
     }
 
     #[cfg(all(test, feature = "mock"))]
@@ -2126,12 +2175,21 @@ unsafe impl Raw for MemDfs {
             }
             let _ = self.daos.cont_use(Some(poh), coh, 1);
             let read_only = flags & libc::O_ACCMODE == libc::O_RDONLY;
+            // As libdfs: a container created balanced always uses DTX; on
+            // one created relaxed the flag decides, and the variable
+            // replaces that answer.
+            let use_dtx = created & balanced as u32 != 0
+                || crate::dfs::apply_bool_variable(
+                    flags & balanced != 0,
+                    self.variable("DFS_USE_DTX").as_deref(),
+                );
             self.mounts.fetch_add(1, Ordering::SeqCst);
             // SAFETY: out-pointer from the caller.
             unsafe {
                 *dfs = Box::into_raw(Box::new(MemMount {
                     read_only,
                     coh: coh.cookie,
+                    use_dtx,
                 })) as *mut dfs_t
             };
             0
@@ -2719,6 +2777,159 @@ unsafe impl Raw for MemDfs {
             out.da_mode = created.mode;
             // SAFETY: out-pointer from the caller.
             unsafe { *attr = out };
+            0
+        };
+        Some(run())
+    }
+
+    unsafe fn dfs_obj2id(&self, obj: *mut dfs_obj_t, oid: *mut daos_obj_id_t) -> Option<c_int> {
+        if self.gone("dfs_obj2id") {
+            return None;
+        }
+        let run = || {
+            if let Some(rc) = self.enter("dfs_obj2id") {
+                return rc;
+            }
+            if obj.is_null() || oid.is_null() {
+                return libc::EINVAL;
+            }
+            // SAFETY: a pointer this backend created; out-pointer from the
+            // caller.
+            unsafe {
+                let o = &*(obj as *const MemObj);
+                *oid = daos_obj_id_t { lo: o.oid, hi: 0 };
+            }
+            0
+        };
+        Some(run())
+    }
+
+    unsafe fn dfs_get_symlink_value(
+        &self,
+        obj: *mut dfs_obj_t,
+        buf: *mut c_char,
+        size: *mut u64,
+    ) -> Option<c_int> {
+        if self.gone("dfs_get_symlink_value") {
+            return None;
+        }
+        let run = || {
+            if let Some(rc) = self.enter("dfs_get_symlink_value") {
+                return rc;
+            }
+            if obj.is_null() || size.is_null() {
+                return libc::EINVAL;
+            }
+            // SAFETY: a pointer this backend created.
+            let o = unsafe { &*(obj as *const MemObj) };
+            if o.mode & sys::S_IFMT != sys::S_IFLNK {
+                return libc::EINVAL;
+            }
+            let st = self.state.lock().unwrap();
+            let value = match st.nodes.get(&o.oid) {
+                Some(n) => &n.link,
+                None => return libc::EINVAL,
+            };
+            // The length libdfs reports includes the terminator.
+            let needed = value.len() as u64 + 1;
+            // SAFETY: in/out pointer from the caller; the buffer, when
+            // given, holds `*size` bytes.
+            unsafe {
+                let room = *size;
+                if room != 0 && !buf.is_null() {
+                    let n = value.len().min(room as usize - 1);
+                    std::ptr::copy_nonoverlapping(value.as_ptr(), buf as *mut u8, n);
+                    *buf.add(n) = 0;
+                }
+                *size = needed;
+            }
+            0
+        };
+        Some(run())
+    }
+
+    unsafe fn dfs_move(
+        &self,
+        dfs: *mut dfs_t,
+        parent: *mut dfs_obj_t,
+        name: *const c_char,
+        new_parent: *mut dfs_obj_t,
+        new_name: *const c_char,
+        _oid: *mut daos_obj_id_t,
+    ) -> Option<c_int> {
+        if self.gone("dfs_move") {
+            return None;
+        }
+        let run = || {
+            if let Some(rc) = self.enter("dfs_move") {
+                return rc;
+            }
+            if tri!(unsafe { self.mount_ro(dfs) }) {
+                return libc::EPERM;
+            }
+            // SAFETY: a pointer this backend created.
+            let use_dtx = unsafe { &*(dfs as *const MemMount) }.use_dtx;
+            let mut st = self.state.lock().unwrap();
+            let dir = tri!(unsafe { Self::dir_of(parent) });
+            let new_dir = tri!(unsafe { Self::dir_of(new_parent) });
+            let name = tri!(unsafe { Self::name_of(name) });
+            let new_name = tri!(unsafe { Self::name_of(new_name) });
+            // The steps of libdfs, in its order. Like DAOS 2.6.4 there is
+            // no check for a move of an entry onto itself, and none that a
+            // directory stays outside itself. With DTX a failure undoes
+            // the steps before it; without, they stay.
+            let before = use_dtx.then(|| st.nodes.clone());
+            let failed = |st: &mut State| {
+                if let Some(nodes) = &before {
+                    st.nodes = nodes.clone();
+                }
+                libc::EIO
+            };
+            let src = match st.child(dir, name) {
+                Some(oid) => oid,
+                None => return libc::ENOENT,
+            };
+            let mut emptied = Vec::new();
+            let is_dir = |st: &State, oid: u64| {
+                st.nodes
+                    .get(&oid)
+                    .is_some_and(|n| n.mode & sys::S_IFMT == sys::S_IFDIR)
+            };
+            if let Some(dst) = st.child(new_dir, new_name) {
+                if is_dir(&st, dst) {
+                    if !is_dir(&st, src) {
+                        return libc::EINVAL;
+                    }
+                    if st.nodes.get(&dst).is_some_and(|n| !n.children.is_empty()) {
+                        return libc::ENOTEMPTY;
+                    }
+                }
+                // The entry goes and its object is emptied: handles that
+                // were open on it read nothing from now on.
+                st.drop_name(new_dir, new_name);
+                st.punch(dst, &mut emptied);
+                if self.move_fails_after("remove") {
+                    let rc = failed(&mut st);
+                    self.reclaim(&mut st, emptied);
+                    return rc;
+                }
+            }
+            st.enter_name(new_dir, new_name, src);
+            if self.move_fails_after("insert") {
+                let rc = failed(&mut st);
+                self.reclaim(&mut st, emptied);
+                return rc;
+            }
+            // Only the old name goes; the object stays as it is.
+            st.drop_name(dir, name);
+            if let Some(n) = st.nodes.get_mut(&src) {
+                n.parent = new_dir;
+                n.mtime = now_secs();
+            }
+            // A replaced object, and a moved one that lost its only name
+            // to a move onto itself.
+            emptied.push(src);
+            self.reclaim(&mut st, emptied);
             0
         };
         Some(run())

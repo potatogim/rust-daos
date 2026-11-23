@@ -77,5 +77,8 @@ daos_tx_restart found
 daos_tx_hdl2epoch found
 dfs_query found
 dfs_lookup_rel found
+dfs_obj2id found
+dfs_get_symlink_value found
+dfs_move found
 daos_fini found
 dfs_fini found

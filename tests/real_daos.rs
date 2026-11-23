@@ -942,6 +942,153 @@ fn mount_consistency_on_a_relaxed_container() {
     finish(dfs, &base);
 }
 
+fn dfs_errno(r: Result<(), Error>, op: &str) -> i32 {
+    match r {
+        Err(Error::Dfs { op: got, errno, .. }) if got == op => errno,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn is_unsupported(r: Result<(), Error>) -> bool {
+    match r {
+        Err(Error::Unsupported { what, .. }) => {
+            println!("unsupported: {what}");
+            true
+        }
+        other => {
+            println!("not refused: {other:?}");
+            false
+        }
+    }
+}
+
+fn sorted_names(dfs: &Dfs, dir: &str) -> Vec<String> {
+    let mut v: Vec<String> = dfs
+        .read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Moves of files and directories on a mount without a distributed
+/// transaction and on one with it.
+fn rename_files_and_directories() {
+    let (e, plain, base) = setup();
+    assert_eq!(plain.effective_consistency(), EffectiveConsistency::NoDtx);
+    let at = |rest: &str| format!("{base}/{rest}");
+    let data = pattern(300_000, 7);
+    plain.write(&at("a/one"), &data).unwrap();
+    plain.create_dir(&at("b")).unwrap();
+    // A file to a fresh name in another directory, without a transaction.
+    plain.rename(&at("a/one"), &at("b/uno")).unwrap();
+    assert_eq!(plain.read(&at("b/uno")).unwrap(), data);
+    assert_eq!(sorted_names(&plain, &at("a")), Vec::<String>::new());
+    assert_eq!(sorted_names(&plain, &at("b")), ["uno"]);
+    assert!(plain.metadata(&at("a/one")).unwrap_err().is_not_found());
+    // A replace and a directory move are refused there, before any change.
+    plain.write(&at("b/other"), b"other").unwrap();
+    assert!(is_unsupported(plain.rename(&at("b/uno"), &at("b/other"))));
+    assert!(is_unsupported(plain.rename_dir(&at("a"), &at("moved"))));
+    assert_eq!(plain.read(&at("b/other")).unwrap(), b"other");
+    assert!(plain.exists(&at("a")).unwrap());
+
+    let dtx = connect_mode(&e, Consistency::Balanced);
+    assert_eq!(dtx.effective_consistency(), EffectiveConsistency::Dtx);
+    // A replace with a reader on the destination and one on the source.
+    let on_dst = dtx.open(&at("b/other")).unwrap();
+    let on_src = dtx.open(&at("b/uno")).unwrap();
+    let mut buf = vec![0u8; 16];
+    assert_eq!(on_dst.read_at(&mut buf, 0).unwrap(), 5);
+    dtx.rename(&at("b/uno"), &at("b/other")).unwrap();
+    let got = on_dst.read_at(&mut buf, 0);
+    let size = on_dst.size();
+    println!("reader of the replaced destination: read {got:?}, size {size:?}");
+    assert_eq!(got.unwrap(), 0, "the old destination reads as empty");
+    assert_eq!(dtx.read(&at("b/other")).unwrap(), data);
+    assert!(!dtx.exists(&at("b/uno")).unwrap());
+    let mut all = vec![0u8; data.len()];
+    on_src.read_exact_at(&mut all, 0).unwrap();
+    assert_eq!(all, data, "the reader of the source keeps its object");
+    assert_eq!(on_src.size().unwrap(), data.len() as u64);
+    let meta = on_src.metadata();
+    println!("metadata through the handle opened before the move: {meta:?}");
+    assert_eq!(meta.unwrap_err().raw_os_error(), Some(libc::ENOENT));
+    on_src.close().unwrap();
+    on_dst.close().unwrap();
+    // The same entry twice.
+    dtx.rename(&at("b/other"), &at("b/other")).unwrap();
+    dtx.rename(&at("b/other"), &at("b/./other")).unwrap();
+    plain.rename(&at("b/other"), &at("b/other")).unwrap();
+    dtx.rename_dir(&at("b"), &at("b")).unwrap();
+    assert_eq!(dtx.read(&at("b/other")).unwrap(), data);
+
+    // Directories. The first mount caches the directory that will move.
+    plain.write(&at("tree/in/f"), b"deep").unwrap();
+    plain.metadata(&at("tree/in/f")).unwrap();
+    dtx.rename_dir(&at("tree"), &at("tree2")).unwrap();
+    assert_eq!(dtx.read(&at("tree2/in/f")).unwrap(), b"deep");
+    let stale = plain.metadata(&at("tree/in/f"));
+    println!("old path through the mount that had cached it: {stale:?}");
+    assert!(stale.unwrap_err().is_not_found());
+    assert_eq!(plain.read(&at("tree2/in/f")).unwrap(), b"deep");
+    dtx.create_dir(&at("empty")).unwrap();
+    dtx.rename_dir(&at("tree2"), &at("empty")).unwrap();
+    assert_eq!(dtx.read(&at("empty/in/f")).unwrap(), b"deep");
+    assert!(!dtx.exists(&at("tree2")).unwrap());
+    // What libdfs would allow and the crate refuses.
+    assert_eq!(
+        dfs_errno(dtx.rename_dir(&at("empty"), &at("b/other")), "rename"),
+        libc::ENOTDIR
+    );
+    assert_eq!(
+        dfs_errno(dtx.rename(&at("b/other"), &at("empty")), "rename"),
+        libc::EISDIR
+    );
+    assert_eq!(
+        dfs_errno(
+            dtx.rename_dir(&at("empty"), &at("empty/in/below")),
+            "rename"
+        ),
+        libc::EINVAL
+    );
+    let e2 = dtx.rename_dir(&at("a"), &at("empty")).unwrap_err();
+    println!("a directory over a directory with entries: {e2}");
+    assert_eq!(e2.raw_os_error(), Some(libc::ENOTEMPTY));
+    assert_eq!(dtx.read(&at("empty/in/f")).unwrap(), b"deep");
+    assert_eq!(dtx.read(&at("b/other")).unwrap(), data);
+    assert!(dtx.exists(&at("a")).unwrap());
+
+    // What a mount without a transaction can do with an entry that a
+    // replace left: DAOS 2.8.1 answers ENOENT to its removal, because the
+    // name was removed and entered again in one transaction. The mount
+    // with the transaction removes it.
+    for (path, is_dir) in [(at("b/other"), false), (at("empty"), true)] {
+        let through_plain = if is_dir {
+            plain.remove_dir_all(&path)
+        } else {
+            plain.remove_file(&path)
+        };
+        println!("removal of a replaced entry without a transaction: {through_plain:?}");
+        match through_plain {
+            Ok(()) => assert!(!dtx.exists(&path).unwrap()),
+            Err(err) => {
+                assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "{err}");
+                assert!(dtx.exists(&path).unwrap(), "the entry is still there");
+                if is_dir {
+                    dtx.remove_dir_all(&path).unwrap();
+                } else {
+                    dtx.remove_file(&path).unwrap();
+                }
+            }
+        }
+        assert!(!plain.exists(&path).unwrap());
+    }
+    dtx.close(T).unwrap();
+    finish(plain, &base);
+}
+
 /// Build a small local tree with symbolic links and copy it to
 /// `<base>/tree` of the test container with `daos filesystem copy`, which
 /// stores each link value as it is. Returns the path of the copy.
@@ -1050,6 +1197,34 @@ fn links_types_and_layout() {
             ("reldir", FileType::Symlink),
         ])
     );
+
+    // Moves: a link itself is not moved, and links in the directories of a
+    // path are followed when the crate looks for a directory below itself.
+    let dtx = connect_mode(&e, Consistency::Balanced);
+    assert_eq!(dtx.effective_consistency(), EffectiveConsistency::Dtx);
+    assert!(is_unsupported(dtx.rename(&at("sub/rel"), &at("sub/rel2"))));
+    assert!(is_unsupported(
+        dtx.rename_dir(&at("sub/reldir"), &at("sub/reldir2"))
+    ));
+    assert!(is_unsupported(dfs.rename(&at("sub/dangling"), &at("d2"))));
+    for through in ["sub/reldir/new", "sub/absdir/new"] {
+        assert_eq!(
+            dfs_errno(dtx.rename_dir(&at("data"), &at(through)), "rename"),
+            libc::EINVAL,
+            "{through}"
+        );
+    }
+    // The same file through a relative and an absolute link in its path.
+    dtx.rename(&at("data/f"), &at("sub/reldir/f")).unwrap();
+    dtx.rename(&at("sub/absdir/f"), &at("data/f")).unwrap();
+    // A file moved through such links arrives in the real directory.
+    dtx.rename(&at("data/f"), &at("sub/absdir/g")).unwrap();
+    assert_eq!(dtx.read(&at("data/g")).unwrap(), b"payload");
+    dtx.rename(&at("sub/reldir/g"), &at("dir/f")).unwrap();
+    assert_eq!(dtx.read(&at("dir/f")).unwrap(), b"payload");
+    dtx.rename(&at("dir/f"), &at("data/f")).unwrap();
+    assert_eq!(types_in("data"), named(&[("f", FileType::File)]));
+    dtx.close(T).unwrap();
     finish(dfs, &base);
 }
 
@@ -1195,7 +1370,16 @@ fn main() {
             run: mount_consistency_on_a_relaxed_container,
             env: &[("DFS_USE_DTX", None)],
         },
-        case("links_types_and_layout", links_types_and_layout),
+        Case {
+            name: "rename_files_and_directories",
+            run: rename_files_and_directories,
+            env: &[("DFS_USE_DTX", None)],
+        },
+        Case {
+            name: "links_types_and_layout",
+            run: links_types_and_layout,
+            env: &[("DFS_USE_DTX", None)],
+        },
         case("helper_mount_mode", helper_mount_mode),
         case("helper_remove_recreate", helper_remove_recreate),
         case("helper_exists", helper_exists),

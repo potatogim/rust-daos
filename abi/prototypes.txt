@@ -20,6 +20,9 @@ daos_fs.h: int dfs_stat(dfs_t *dfs, dfs_obj_t *parent, const char *name, struct 
 daos_fs.h: int dfs_ostat(dfs_t *dfs, dfs_obj_t *obj, struct stat *stbuf);
 daos_fs.h: int dfs_query(dfs_t *dfs, dfs_attr_t *attr);
 daos_fs.h: int dfs_lookup_rel(dfs_t *dfs, dfs_obj_t *parent, const char *name, int flags, dfs_obj_t **obj, mode_t *mode, struct stat *stbuf);
+daos_fs.h: int dfs_obj2id(dfs_obj_t *obj, daos_obj_id_t *oid);
+daos_fs.h: int dfs_get_symlink_value(dfs_obj_t *obj, char *buf, daos_size_t *size);
+daos_fs.h: int dfs_move(dfs_t *dfs, dfs_obj_t *parent, const char *name, dfs_obj_t *new_parent, const char *new_name, daos_obj_id_t *oid);
 daos_pool.h: int daos_pool_connect(const char *pool, const char *sys, unsigned int flags, daos_handle_t *poh, daos_pool_info_t *info, daos_event_t *ev);
 daos_pool.h: int daos_pool_disconnect(daos_handle_t poh, daos_event_t *ev);
 daos_pool.h: int daos_pool_query(daos_handle_t poh, d_rank_list_t **ranks, daos_pool_info_t *info, daos_prop_t *pool_prop, daos_event_t *ev);

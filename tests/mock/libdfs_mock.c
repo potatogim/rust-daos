@@ -790,6 +790,120 @@ dfs_lookup_rel(dfs_t *dfs, dfs_obj_t *parent, const char *name, int flags, dfs_o
 	return rc;
 }
 
+typedef struct {
+	uint64_t lo;
+	uint64_t hi;
+} daos_obj_id_t;
+
+int
+dfs_obj2id(dfs_obj_t *obj, daos_obj_id_t *oid)
+{
+	ENTER("dfs_obj2id");
+	if (!obj || !oid)
+		return EINVAL;
+	oid->lo = obj->oid;
+	oid->hi = 0;
+	return 0;
+}
+
+/* This table has no symbolic links. */
+int
+dfs_get_symlink_value(dfs_obj_t *obj, char *buf, uint64_t *size)
+{
+	(void)buf;
+	ENTER("dfs_get_symlink_value");
+	if (!obj || !size)
+		return EINVAL;
+	return EINVAL;
+}
+
+/* The arguments of the last dfs_move, for mock_last_move. */
+static char last_move[4096 * 2 + 1024];
+
+/*
+ * "<parent path>|<name>|<new parent path>|<new name>|<oid is NULL: 1 or 0>"
+ * of the last dfs_move call; a NULL parent prints as "(null)".
+ */
+size_t
+mock_last_move(char *buf, size_t len)
+{
+	size_t n;
+
+	pthread_mutex_lock(&lock);
+	n = strlen(last_move);
+	if (n >= len)
+		n = len ? len - 1 : 0;
+	if (len) {
+		memcpy(buf, last_move, n);
+		buf[n] = 0;
+	}
+	pthread_mutex_unlock(&lock);
+	return n;
+}
+
+/*
+ * Move an entry, replacing a file or an empty directory under the new name.
+ * Entries below a moved directory follow it.
+ */
+int
+dfs_move(dfs_t *dfs, dfs_obj_t *parent, const char *name, dfs_obj_t *new_parent,
+	 const char *new_name, daos_obj_id_t *oid)
+{
+	const char *dir, *new_dir;
+	char        from[4096], to[4096];
+	int         rc;
+
+	ENTER("dfs_move");
+	EVENT();
+	if (!dfs)
+		return EINVAL;
+	if (dfs->ro)
+		return EPERM;
+	pthread_mutex_lock(&lock);
+	snprintf(last_move, sizeof(last_move), "%s|%s|%s|%s|%d", parent ? parent->path : "(null)",
+		 name ? name : "(null)", new_parent ? new_parent->path : "(null)",
+		 new_name ? new_name : "(null)", oid == NULL);
+	rc = parent_path(parent, &dir);
+	if (rc == 0)
+		rc = child(from, dir, name);
+	if (rc == 0)
+		rc = parent_path(new_parent, &new_dir);
+	if (rc == 0)
+		rc = child(to, new_dir, new_name);
+	struct entry *src = rc ? NULL : find(from);
+	if (rc == 0 && !src)
+		rc = ENOENT;
+	struct entry *dst = rc ? NULL : find(to);
+	if (rc == 0 && dst && dst != src) {
+		if (S_ISDIR(dst->mode)) {
+			if (!S_ISDIR(src->mode))
+				rc = EINVAL;
+			for (size_t i = 0; rc == 0 && i < nents; i++)
+				if (is_below(ents[i].path, to))
+					rc = ENOTEMPTY;
+		}
+		if (rc == 0) {
+			del(dst);
+			src = find(from);
+		}
+	}
+	if (rc == 0 && strcmp(from, to) != 0) {
+		size_t n = strlen(from);
+
+		for (size_t i = 0; i < nents; i++) {
+			char moved[4096 * 2];
+
+			if (&ents[i] != src && !is_below(ents[i].path, from))
+				continue;
+			snprintf(moved, sizeof(moved), "%s%s", to, ents[i].path + n);
+			free(ents[i].path);
+			ents[i].path = strdup(moved);
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return rc;
+}
+
 #ifndef OMIT_DFS_QUERY
 int
 dfs_query(dfs_t *dfs, dfs_attr_t *attr)

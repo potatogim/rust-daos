@@ -712,5 +712,15 @@ raw_api! {
             mode: *mut mode_t,
             stbuf: *mut stat_t,
         ) -> c_int;
+        dfs_obj2id(obj: *mut dfs_obj_t, oid: *mut daos_obj_id_t) -> c_int;
+        dfs_get_symlink_value(obj: *mut dfs_obj_t, buf: *mut c_char, size: *mut u64) -> c_int;
+        dfs_move(
+            dfs: *mut dfs_t,
+            parent: *mut dfs_obj_t,
+            name: *const c_char,
+            new_parent: *mut dfs_obj_t,
+            new_name: *const c_char,
+            oid: *mut daos_obj_id_t,
+        ) -> c_int;
     }
 }
