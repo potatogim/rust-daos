@@ -1089,6 +1089,72 @@ fn rename_files_and_directories() {
     finish(plain, &base);
 }
 
+/// The listing with metadata against one `metadata` call per entry.
+fn read_dir_plus_matches_metadata() {
+    let (_e, dfs, base) = setup();
+    let dir = format!("{base}/plus");
+    dfs.create_dir(&dir).unwrap();
+    assert_eq!(dfs.read_dir_plus(&dir).unwrap().count(), 0);
+    // 300 entries: files of several sizes and modes, directories, and names
+    // of more than one byte per character.
+    for i in 0..300usize {
+        let name = match i % 5 {
+            0 => format!("이름-{i:03}"),
+            1 => format!("é-{i:03}"),
+            _ => format!("e{i:03}"),
+        };
+        let path = format!("{dir}/{name}");
+        if i % 7 == 0 {
+            dfs.create_dir(&path).unwrap();
+            continue;
+        }
+        let mode = [0o644, 0o600, 0o640, 0o755][i % 4];
+        let f = dfs
+            .open_with(
+                &path,
+                OpenOptions::new().write(true).create_new(true).mode(mode),
+            )
+            .unwrap();
+        f.write_all_at(&pattern(i * 37, i as u8), 0).unwrap();
+        f.close().unwrap();
+    }
+    let t0 = Instant::now();
+    let listed: Vec<(daos::DirEntry, daos::Metadata)> = dfs
+        .read_dir_plus(&dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .collect();
+    println!("read_dir_plus of 300 entries: {:?}", t0.elapsed());
+    assert_eq!(listed.len(), 300);
+    let mut names: Vec<Vec<u8>> = listed
+        .iter()
+        .map(|(e, _)| e.name_bytes().to_vec())
+        .collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 300, "every name once");
+    let t0 = Instant::now();
+    let (mut files, mut dirs) = (0, 0);
+    for (entry, plus) in &listed {
+        let md = dfs.metadata(&entry.path()).unwrap();
+        assert_eq!(plus.file_type(), md.file_type(), "{}", entry.path());
+        assert_eq!(plus.len(), md.len(), "{}", entry.path());
+        assert_eq!(plus.mode(), md.mode(), "{}", entry.path());
+        assert_eq!(plus.modified(), md.modified(), "{}", entry.path());
+        if md.is_dir() {
+            dirs += 1;
+        } else {
+            files += 1;
+        }
+    }
+    println!("300 metadata calls: {:?}", t0.elapsed());
+    assert_eq!((files, dirs), (300 - 43, 43));
+    let total: u64 = listed.iter().map(|(_, m)| m.len()).sum();
+    let expected: u64 = (0..300u64).filter(|i| i % 7 != 0).map(|i| i * 37).sum();
+    assert_eq!(total, expected);
+    finish(dfs, &base);
+}
+
 /// Build a small local tree with symbolic links and copy it to
 /// `<base>/tree` of the test container with `daos filesystem copy`, which
 /// stores each link value as it is. Returns the path of the copy.
@@ -1370,6 +1436,10 @@ fn main() {
             run: mount_consistency_on_a_relaxed_container,
             env: &[("DFS_USE_DTX", None)],
         },
+        case(
+            "read_dir_plus_matches_metadata",
+            read_dir_plus_matches_metadata,
+        ),
         Case {
             name: "rename_files_and_directories",
             run: rename_files_and_directories,

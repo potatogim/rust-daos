@@ -884,6 +884,7 @@ mod tests {
         ("dfs_open", ErrorScope::Entry),
         ("dfs_ostat", ErrorScope::Entry),
         ("dfs_read", ErrorScope::Entry),
+        ("dfs_readdirplus", ErrorScope::Entry),
         ("dfs_release", ErrorScope::Entry),
         ("dfs_remove", ErrorScope::Entry),
         ("dfs_stat", ErrorScope::Entry),

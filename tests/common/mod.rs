@@ -585,7 +585,7 @@ pub enum MockVariant {
     /// Lacks the `daos_kv_*` group.
     NoKv,
     /// Lacks some of the libdfs functions that are resolved one by one
-    /// (`dfs_query`).
+    /// (`dfs_query`, `dfs_readdirplus`).
     FewerOptional,
 }
 
@@ -645,7 +645,7 @@ pub fn build_mocks(root: &Path) -> bool {
             dfs.arg("-DOMIT_DFS_STAT");
         }
         if matches!(v, MockVariant::FewerOptional) {
-            dfs.arg("-DOMIT_DFS_QUERY");
+            dfs.args(["-DOMIT_DFS_QUERY", "-DOMIT_DFS_READDIRPLUS"]);
         }
         dfs.arg("-o")
             .arg(dir.join("libdfs_mock.so"))
@@ -825,6 +825,15 @@ impl MockCtl {
         let f: unsafe extern "C" fn(libc::c_int) -> libc::c_long = self.sym("mock_live_handles");
         // SAFETY: plain integer argument.
         unsafe { f(kind) as i64 }
+    }
+
+    /// Make the next `dfs_readdirplus` fail in the middle of its batch: the
+    /// anchor is past the batch, one entry is filled, the count is not
+    /// written.
+    pub fn readdirplus_fail_in_batch(&self) {
+        let f: unsafe extern "C" fn(libc::c_int) = self.sym("mock_readdirplus_fail_in_batch");
+        // SAFETY: plain integer argument.
+        unsafe { f(1) }
     }
 
     /// The arguments of the last `dfs_move` the mock saw:

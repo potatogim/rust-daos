@@ -703,7 +703,66 @@ fn optional_functions_are_resolved_one_by_one() {
     assert_eq!(dfs.file_type("/d/f").unwrap(), daos::FileType::File);
     assert_eq!(dfs.file_type("/d").unwrap(), daos::FileType::Dir);
     assert_eq!(dfs.try_file_type("/d/none").unwrap(), None);
+    // An absent one is named, with the library it was looked for in.
+    match dfs.read_dir_plus("/d") {
+        Err(Error::MissingSymbol { name, library, .. }) => {
+            assert_eq!(name, "dfs_readdirplus");
+            assert!(library.ends_with("feweropt/libdfs_mock.so"), "{library}");
+        }
+        other => panic!("{other:?}"),
+    }
     dfs.close(T).unwrap();
+}
+
+/// libdfs reports a failure inside a batch after it moved its position past
+/// the batch and without writing the count: the batch is dropped, the error
+/// is returned once and the listing ends.
+fn read_dir_plus_ends_after_a_failed_batch() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    for i in 0..5 {
+        dfs.write(&format!("/dir/f{i}"), &vec![b'x'; i]).unwrap();
+    }
+    dfs.create_dir("/dir/sub").unwrap();
+    // A whole listing first: names and metadata side by side.
+    let mut all: Vec<(String, u64, bool)> = dfs
+        .read_dir_plus("/dir")
+        .unwrap()
+        .map(|e| {
+            let (entry, md) = e.unwrap();
+            (entry.path(), md.len(), md.is_dir())
+        })
+        .collect();
+    all.sort();
+    assert_eq!(all.len(), 6);
+    for (i, (path, len, is_dir)) in all.iter().take(5).enumerate() {
+        assert_eq!(
+            (path.as_str(), *len, *is_dir),
+            (&*format!("/dir/f{i}"), i as u64, false)
+        );
+    }
+    assert_eq!(all[5], ("/dir/sub".to_string(), 0, true));
+    assert_eq!(ctl.calls("dfs_readdirplus"), 1);
+
+    ctl.readdirplus_fail_in_batch();
+    let mut listing = dfs.read_dir_plus("/dir").unwrap();
+    match listing.next() {
+        Some(Err(Error::Dfs {
+            op: "dfs_readdirplus",
+            errno: libc::EIO,
+            ..
+        })) => {}
+        other => panic!("{other:?}"),
+    }
+    assert!(listing.next().is_none());
+    assert!(listing.next().is_none());
+    assert_eq!(ctl.calls("dfs_readdirplus"), 2);
+    // A new listing starts from the beginning.
+    assert_eq!(dfs.read_dir_plus("/dir").unwrap().count(), 6);
+    drop(listing);
+    dfs.close(T).unwrap();
+    assert_eq!(ctl.live_objects(), 0);
 }
 
 /// With `dfs_query` the mount reports the mode it runs in.
@@ -1976,6 +2035,10 @@ fn main() {
             run: mount_modes_through_the_library,
             env: &[("DFS_USE_DTX", None)],
         },
+        case(
+            "read_dir_plus_ends_after_a_failed_batch",
+            read_dir_plus_ends_after_a_failed_batch,
+        ),
         Case {
             name: "moves_through_the_library",
             run: moves_through_the_library,

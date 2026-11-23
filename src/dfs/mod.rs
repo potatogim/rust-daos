@@ -23,7 +23,7 @@ mod rename;
 mod walk;
 mod writer;
 
-pub use dir::{DirEntry, ReadDir};
+pub use dir::{DirEntry, ReadDir, ReadDirPlus};
 pub use file::{File, OpenOptions};
 pub use metadata::{FileType, Metadata};
 pub use writer::Writer;
@@ -843,6 +843,18 @@ impl Mount {
             return Err(Error::dfs("dfs_lookup", libc::ENOTDIR, dir));
         }
         Ok(handle)
+    }
+
+    /// Take over a directory handle that a walk opened: it is tracked and
+    /// released like one from [`Mount::lookup_dir`].
+    pub(crate) fn adopt_dir(&self, obj: ObjPtr) -> Arc<DirHandle> {
+        let slot = self.track(obj);
+        Arc::new(DirHandle {
+            mount: self.view.clone(),
+            obj,
+            slot,
+            stamp: self.stamp,
+        })
     }
 
     /// Directory handle for `dir` (normalised, not root): from the cache, or
@@ -1841,6 +1853,45 @@ impl Dfs {
         Ok(ReadDir::new(self.mount.clone(), h, p))
     }
 
+    /// Iterate over the entries of a directory with the metadata of each
+    /// (`dfs_readdirplus`): one call to libdfs per 128 entries instead of
+    /// one [`metadata`](Dfs::metadata) call per entry. Inside libdfs each
+    /// entry still costs a lookup, and a file one size query.
+    ///
+    /// Symbolic links in `path` are followed by the crate, also in the last
+    /// component and with absolute values in any directory. When the last
+    /// component of `path` is missing the error is `ENOENT`, and when the
+    /// path leads to another kind of entry `ENOTDIR`, both with `op`
+    /// `"read_dir_plus"`. A component before the last that is missing is
+    /// `ENOENT` with `op` `"dfs_lookup_rel"`.
+    ///
+    /// [`Error::Unsupported`] for a directory whose own object class is an
+    /// erasure-code class: libdaos attaches memory to the listing position
+    /// on such objects and frees it only at the end of the listing, and a
+    /// failed batch ends this iterator before that. [`Error::MissingSymbol`]
+    /// when the loaded libdfs has no `dfs_readdirplus` or `dfs_obj2id`.
+    pub fn read_dir_plus(&self, path: &str) -> Result<ReadDirPlus> {
+        self.mount.stamp.check()?;
+        let p = path::normalize(path)?;
+        let op = self.mount.enter()?;
+        if let Some(e) = op.backend().lacks("dfs_readdirplus") {
+            return Err(e);
+        }
+        // The path is resolved here, one component at a time, and not by
+        // `dfs_lookup`: for a link that ends in `..` that call fails with
+        // `ENOTSUP` and does not close the directory object it had opened.
+        let mut walk = walk::Walk::resolve(&self.mount, &op, &p, true, "read_dir_plus")?;
+        let h = self.mount.adopt_dir(walk.take_dir("read_dir_plus", &p)?);
+        walk.finish()?;
+        if walk::object_id(&op, h.obj, &p)?.is_erasure_coded() {
+            return Err(Error::Unsupported {
+                what: "a listing with metadata of a directory of an erasure-code class",
+            });
+        }
+        drop(op);
+        Ok(ReadDirPlus::new(self.mount.clone(), h, p))
+    }
+
     // -- removal -----------------------------------------------------------------
 
     /// Remove a file. `EISDIR` for a directory.
@@ -2064,6 +2115,7 @@ const _: () = {
     send_sync::<File>();
     send_sync::<Writer>();
     send_sync::<ReadDir>();
+    send_sync::<ReadDirPlus>();
 };
 
 #[cfg(all(test, feature = "mock"))]

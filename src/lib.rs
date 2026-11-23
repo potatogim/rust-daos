@@ -195,7 +195,7 @@ pub use conn::{Access, Health};
 pub use cont::Container;
 pub use dfs::{
     ConnectOptions, Consistency, Dfs, DirEntry, EffectiveConsistency, File, FileType, Metadata,
-    MountOptions, OpenOptions, ReadDir, Writer, DEFAULT_DIR_CACHE_CAPACITY,
+    MountOptions, OpenOptions, ReadDir, ReadDirPlus, Writer, DEFAULT_DIR_CACHE_CAPACITY,
 };
 pub use error::{DerCode, Error, Result};
 pub use kv::Kv;

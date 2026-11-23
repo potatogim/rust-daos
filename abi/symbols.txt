@@ -84,5 +84,6 @@ dfs_lookup_rel
 dfs_obj2id
 dfs_get_symlink_value
 dfs_move
+dfs_readdirplus
 daos_fini
 dfs_fini

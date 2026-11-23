@@ -308,6 +308,38 @@ fn fork_child_iterator_refuses_buffered_names() {
     assert_eq!(seen, 1_100);
 }
 
+/// The listing with metadata, with more entries than one batch of 128.
+fn fork_child_plus_iterator_refuses_buffered_entries() {
+    let dfs = Dfs::connect_mock(Arc::new(MemDfs::new())).unwrap();
+    dir_with(&dfs, "/d", 300);
+    let mut iter = dfs.read_dir_plus("/d").unwrap();
+    assert!(matches!(iter.next(), Some(Ok(_))));
+    let child = |iter: &mut daos::ReadDirPlus| {
+        if !not_initialized() {
+            return 3;
+        }
+        if !matches!(iter.next(), Some(Err(Error::Forked { .. }))) {
+            return 1;
+        }
+        if iter.next().is_some() {
+            return 2;
+        }
+        0
+    };
+    assert_eq!(fork_and_wait(|| child(&mut iter)), 0);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    assert_eq!(raw_clone_and_wait(|| child(&mut iter)), 0);
+    let mut seen = 1;
+    for e in iter {
+        e.unwrap();
+        seen += 1;
+    }
+    assert_eq!(seen, 300);
+}
+
 /// The listing reached its end: the last names are buffered at the fork.
 fn fork_child_iterator_refuses_the_final_batch() {
     let dfs = Dfs::connect_mock(Arc::new(MemDfs::new())).unwrap();
@@ -382,6 +414,10 @@ fn main() {
         case(
             "fork_child_iterator_refuses_buffered_names",
             fork_child_iterator_refuses_buffered_names,
+        ),
+        case(
+            "fork_child_plus_iterator_refuses_buffered_entries",
+            fork_child_plus_iterator_refuses_buffered_entries,
         ),
         case(
             "fork_child_iterator_refuses_the_final_batch",

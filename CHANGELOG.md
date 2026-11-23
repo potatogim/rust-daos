@@ -112,6 +112,9 @@ minor-version change and are listed here.
   directory `ENOTDIR` or `ENOTEMPTY`, a directory into itself `EINVAL`
   (compared by object id), a symbolic link `Unsupported`. A replace and
   every directory move need `effective_consistency() == Dtx`.
+- `Dfs::read_dir_plus(path)` returns a `ReadDirPlus`, an iterator of
+  `(DirEntry, Metadata)` over `dfs_readdirplus` in batches of 128. A failure
+  inside a batch is returned once and ends the iterator.
 
 ### Changed
 - The crate may start one helper thread ("daos-helper") per backend, at the
@@ -164,6 +167,8 @@ minor-version change and are listed here.
   `rename_dir` over an empty directory) can be removed or moved only through
   a mount with DTX; a mount without it gets `ENOENT` although the entry
   exists.
+- `read_dir_plus` returns `Unsupported` for a directory whose own object
+  class is an erasure-code class.
 - The MR cache state describes the request this process saw before its own
   `daos_init`. When another component initialised libdaos first, or the
   servers supply `CRT_MRC_ENABLE`, the value applied by the library can

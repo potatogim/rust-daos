@@ -464,6 +464,31 @@ pub(crate) fn zeroed_stat() -> stat_t {
     unsafe { std::mem::zeroed() }
 }
 
+/// `struct dirent` of the platform. On 64-bit Linux this is `libc::dirent`,
+/// the layout `dfs_readdirplus` fills (it writes `d_name` only). Elsewhere a
+/// stand-in with that layout, so that the crate compiles.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub(crate) type dirent = libc::dirent;
+
+/// Stand-in for `struct dirent` on platforms without DAOS.
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct dirent {
+    pub d_ino: u64,
+    pub d_off: i64,
+    pub d_reclen: u16,
+    pub d_type: u8,
+    pub d_name: [c_char; 256],
+}
+
+/// A zeroed `dirent`.
+pub(crate) fn zeroed_dirent() -> dirent {
+    // SAFETY: dirent is a plain C struct of integers and a character array;
+    // all-zero is a valid value.
+    unsafe { std::mem::zeroed() }
+}
+
 // Host constants used as DFS flags and modes (`daos_fs.h` defines
 // DFS_RDONLY/DFS_RDWR as the fcntl.h values). Converted once here.
 #[allow(clippy::unnecessary_cast)]

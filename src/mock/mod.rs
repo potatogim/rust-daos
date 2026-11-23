@@ -77,6 +77,9 @@ struct Node {
     mtime: i64,
     /// Value of a symbolic link.
     link: Vec<u8>,
+    /// Object class id the object was made with (0 for a link, which has
+    /// no object).
+    class: u32,
     /// The directory this object was entered in last (for `..`).
     parent: u64,
     /// Directory entries that name this object.
@@ -105,6 +108,25 @@ struct MemObj {
 /// Object id of the root directory.
 const ROOT: u64 = 1;
 
+/// Class of a directory made without one (`OC_S1`).
+const DIR_CLASS: u32 = (1 << 24) | 1;
+/// Class of a file made without one (`OC_SX`).
+const FILE_CLASS: u32 = (1 << 24) | 0xFFFF;
+/// Groups an object gets for a class that asks for as many as possible.
+const MAX_GROUPS: u64 = 8;
+
+/// The upper half of a DAOS object id as `daos_obj_generate_oid` writes it:
+/// object type, redundancy and group count of the class, the count resolved
+/// when the class leaves it open.
+fn oid_hi(class: u32, otype: u64) -> u64 {
+    let redundancy = u64::from(class >> 24);
+    let groups = match u64::from(class & 0xFFFF) {
+        0xFFFF => MAX_GROUPS,
+        n => n,
+    };
+    (otype << 56) | (redundancy << 48) | (groups << 32)
+}
+
 /// Links followed by one lookup before it gives up (`DFS_MAX_RECURSION`).
 const MAX_LINK_DEPTH: u32 = 40;
 
@@ -122,8 +144,8 @@ struct Found {
 }
 
 impl State {
-    /// A new object entered as `name` in directory `dir`.
-    fn add(&mut self, dir: u64, name: &[u8], mode: u32, link: &[u8]) -> u64 {
+    /// A new object of class `class` entered as `name` in directory `dir`.
+    fn add(&mut self, dir: u64, name: &[u8], mode: u32, link: &[u8], class: u32) -> u64 {
         let oid = self.next_oid;
         self.next_oid += 1;
         self.nodes.insert(
@@ -133,6 +155,7 @@ impl State {
                 data: Vec::new(),
                 mtime: now_secs(),
                 link: link.to_vec(),
+                class,
                 parent: dir,
                 names: 0,
                 children: BTreeMap::new(),
@@ -437,6 +460,7 @@ impl MemDfs {
                 data: Vec::new(),
                 mtime: now_secs(),
                 link: Vec::new(),
+                class: DIR_CLASS,
                 parent: ROOT,
                 names: 0,
                 children: BTreeMap::new(),
@@ -2267,7 +2291,7 @@ unsafe impl Raw for MemDfs {
         name: *const c_char,
         mode: mode_t,
         flags: c_int,
-        _cid: u32,
+        cid: u32,
         _chunk_size: u64,
         value: *const c_char,
         obj: *mut *mut dfs_obj_t,
@@ -2306,7 +2330,7 @@ unsafe impl Raw for MemDfs {
             }
             // SAFETY: NUL-terminated value from the caller.
             let value = unsafe { CStr::from_ptr(value) }.to_bytes();
-            st.add(dir, name, mode, value)
+            st.add(dir, name, mode, value, 0)
         } else {
             match existing {
                 Some(oid) => {
@@ -2329,7 +2353,8 @@ unsafe impl Raw for MemDfs {
                     if flags & libc::O_CREAT == 0 {
                         return libc::ENOENT;
                     }
-                    st.add(dir, name, mode, b"")
+                    let class = if cid == 0 { FILE_CLASS } else { cid };
+                    st.add(dir, name, mode, b"", class)
                 }
             }
         };
@@ -2577,7 +2602,7 @@ unsafe impl Raw for MemDfs {
         parent: *mut dfs_obj_t,
         name: *const c_char,
         mode: mode_t,
-        _cid: u32,
+        cid: u32,
     ) -> c_int {
         if let Some(rc) = self.enter("dfs_mkdir") {
             return rc;
@@ -2591,7 +2616,8 @@ unsafe impl Raw for MemDfs {
         if st.child(dir, name).is_some() {
             return libc::EEXIST;
         }
-        st.add(dir, name, sys::S_IFDIR | mode, b"");
+        let class = if cid == 0 { DIR_CLASS } else { cid };
+        st.add(dir, name, sys::S_IFDIR | mode, b"", class);
         0
     }
 
@@ -2793,11 +2819,22 @@ unsafe impl Raw for MemDfs {
             if obj.is_null() || oid.is_null() {
                 return libc::EINVAL;
             }
-            // SAFETY: a pointer this backend created; out-pointer from the
-            // caller.
+            // SAFETY: a pointer this backend created.
+            let o = unsafe { &*(obj as *const MemObj) };
+            let st = self.state.lock().unwrap();
+            let class = st.nodes.get(&o.oid).map_or(0, |n| n.class);
+            // Directories are multi-level KV objects, files byte arrays.
+            let otype = if o.mode & sys::S_IFMT == sys::S_IFDIR {
+                0
+            } else {
+                13
+            };
+            // SAFETY: out-pointer from the caller.
             unsafe {
-                let o = &*(obj as *const MemObj);
-                *oid = daos_obj_id_t { lo: o.oid, hi: 0 };
+                *oid = daos_obj_id_t {
+                    lo: o.oid,
+                    hi: oid_hi(class, otype),
+                };
             }
             0
         };
@@ -2930,6 +2967,79 @@ unsafe impl Raw for MemDfs {
             // to a move onto itself.
             emptied.push(src);
             self.reclaim(&mut st, emptied);
+            0
+        };
+        Some(run())
+    }
+
+    unsafe fn dfs_readdirplus(
+        &self,
+        dfs: *mut dfs_t,
+        obj: *mut dfs_obj_t,
+        anchor: *mut daos_anchor_t,
+        nr: *mut u32,
+        dirs: *mut sys::dirent,
+        stbufs: *mut stat_t,
+    ) -> Option<c_int> {
+        if self.gone("dfs_readdirplus") {
+            return None;
+        }
+        let run = || {
+            if let Some(rc) = self.enter("dfs_readdirplus") {
+                return rc;
+            }
+            tri!(unsafe { self.mount_ro(dfs) });
+            if obj.is_null() {
+                return libc::ENOTDIR;
+            }
+            // SAFETY: a pointer this backend created.
+            let o = unsafe { &*(obj as *const MemObj) };
+            if o.mode & sys::S_IFMT != sys::S_IFDIR {
+                return libc::ENOTDIR;
+            }
+            if nr.is_null() {
+                return libc::EINVAL;
+            }
+            // SAFETY: in/out pointer from the caller.
+            let nr = unsafe { &mut *nr };
+            if *nr == 0 {
+                return 0;
+            }
+            if dirs.is_null() || anchor.is_null() {
+                return libc::EINVAL;
+            }
+            // SAFETY: in/out pointer from the caller.
+            let anchor = unsafe { &mut *anchor };
+            let st = self.state.lock().unwrap();
+            let dir = match st.nodes.get(&o.oid) {
+                Some(dir) => dir,
+                None => return libc::ENOENT,
+            };
+            // The anchor holds the index of the next name.
+            let start = anchor.da_sub_anchors as usize;
+            let mut filled = 0usize;
+            for (name, child) in dir.children.iter().skip(start).take(*nr as usize) {
+                // SAFETY: both arrays hold `*nr` elements; filled < *nr.
+                unsafe {
+                    let d = &mut *dirs.add(filled);
+                    for (i, b) in name.iter().enumerate() {
+                        d.d_name[i] = *b as c_char;
+                    }
+                    d.d_name[name.len()] = 0;
+                    if !stbufs.is_null() {
+                        match st.nodes.get(child) {
+                            Some(e) => Self::fill_stat(e, &mut *stbufs.add(filled)),
+                            None => return libc::ENOENT,
+                        }
+                    }
+                }
+                filled += 1;
+            }
+            anchor.da_sub_anchors = (start + filled) as u64;
+            if start + filled >= dir.children.len() {
+                anchor.da_type = sys::DAOS_ANCHOR_TYPE_EOF;
+            }
+            *nr = filled as u32;
             0
         };
         Some(run())

@@ -249,6 +249,24 @@ impl<'a> Walk<'a> {
         self.stack.iter().map(|d| d.id)
     }
 
+    /// Take the directory the path names out of the walk: its last
+    /// component, or for [`Last::Parent`] the directory on top of the
+    /// stack. The caller owns the handle from here on; after this call the
+    /// walk is only good for [`Walk::finish`]. A missing entry is `ENOENT`
+    /// and any other kind `ENOTDIR`, both with `what` as their operation.
+    pub(crate) fn take_dir(&mut self, what: &'static str, path: &str) -> Result<ObjPtr> {
+        match std::mem::replace(&mut self.last, Last::Absent) {
+            Last::Absent => Err(Error::dfs(what, libc::ENOENT, path)),
+            Last::Entry { obj, mode } if mode & sys::S_IFMT == sys::S_IFDIR => Ok(obj),
+            entry @ Last::Entry { .. } => {
+                // Released with the rest.
+                self.last = entry;
+                Err(Error::dfs(what, libc::ENOTDIR, path))
+            }
+            Last::Parent => Ok(self.stack.pop().expect("the root is there").obj),
+        }
+    }
+
     /// The name of the last component in its parent (empty for
     /// [`Last::Parent`]).
     pub(crate) fn name(&self) -> &CStr {

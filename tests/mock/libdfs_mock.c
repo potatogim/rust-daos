@@ -11,7 +11,7 @@
 // fails with EINVAL on a container that is not a POSIX container.
 //
 // Build variants: -DOMIT_DFS_STAT leaves out a required symbol;
-// -DOMIT_DFS_QUERY leaves out an optional one.
+// -DOMIT_DFS_QUERY and -DOMIT_DFS_READDIRPLUS leave out optional ones.
 //
 // A POSIX container keeps the dfs_attr_t it was created with (in
 // libdaos_mock). dfs_mount refuses a container created with DFS_BALANCED
@@ -24,6 +24,7 @@
 //
 // Calls and error paths only; layouts are checked by the ABI probe.
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -903,6 +904,84 @@ dfs_move(dfs_t *dfs, dfs_obj_t *parent, const char *name, dfs_obj_t *new_parent,
 	pthread_mutex_unlock(&lock);
 	return rc;
 }
+
+#ifndef OMIT_DFS_READDIRPLUS
+/* When set, the next dfs_readdirplus fails in the middle of its batch. */
+static int readdirplus_partial;
+
+void
+mock_readdirplus_fail_in_batch(int on)
+{
+	pthread_mutex_lock(&lock);
+	readdirplus_partial = on;
+	pthread_mutex_unlock(&lock);
+}
+
+/*
+ * As libdfs: names and stat buffers are filled side by side, and *nr is
+ * written only on success. A failure in the middle of a batch leaves the
+ * anchor past the whole batch and the first entry filled.
+ */
+int
+dfs_readdirplus(dfs_t *dfs, dfs_obj_t *obj, daos_anchor_t *anchor, uint32_t *nr,
+		struct dirent *dirs, struct stat *stbufs)
+{
+	int rc;
+
+	ENTER("dfs_readdirplus");
+	EVENT();
+	if (!dfs)
+		return EINVAL;
+	if (!obj || !S_ISDIR(obj->mode))
+		return ENOTDIR;
+	if (*nr == 0)
+		return 0;
+	if (!dirs || !anchor)
+		return EINVAL;
+	pthread_mutex_lock(&lock);
+	if (!obj_entry(obj, &rc)) {
+		pthread_mutex_unlock(&lock);
+		return rc;
+	}
+	size_t         cap   = nents + 1;
+	struct entry **found = calloc(cap, sizeof(*found));
+	char         **names = calloc(cap, sizeof(char *));
+	size_t         count = 0;
+	size_t         skip  = strcmp(obj->path, "/") == 0 ? 1 : strlen(obj->path) + 1;
+	for (size_t i = 0; i < nents; i++)
+		if (is_child(ents[i].path, obj->path))
+			names[count++] = ents[i].path + skip;
+	qsort(names, count, sizeof(char *), cmp_str);
+	for (size_t i = 0; i < count; i++) {
+		char path[4096];
+
+		child(path, obj->path, names[i]);
+		found[i] = find(path);
+	}
+	size_t start = anchor->da_sub_anchors, end = start;
+	while (end < count && end - start < *nr)
+		end++;
+	anchor->da_sub_anchors = end;
+	if (end >= count)
+		anchor->da_type = DAOS_ANCHOR_TYPE_EOF;
+	int partial         = readdirplus_partial;
+	readdirplus_partial = 0;
+	rc                  = 0;
+	for (size_t i = start; i < end && rc == 0; i++) {
+		snprintf(dirs[i - start].d_name, sizeof(dirs[i - start].d_name), "%s", names[i]);
+		if (stbufs)
+			fill(found[i], &stbufs[i - start]);
+		if (partial)
+			rc = EIO;
+	}
+	if (rc == 0)
+		*nr = (uint32_t)(end - start);
+	free(found);
+	free(names);
+	pthread_mutex_unlock(&lock);
+	return rc;
+}
+#endif
 
 #ifndef OMIT_DFS_QUERY
 int

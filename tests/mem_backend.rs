@@ -1088,3 +1088,75 @@ fn rename_moves_and_replaces() {
     ));
     assert!(plain.exists("/mover").unwrap());
 }
+
+#[test]
+fn read_dir_plus_pairs_names_with_metadata() {
+    use daos::FileType;
+    let (m, dfs) = mount();
+    dfs.create_dir("/empty").unwrap();
+    assert_eq!(dfs.read_dir_plus("/empty").unwrap().count(), 0);
+    // 300 entries: files of different sizes and modes, and directories.
+    dfs.create_dir("/big").unwrap();
+    for i in 0..300usize {
+        let path = format!("/big/e{i:03}");
+        if i % 7 == 0 {
+            dfs.create_dir(&path).unwrap();
+            continue;
+        }
+        let mode = [0o644, 0o600, 0o640, 0o755][i % 4];
+        let f = dfs
+            .open_with(
+                &path,
+                OpenOptions::new().write(true).create_new(true).mode(mode),
+            )
+            .unwrap();
+        f.write_all_at(&vec![b'x'; i * 3], 0).unwrap();
+        f.close().unwrap();
+    }
+    let calls = m.calls("dfs_readdirplus");
+    let mut listed: Vec<(String, FileType, u64, u32)> = dfs
+        .read_dir_plus("/big")
+        .unwrap()
+        .map(|e| {
+            let (entry, md) = e.unwrap();
+            (entry.path(), md.file_type(), md.len(), md.mode())
+        })
+        .collect();
+    // Three batches of 128: the last one ends the listing.
+    assert_eq!(m.calls("dfs_readdirplus"), calls + 3);
+    assert_eq!(listed.len(), 300);
+    listed.sort_by(|a, b| a.0.cmp(&b.0));
+    let stats = m.calls("dfs_stat");
+    for (i, (path, kind, len, mode)) in listed.iter().enumerate() {
+        assert_eq!(path, &format!("/big/e{i:03}"));
+        let md = dfs.metadata(path).unwrap();
+        assert_eq!(
+            (md.file_type(), md.len(), md.mode()),
+            (*kind, *len, *mode),
+            "{path}"
+        );
+        if i % 7 == 0 {
+            assert_eq!(*kind, FileType::Dir, "{path}");
+        } else {
+            assert_eq!((*kind, *len), (FileType::File, (i * 3) as u64), "{path}");
+            assert_eq!(mode & 0o7777, [0o644, 0o600, 0o640, 0o755][i % 4], "{path}");
+        }
+    }
+    assert_eq!(
+        m.calls("dfs_stat"),
+        stats + 300,
+        "the listing made no stat call"
+    );
+    // The root, and a path that is not a directory.
+    let root: Vec<String> = dfs
+        .read_dir_plus("/")
+        .unwrap()
+        .map(|e| e.unwrap().0.path())
+        .collect();
+    assert_eq!(root, ["/big", "/empty"]);
+    assert_eq!(
+        errno(&dfs.read_dir_plus("/big/e001").unwrap_err()),
+        Some(libc::ENOTDIR)
+    );
+    assert!(dfs.read_dir_plus("/missing").unwrap_err().is_not_found());
+}

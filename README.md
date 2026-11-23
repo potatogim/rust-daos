@@ -139,7 +139,7 @@ cargo run --example kv -- tank objects
 | `Dfs::read`, `read_range_into`, `write` | Whole-object helpers. |
 | `Dfs::metadata`, `try_metadata`, `exists` | `stat`. |
 | `Dfs::file_type`, `try_file_type`, `ReadDir::file_type_of` | The type of an entry without its size (see "Listing"). |
-| `Dfs::create_dir`, `create_dir_all`, `read_dir` | Directories. |
+| `Dfs::create_dir`, `create_dir_all`, `read_dir`, `read_dir_plus` | Directories. |
 | `Dfs::remove_file`, `remove_dir`, `remove_dir_all`, `remove_all` | Removal. |
 | `Dfs::rename`, `rename_dir` | Move a file or a directory inside the mount (see "Moving entries"). |
 | `Dfs::close(timeout)` | Release every handle of the mount and unmount. |
@@ -210,6 +210,15 @@ without the size query that `metadata` makes for a file:
 Neither follows a symbolic link in the last component: a link is
 `FileType::Symlink`, also when its target is missing. Both need
 `dfs_lookup_rel` in the loaded library.
+
+`Dfs::read_dir_plus` returns each entry with its `Metadata`
+(`dfs_readdirplus`), 128 per call: the lookups and size queries still happen
+inside libdfs, but in one call per batch. In one measurement on DAOS 2.8.1
+with three engines, 300 entries took 68 ms this way and 108 ms with one
+`metadata` call each. When libdfs fails inside a batch, it has already moved
+past it, so the iterator returns the error once and ends; list again to
+retry. A directory whose own object class is an erasure-code class is
+refused with `Unsupported` (see "Known limitations").
 
 ### Moving entries
 
@@ -718,7 +727,8 @@ have their own registry.
   erasure-code class: dropping the `ReadDir` before its end leaves that memory
   allocated inside libdfs. Directories get replicated classes by default, so
   this needs an erasure-code class chosen for directories on purpose. Iterate
-  such directories to the end.
+  such directories to the end. `Dfs::read_dir_plus` refuses such a directory
+  with `Error::Unsupported`, because a failed batch ends its listing early.
 - Three-way replication, erasure-code classes and redundancy at node level
   are untested (see the table above).
 - Not offered: event queues and asynchronous calls, container attributes,
@@ -843,8 +853,7 @@ DFS; pool creation and other management calls; handle sharing between
 processes; non-Linux platforms at run time; the items under "Known
 limitations".
 
-Roadmap: `read_dir_plus`, `set_len`, vectored I/O and directory
-handles; extent maps and key enumeration of erasure-code objects; container
+Roadmap: `set_len`, vectored I/O and directory handles; extent maps and key enumeration of erasure-code objects; container
 and pool attributes; symlinks and xattrs; unified namespace paths; an
 event-queue layer for asynchronous calls; fork support that reconnects in the
 child; several systems per process.
