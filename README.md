@@ -138,6 +138,7 @@ cargo run --example kv -- tank objects
 | `Dfs::writer` / `Writer` | Sequential writer, implements `std::io::Write`. |
 | `Dfs::read`, `read_range_into`, `write` | Whole-object helpers. |
 | `Dfs::metadata`, `try_metadata`, `exists` | `stat`. |
+| `Dfs::file_type`, `try_file_type`, `ReadDir::file_type_of` | The type of an entry without its size (see "Listing"). |
 | `Dfs::create_dir`, `create_dir_all`, `read_dir` | Directories. |
 | `Dfs::remove_file`, `remove_dir`, `remove_dir_all`, `remove_all` | Removal. |
 | `Dfs::close(timeout)` | Release every handle of the mount and unmount. |
@@ -188,6 +189,22 @@ detected. The cached handle still points at the renamed directory, so paths
 below the old name keep resolving to its new place until the handle leaves
 the cache. Set `dir_cache_capacity` to 0 when other writers rename
 directories that this process uses.
+
+### Listing
+
+`Dfs::read_dir` returns names only, 1024 per `dfs_iterate` call; DFS does
+not store the type next to the name. Two calls give the type of an entry
+without the size query that `metadata` makes for a file:
+
+- `Dfs::file_type(path)` and `try_file_type(path)` (`None` for a missing
+  path) look the last component up in its parent directory.
+- `ReadDir::file_type_of(&entry)` does the same through the directory handle
+  of the listing, with the bytes of the name as listed, so it also answers
+  for names that are not UTF-8. It accepts entries of its own listing only.
+
+Neither follows a symbolic link in the last component: a link is
+`FileType::Symlink`, also when its target is missing. Both need
+`dfs_lookup_rel` in the loaded library.
 
 ### Consistency
 

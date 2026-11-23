@@ -80,5 +80,6 @@ daos_tx_close
 daos_tx_restart
 daos_tx_hdl2epoch
 dfs_query
+dfs_lookup_rel
 daos_fini
 dfs_fini

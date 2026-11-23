@@ -875,6 +875,7 @@ mod tests {
         ("dfs_init", ErrorScope::Runtime),
         ("dfs_iterate", ErrorScope::Entry),
         ("dfs_lookup", ErrorScope::Entry),
+        ("dfs_lookup_rel", ErrorScope::Entry),
         ("dfs_mkdir", ErrorScope::Entry),
         ("dfs_mount", ErrorScope::Mount),
         ("dfs_open", ErrorScope::Entry),

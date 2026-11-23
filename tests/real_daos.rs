@@ -21,8 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::*;
 use daos::{
-    ConnectOptions, Consistency, Dfs, EffectiveConsistency, Error, ErrorClass, ErrorScope, Health,
-    InitOptions, OpenOptions,
+    ConnectOptions, Consistency, Dfs, EffectiveConsistency, Error, ErrorClass, ErrorScope,
+    FileType, Health, InitOptions, OpenOptions,
 };
 
 const ROOT: &str = "/daos-crate-test";
@@ -942,6 +942,117 @@ fn mount_consistency_on_a_relaxed_container() {
     finish(dfs, &base);
 }
 
+/// Build a small local tree with symbolic links and copy it to
+/// `<base>/tree` of the test container with `daos filesystem copy`, which
+/// stores each link value as it is. Returns the path of the copy.
+///
+/// ```text
+/// tree/data/f              a file
+/// tree/dir                 an empty directory
+/// tree/sub/rel       ->    ../data/f
+/// tree/sub/abs       ->    <base>/tree/data/f
+/// tree/sub/absdir    ->    <base>/tree/data
+/// tree/sub/reldir    ->    ../data
+/// tree/sub/dangling  ->    nowhere
+/// ```
+fn copy_link_tree(e: &Env, base: &str) -> String {
+    use std::os::unix::fs::symlink;
+    let local = std::env::temp_dir().join(format!("rust-daos-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    let tree = local.join("tree");
+    let copy = format!("{base}/tree");
+    for dir in ["data", "dir", "sub"] {
+        std::fs::create_dir_all(tree.join(dir)).unwrap();
+    }
+    std::fs::write(tree.join("data/f"), b"payload").unwrap();
+    symlink("../data/f", tree.join("sub/rel")).unwrap();
+    symlink(format!("{copy}/data/f"), tree.join("sub/abs")).unwrap();
+    symlink(format!("{copy}/data"), tree.join("sub/absdir")).unwrap();
+    symlink("../data", tree.join("sub/reldir")).unwrap();
+    symlink("nowhere", tree.join("sub/dangling")).unwrap();
+    let src = tree.display().to_string();
+    let dst = format!("daos://{}/{}{copy}", e.pool, e.cont);
+    let mut args = vec!["filesystem", "copy", "--src", &src, "--dst", &dst];
+    if let Some(sys) = &e.sys {
+        args.extend(["--sys-name", sys]);
+    }
+    let out = daos_tool(&args);
+    let _ = std::fs::remove_dir_all(&local);
+    assert!(
+        out.status.success(),
+        "daos filesystem copy: {:?}\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    copy
+}
+
+/// Entry types of a tree with symbolic links, by path and from a listing.
+fn links_types_and_layout() {
+    let (e, dfs, base) = setup();
+    let tree = copy_link_tree(&e, &base);
+    let at = |rest: &str| format!("{tree}/{rest}");
+    for (rest, want) in [
+        ("data/f", FileType::File),
+        ("data", FileType::Dir),
+        ("dir", FileType::Dir),
+        ("sub/rel", FileType::Symlink),
+        ("sub/abs", FileType::Symlink),
+        ("sub/absdir", FileType::Symlink),
+        ("sub/reldir", FileType::Symlink),
+        ("sub/dangling", FileType::Symlink),
+    ] {
+        assert_eq!(dfs.file_type(&at(rest)).unwrap(), want, "{rest}");
+        assert_eq!(dfs.try_file_type(&at(rest)).unwrap(), Some(want), "{rest}");
+    }
+    assert_eq!(dfs.file_type("/").unwrap(), FileType::Dir);
+    assert_eq!(dfs.try_file_type(&at("missing")).unwrap(), None);
+    assert_eq!(dfs.try_file_type(&at("missing/below")).unwrap(), None);
+    let e2 = dfs.file_type(&at("sub/dangling/x")).unwrap_err();
+    println!("a dangling link used as a directory: {e2}");
+
+    // The same answers from a listing, by the bytes of each name.
+    let types_in = |dir: &str| {
+        let mut listing = dfs.read_dir(&at(dir)).unwrap();
+        let entries: Vec<daos::DirEntry> = listing.by_ref().map(|e| e.unwrap()).collect();
+        let mut found: Vec<(String, FileType)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    listing.file_type_of(e).unwrap(),
+                )
+            })
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    };
+    let named = |names: &[(&str, FileType)]| -> Vec<(String, FileType)> {
+        names.iter().map(|(n, t)| (n.to_string(), *t)).collect()
+    };
+    assert_eq!(
+        types_in(""),
+        named(&[
+            ("data", FileType::Dir),
+            ("dir", FileType::Dir),
+            ("sub", FileType::Dir)
+        ])
+    );
+    assert_eq!(types_in("data"), named(&[("f", FileType::File)]));
+    assert_eq!(
+        types_in("sub"),
+        named(&[
+            ("abs", FileType::Symlink),
+            ("absdir", FileType::Symlink),
+            ("dangling", FileType::Symlink),
+            ("rel", FileType::Symlink),
+            ("reldir", FileType::Symlink),
+        ])
+    );
+    finish(dfs, &base);
+}
+
 fn helper_mount_mode() {
     let e = env();
     unsafe { daos::init(&InitOptions::default()) }.unwrap();
@@ -1084,6 +1195,7 @@ fn main() {
             run: mount_consistency_on_a_relaxed_container,
             env: &[("DFS_USE_DTX", None)],
         },
+        case("links_types_and_layout", links_types_and_layout),
         case("helper_mount_mode", helper_mount_mode),
         case("helper_remove_recreate", helper_remove_recreate),
         case("helper_exists", helper_exists),

@@ -9,7 +9,12 @@
 //! without force, `EPERM` for writes on a read-only mount or handle, `EINVAL`
 //! for reading through a handle opened without `S_IFREG`, batch-limited
 //! `dfs_iterate` with an anchor, and handles of a removed directory that, like in libdfs, still accept
-//! creates (the new entries are unreachable by path). It also
+//! creates (the new entries are unreachable by path). The tree is a set of
+//! objects with directory entries that name them: a handle follows its
+//! object, and a removed name leaves an emptied object behind, as a punched
+//! object stays in DAOS. Symbolic links are followed as `dfs_lookup` does,
+//! which refuses a link with an absolute value outside the root directory
+//! (`EINVAL`). It also
 //! offers call counters, fault injection and pause points for tests.
 //!
 //! Pool `"missing"` and containers whose name starts with `"missing"` do not
@@ -64,11 +69,19 @@ pub type MemDaos = MemDfs;
 /// allocating absurd amounts by accident).
 const MAX_FILE_SIZE: usize = 1 << 34;
 
-struct Entry {
-    oid: u64,
+/// One object of the tree: a file, a directory or a symbolic link.
+struct Node {
     mode: u32,
     data: Vec<u8>,
     mtime: i64,
+    /// Value of a symbolic link.
+    link: Vec<u8>,
+    /// The directory this object was entered in last (for `..`).
+    parent: u64,
+    /// Directory entries that name this object.
+    names: u32,
+    /// Entries of a directory: name and object.
+    children: BTreeMap<Vec<u8>, u64>,
 }
 
 struct MemMount {
@@ -77,15 +90,178 @@ struct MemMount {
 }
 
 struct MemObj {
-    path: Vec<u8>,
     oid: u64,
+    /// The directory and the name this handle was opened through; libdfs
+    /// keeps both and uses them for `dfs_ostat`.
+    parent: u64,
+    name: Vec<u8>,
     mode: u32,
     flags: c_int,
 }
 
+/// Object id of the root directory.
+const ROOT: u64 = 1;
+
+/// Links followed by one lookup before it gives up (`DFS_MAX_RECURSION`).
+const MAX_LINK_DEPTH: u32 = 40;
+
 struct State {
-    entries: BTreeMap<Vec<u8>, Entry>,
+    nodes: HashMap<u64, Node>,
     next_oid: u64,
+}
+
+/// What a lookup ends on: the object, and the directory and name it was
+/// found under.
+struct Found {
+    oid: u64,
+    parent: u64,
+    name: Vec<u8>,
+}
+
+impl State {
+    /// A new object entered as `name` in directory `dir`.
+    fn add(&mut self, dir: u64, name: &[u8], mode: u32, link: &[u8]) -> u64 {
+        let oid = self.next_oid;
+        self.next_oid += 1;
+        self.nodes.insert(
+            oid,
+            Node {
+                mode,
+                data: Vec::new(),
+                mtime: now_secs(),
+                link: link.to_vec(),
+                parent: dir,
+                names: 0,
+                children: BTreeMap::new(),
+            },
+        );
+        self.enter_name(dir, name, oid);
+        oid
+    }
+
+    /// Enter object `oid` as `name` in directory `dir`.
+    fn enter_name(&mut self, dir: u64, name: &[u8], oid: u64) {
+        let Some(d) = self.nodes.get_mut(&dir) else {
+            return;
+        };
+        let before = d.children.insert(name.to_vec(), oid);
+        self.count_name(before, -1);
+        self.count_name(Some(oid), 1);
+    }
+
+    /// Take `name` out of directory `dir`.
+    fn drop_name(&mut self, dir: u64, name: &[u8]) {
+        let gone = self
+            .nodes
+            .get_mut(&dir)
+            .and_then(|d| d.children.remove(name));
+        self.count_name(gone, -1);
+    }
+
+    /// One directory entry more or less names object `oid`.
+    fn count_name(&mut self, oid: Option<u64>, by: i32) {
+        if let Some(n) = oid.and_then(|oid| self.nodes.get_mut(&oid)) {
+            n.names = n.names.saturating_add_signed(by);
+        }
+    }
+
+    /// The object entered as `name` in directory `dir`.
+    fn child(&self, dir: u64, name: &[u8]) -> Option<u64> {
+        self.nodes.get(&dir)?.children.get(name).copied()
+    }
+
+    /// Empty an object whose name was removed, with everything below a
+    /// directory, and give back the memory of its content. The object
+    /// itself stays for the handles opened on it before: a file reads
+    /// nothing, a directory lists only what is created through such a
+    /// handle afterwards. Every object touched is added to `emptied`, for
+    /// the caller to drop those that nothing refers to any more.
+    fn punch(&mut self, oid: u64, emptied: &mut Vec<u64>) {
+        let Some(n) = self.nodes.get_mut(&oid) else {
+            return;
+        };
+        n.data = Vec::new();
+        emptied.push(oid);
+        let below: Vec<u64> = std::mem::take(&mut n.children).into_values().collect();
+        for c in below {
+            self.count_name(Some(c), -1);
+            self.punch(c, emptied);
+        }
+    }
+
+    /// True when a directory entry names object `oid`.
+    fn is_named(&self, oid: u64) -> bool {
+        self.nodes.get(&oid).is_some_and(|n| n.names > 0)
+    }
+
+    /// Resolve `path` from directory `root`, as `lookup_rel_path` of libdfs
+    /// does: a link in the middle is followed, the last component only with
+    /// `follow_last`; an absolute path is accepted from the root directory
+    /// only, which also makes an absolute link value outside the root
+    /// directory `EINVAL`; `..` climbs one level and must be followed by a
+    /// name.
+    fn walk(
+        &self,
+        root: u64,
+        path: &[u8],
+        follow_last: bool,
+        depth: u32,
+    ) -> std::result::Result<Found, c_int> {
+        if depth >= MAX_LINK_DEPTH {
+            return Err(libc::ELOOP);
+        }
+        if path.first() == Some(&b'/') && root != ROOT {
+            return Err(libc::EINVAL);
+        }
+        let start = self.nodes.get(&root).ok_or(libc::ENOENT)?;
+        let mut cur = Found {
+            oid: root,
+            parent: start.parent,
+            name: if root == ROOT {
+                b"/".to_vec()
+            } else {
+                Vec::new()
+            },
+        };
+        let mut tokens = path
+            .split(|b| *b == b'/')
+            .filter(|c| !c.is_empty())
+            .peekable();
+        while let Some(token) = tokens.next() {
+            let node = self.nodes.get(&cur.oid).ok_or(libc::ENOENT)?;
+            if node.mode & sys::S_IFMT != sys::S_IFDIR {
+                return Err(libc::ENOTDIR);
+            }
+            if token == b".." {
+                if cur.oid == ROOT {
+                    return Err(libc::ENOENT);
+                }
+                if tokens.peek().map_or(true, |t| *t == b"..") {
+                    return Err(libc::ENOTSUP);
+                }
+                let up = self.nodes.get(&node.parent).ok_or(libc::ENOENT)?;
+                cur = Found {
+                    oid: node.parent,
+                    parent: up.parent,
+                    name: Vec::new(),
+                };
+                continue;
+            }
+            let child = *node.children.get(token).ok_or(libc::ENOENT)?;
+            let entry = self.nodes.get(&child).ok_or(libc::ENOENT)?;
+            let last = tokens.peek().is_none();
+            if entry.mode & sys::S_IFMT == sys::S_IFLNK && (!last || follow_last) {
+                cur = self.walk(cur.oid, &entry.link, true, depth + 1)?;
+            } else {
+                cur = Found {
+                    oid: child,
+                    parent: cur.oid,
+                    name: token.to_vec(),
+                };
+            }
+        }
+        Ok(cur)
+    }
 }
 
 struct Fault {
@@ -173,6 +349,9 @@ pub struct MemDfs {
     objects: AtomicUsize,
     created: AtomicUsize,
     mounts: AtomicUsize,
+    /// Open handles per object. An object without a name is kept as long
+    /// as one of them is open.
+    handles: Mutex<HashMap<u64, usize>>,
     daos: daos::Daos,
     iterate_stall: AtomicBool,
     iterate_null_name: AtomicBool,
@@ -200,6 +379,10 @@ pub struct MemDfs {
     /// The flags of every `dfs_mount` call, in order.
     #[cfg(all(test, feature = "mock"))]
     mount_flags: Mutex<Vec<c_int>>,
+    /// Every `dfs_lookup_rel` call that reached the tree: the name, the
+    /// flags, and whether the stat pointer was NULL.
+    #[cfg(all(test, feature = "mock"))]
+    rel_lookups: Mutex<Vec<(Vec<u8>, c_int, bool)>>,
 }
 
 /// One line of the call log of the in-memory backend.
@@ -237,54 +420,28 @@ fn now_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Place of the entries created through a handle of a removed directory with
-/// object ID `oid`. Starts with a NUL byte, so no path can reach it.
-fn orphan_dir(oid: u64) -> Vec<u8> {
-    format!("\0orphan/{oid}").into_bytes()
-}
-
-fn parent_of(path: &[u8]) -> &[u8] {
-    match path.iter().rposition(|b| *b == b'/') {
-        Some(0) | None => b"/",
-        Some(i) => &path[..i],
-    }
-}
-
-fn child_path(dir: &[u8], name: &[u8]) -> Vec<u8> {
-    let mut p = dir.to_vec();
-    if p != b"/" {
-        p.push(b'/');
-    }
-    p.extend_from_slice(name);
-    p
-}
-
-fn is_below(path: &[u8], dir: &[u8]) -> bool {
-    if dir == b"/" {
-        return path != b"/";
-    }
-    path.len() > dir.len() && path.starts_with(dir) && path[dir.len()] == b'/'
-}
-
 impl MemDfs {
     /// An empty file system with only the root directory.
     pub fn new() -> MemDfs {
-        let mut entries = BTreeMap::new();
-        entries.insert(
-            b"/".to_vec(),
-            Entry {
-                oid: 1,
+        let mut nodes = HashMap::new();
+        nodes.insert(
+            ROOT,
+            Node {
                 mode: sys::S_IFDIR | 0o755,
                 data: Vec::new(),
                 mtime: now_secs(),
+                link: Vec::new(),
+                parent: ROOT,
+                names: 0,
+                children: BTreeMap::new(),
             },
         );
         MemDfs {
             stamp: Stamp::now(),
             registry: Registry::default(),
             state: Mutex::new(State {
-                entries,
-                next_oid: 2,
+                nodes,
+                next_oid: ROOT + 1,
             }),
             daos_ready: AtomicBool::new(false),
             dfs_ready: AtomicBool::new(false),
@@ -295,6 +452,7 @@ impl MemDfs {
             objects: AtomicUsize::new(0),
             created: AtomicUsize::new(0),
             mounts: AtomicUsize::new(0),
+            handles: Mutex::new(HashMap::new()),
             daos: daos::Daos::default(),
             iterate_stall: AtomicBool::new(false),
             iterate_null_name: AtomicBool::new(false),
@@ -314,7 +472,16 @@ impl MemDfs {
             variables: Mutex::new(HashMap::new()),
             #[cfg(all(test, feature = "mock"))]
             mount_flags: Mutex::new(Vec::new()),
+            #[cfg(all(test, feature = "mock"))]
+            rel_lookups: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Every `dfs_lookup_rel` call that reached the tree so far: the name,
+    /// the flags, and whether the stat pointer was NULL.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn rel_lookups(&self) -> Vec<(Vec<u8>, c_int, bool)> {
+        self.rel_lookups.lock().unwrap().clone()
     }
 
     /// Report the optional function `name` as absent (or present again).
@@ -735,53 +902,114 @@ impl MemDfs {
         Some(rc)
     }
 
-    fn new_obj(&self, path: Vec<u8>, oid: u64, mode: u32, flags: c_int) -> *mut dfs_obj_t {
+    fn new_obj(&self, found: Found, mode: u32, flags: c_int) -> *mut dfs_obj_t {
         self.objects.fetch_add(1, Ordering::SeqCst);
         self.created.fetch_add(1, Ordering::SeqCst);
+        *self.handles.lock().unwrap().entry(found.oid).or_insert(0) += 1;
         Box::into_raw(Box::new(MemObj {
-            path,
-            oid,
+            oid: found.oid,
+            parent: found.parent,
+            name: found.name,
             mode,
             flags,
         })) as *mut dfs_obj_t
     }
 
-    /// Resolve a parent directory handle (NULL = root) to its path.
-    unsafe fn parent_path(
-        &self,
-        st: &State,
-        parent: *mut dfs_obj_t,
-    ) -> std::result::Result<Vec<u8>, c_int> {
+    /// Drop every object of `candidates` that has neither a name nor an
+    /// open handle, with what such a directory still held.
+    fn reclaim(&self, st: &mut State, mut candidates: Vec<u64>) {
+        while let Some(oid) = candidates.pop() {
+            if oid == ROOT || self.handles.lock().unwrap().contains_key(&oid) || st.is_named(oid) {
+                continue;
+            }
+            if let Some(node) = st.nodes.remove(&oid) {
+                for c in node.children.into_values() {
+                    st.count_name(Some(c), -1);
+                    candidates.push(c);
+                }
+            }
+        }
+    }
+
+    /// Objects this backend holds, and the bytes their content keeps
+    /// allocated.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn stored(&self) -> (usize, usize) {
+        let st = self.state.lock().unwrap();
+        (
+            st.nodes.len(),
+            st.nodes.values().map(|n| n.data.capacity()).sum(),
+        )
+    }
+
+    /// The directory object of a parent handle (NULL = root). Like libdfs,
+    /// a handle of a removed directory still names the removed object:
+    /// entries created through it land there, out of reach of any path.
+    unsafe fn dir_of(parent: *mut dfs_obj_t) -> std::result::Result<u64, c_int> {
         if parent.is_null() {
-            return Ok(b"/".to_vec());
+            return Ok(ROOT);
         }
         // SAFETY: the caller passes a pointer this backend created.
         let p = unsafe { &*(parent as *const MemObj) };
         if p.mode & sys::S_IFMT != sys::S_IFDIR {
             return Err(libc::ENOTDIR);
         }
-        match st.entries.get(&p.path) {
-            Some(e) if e.oid == p.oid => Ok(p.path.clone()),
-            // Like libdfs: a handle of a removed directory still names the
-            // removed object. Entries created through it land there, out of
-            // reach of any path; lookups through it see only those.
-            _ => Ok(orphan_dir(p.oid)),
-        }
+        Ok(p.oid)
     }
 
-    unsafe fn obj_entry<'a>(
-        &self,
-        st: &'a mut State,
+    /// The handle and the object behind it.
+    unsafe fn obj_node(
+        st: &mut State,
         obj: *mut dfs_obj_t,
-    ) -> std::result::Result<(&'a MemObj, &'a mut Entry), c_int> {
+    ) -> std::result::Result<(&MemObj, &mut Node), c_int> {
         if obj.is_null() {
             return Err(libc::EINVAL);
         }
         // SAFETY: the caller passes a pointer this backend created.
         let o = unsafe { &*(obj as *const MemObj) };
-        match st.entries.get_mut(&o.path) {
-            Some(e) if e.oid == o.oid => Ok((o, e)),
-            _ => Err(libc::ENOENT),
+        match st.nodes.get_mut(&o.oid) {
+            Some(n) => Ok((o, n)),
+            None => Err(libc::ENOENT),
+        }
+    }
+
+    /// Create the symbolic link `path` with `value` on the mount of `dfs`,
+    /// through `dfs_open` of this backend.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn symlink(&self, dfs: &crate::Dfs, path: &str, value: &str) {
+        let raw = dfs.mount.cookie() as *mut dfs_t;
+        let (dir, name) = crate::path::split_parent(path).expect("not the root");
+        let dir = std::ffi::CString::new(dir).unwrap();
+        let name = std::ffi::CString::new(name).unwrap();
+        let value = std::ffi::CString::new(value).unwrap();
+        let mut parent: *mut dfs_obj_t = std::ptr::null_mut();
+        let mut link: *mut dfs_obj_t = std::ptr::null_mut();
+        // SAFETY: a live mount of this backend; NUL-terminated strings and
+        // out-pointers to locals; every handle is released once.
+        unsafe {
+            let rc = self.dfs_lookup(
+                raw,
+                dir.as_ptr(),
+                libc::O_RDWR,
+                &mut parent,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert_eq!(rc, 0, "lookup of the directory of {path}");
+            let rc = self.dfs_open(
+                raw,
+                parent,
+                name.as_ptr(),
+                sys::S_IFLNK | 0o777,
+                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                0,
+                0,
+                value.as_ptr(),
+                &mut link,
+            );
+            assert_eq!(rc, 0, "creating the link {path}");
+            assert_eq!(self.dfs_release(link), 0);
+            assert_eq!(self.dfs_release(parent), 0);
         }
     }
 
@@ -811,10 +1039,10 @@ impl MemDfs {
         Ok(b)
     }
 
-    fn fill_stat(e: &Entry, out: &mut stat_t) {
+    fn fill_stat(e: &Node, out: &mut stat_t) {
         *out = sys::zeroed_stat();
         out.st_mode = e.mode as _;
-        out.st_size = e.data.len() as _;
+        out.st_size = e.data.len().max(e.link.len()) as _;
         // SAFETY: no preconditions.
         out.st_uid = unsafe { libc::geteuid() } as _;
         // SAFETY: no preconditions.
@@ -1953,17 +2181,10 @@ unsafe impl Raw for MemDfs {
             return libc::EINVAL;
         }
         let st = self.state.lock().unwrap();
-        // Walk the components so that a file in the middle gives ENOTDIR.
-        let mut cur: Vec<u8> = b"/".to_vec();
-        for comp in p.split(|b| *b == b'/').filter(|c| !c.is_empty()) {
-            match st.entries.get(&cur) {
-                Some(e) if e.mode & sys::S_IFMT == sys::S_IFDIR => {}
-                Some(_) => return libc::ENOTDIR,
-                None => return libc::ENOENT,
-            }
-            cur = child_path(&cur, comp);
-        }
-        let e = match st.entries.get(&cur) {
+        // Component by component, so that a file in the middle gives
+        // ENOTDIR and links are followed.
+        let found = tri!(st.walk(ROOT, &p, flags & libc::O_NOFOLLOW == 0, 0));
+        let e = match st.nodes.get(&found.oid) {
             Some(e) => e,
             None => return libc::ENOENT,
         };
@@ -1975,7 +2196,7 @@ unsafe impl Raw for MemDfs {
             // SAFETY: out-pointer from the caller.
             Self::fill_stat(e, unsafe { &mut *stbuf });
         }
-        let o = self.new_obj(cur, e.oid, e.mode, flags);
+        let o = self.new_obj(found, e.mode, flags);
         // SAFETY: out-pointer from the caller.
         unsafe { *obj = o };
         0
@@ -1990,7 +2211,7 @@ unsafe impl Raw for MemDfs {
         flags: c_int,
         _cid: u32,
         _chunk_size: u64,
-        _value: *const c_char,
+        value: *const c_char,
         obj: *mut *mut dfs_obj_t,
     ) -> c_int {
         if let Some(rc) = self.enter("dfs_open") {
@@ -2006,48 +2227,60 @@ unsafe impl Raw for MemDfs {
         if obj.is_null() {
             return libc::EINVAL;
         }
-        if mode & sys::S_IFMT != sys::S_IFREG {
-            return libc::EINVAL; // only files are opened through this crate
+        let kind = mode & sys::S_IFMT;
+        if kind != sys::S_IFREG && kind != sys::S_IFLNK {
+            return libc::EINVAL; // directories are made with dfs_mkdir
         }
         let mut st = self.state.lock().unwrap();
-        let dir = tri!(unsafe { self.parent_path(&st, parent) });
+        let dir = tri!(unsafe { Self::dir_of(parent) });
         let name = tri!(unsafe { Self::name_of(name) });
-        let path = child_path(&dir, name);
-        let oid = match st.entries.get_mut(&path) {
-            Some(e) => {
-                if flags & libc::O_CREAT != 0 && flags & libc::O_EXCL != 0 {
-                    return libc::EEXIST;
-                }
-                if e.mode & sys::S_IFMT != sys::S_IFREG {
-                    return libc::EINVAL;
-                }
-                if flags & libc::O_TRUNC != 0 {
-                    if ro {
-                        return libc::EPERM;
-                    }
-                    e.data.clear();
-                }
-                e.oid
+        let existing = st.child(dir, name);
+        let oid = if kind == sys::S_IFLNK {
+            // libdfs makes a link here and never opens one.
+            if flags & libc::O_CREAT == 0 {
+                return libc::ENOTSUP;
             }
-            None => {
-                if flags & libc::O_CREAT == 0 {
-                    return libc::ENOENT;
+            if value.is_null() {
+                return libc::EINVAL;
+            }
+            if existing.is_some() {
+                return libc::EEXIST;
+            }
+            // SAFETY: NUL-terminated value from the caller.
+            let value = unsafe { CStr::from_ptr(value) }.to_bytes();
+            st.add(dir, name, mode, value)
+        } else {
+            match existing {
+                Some(oid) => {
+                    if flags & libc::O_CREAT != 0 && flags & libc::O_EXCL != 0 {
+                        return libc::EEXIST;
+                    }
+                    let e = st.nodes.get_mut(&oid).expect("an entry names an object");
+                    if e.mode & sys::S_IFMT != sys::S_IFREG {
+                        return libc::EINVAL;
+                    }
+                    if flags & libc::O_TRUNC != 0 {
+                        if ro {
+                            return libc::EPERM;
+                        }
+                        e.data.clear();
+                    }
+                    oid
                 }
-                let oid = st.next_oid;
-                st.next_oid += 1;
-                st.entries.insert(
-                    path.clone(),
-                    Entry {
-                        oid,
-                        mode,
-                        data: Vec::new(),
-                        mtime: now_secs(),
-                    },
-                );
-                oid
+                None => {
+                    if flags & libc::O_CREAT == 0 {
+                        return libc::ENOENT;
+                    }
+                    st.add(dir, name, mode, b"")
+                }
             }
         };
-        let o = self.new_obj(path, oid, mode, flags);
+        let found = Found {
+            oid,
+            parent: dir,
+            name: name.to_vec(),
+        };
+        let o = self.new_obj(found, mode, flags);
         // SAFETY: out-pointer from the caller.
         unsafe { *obj = o };
         0
@@ -2062,7 +2295,19 @@ unsafe impl Raw for MemDfs {
         }
         self.objects.fetch_sub(1, Ordering::SeqCst);
         // SAFETY: created by new_obj, released once by the crate.
-        drop(unsafe { Box::from_raw(obj as *mut MemObj) });
+        let released = unsafe { Box::from_raw(obj as *mut MemObj) };
+        {
+            let mut handles = self.handles.lock().unwrap();
+            if let Some(n) = handles.get_mut(&released.oid) {
+                *n -= 1;
+                if *n == 0 {
+                    handles.remove(&released.oid);
+                }
+            }
+        }
+        // The last handle of an object without a name: the object goes.
+        let mut st = self.state.lock().unwrap();
+        self.reclaim(&mut st, vec![released.oid]);
         0
     }
 
@@ -2083,7 +2328,7 @@ unsafe impl Raw for MemDfs {
             return libc::EINVAL;
         }
         let mut st = self.state.lock().unwrap();
-        let (o, e) = tri!(unsafe { self.obj_entry(&mut st, obj) });
+        let (o, e) = tri!(unsafe { Self::obj_node(&mut st, obj) });
         if o.mode & sys::S_IFMT != sys::S_IFREG {
             return libc::EINVAL;
         }
@@ -2138,7 +2383,7 @@ unsafe impl Raw for MemDfs {
             return libc::EINVAL;
         }
         let mut st = self.state.lock().unwrap();
-        let (o, e) = tri!(unsafe { self.obj_entry(&mut st, obj) });
+        let (o, e) = tri!(unsafe { Self::obj_node(&mut st, obj) });
         if o.mode & sys::S_IFMT != sys::S_IFREG {
             return libc::EINVAL;
         }
@@ -2182,7 +2427,7 @@ unsafe impl Raw for MemDfs {
             return libc::EINVAL;
         }
         let mut st = self.state.lock().unwrap();
-        let (_, e) = tri!(unsafe { self.obj_entry(&mut st, obj) });
+        let (_, e) = tri!(unsafe { Self::obj_node(&mut st, obj) });
         // SAFETY: out-pointer from the caller.
         unsafe { *size = e.data.len() as u64 };
         0
@@ -2221,15 +2466,10 @@ unsafe impl Raw for MemDfs {
             }
             // A removed directory lists only what was created through stale
             // handles of it, like the removed object in libdfs.
-            let dir = match st.entries.get(&o.path) {
-                Some(e) if e.oid == o.oid => o.path.clone(),
-                _ => orphan_dir(o.oid),
-            };
-            st.entries
-                .keys()
-                .filter(|k| is_below(k, &dir) && parent_of(k) == dir.as_slice())
-                .map(|k| k[k.iter().rposition(|b| *b == b'/').unwrap() + 1..].to_vec())
-                .collect()
+            match st.nodes.get(&o.oid) {
+                Some(dir) => dir.children.keys().cloned().collect(),
+                None => return libc::ENOENT,
+            }
         };
         // SAFETY: in/out pointers from the caller.
         let (anchor, nr) = unsafe { (&mut *anchor, &mut *nr) };
@@ -2288,23 +2528,12 @@ unsafe impl Raw for MemDfs {
             return libc::EPERM;
         }
         let mut st = self.state.lock().unwrap();
-        let dir = tri!(unsafe { self.parent_path(&st, parent) });
+        let dir = tri!(unsafe { Self::dir_of(parent) });
         let name = tri!(unsafe { Self::name_of(name) });
-        let path = child_path(&dir, name);
-        if st.entries.contains_key(&path) {
+        if st.child(dir, name).is_some() {
             return libc::EEXIST;
         }
-        let oid = st.next_oid;
-        st.next_oid += 1;
-        st.entries.insert(
-            path,
-            Entry {
-                oid,
-                mode: sys::S_IFDIR | mode,
-                data: Vec::new(),
-                mtime: now_secs(),
-            },
-        );
+        st.add(dir, name, sys::S_IFDIR | mode, b"");
         0
     }
 
@@ -2323,28 +2552,20 @@ unsafe impl Raw for MemDfs {
             return libc::EPERM;
         }
         let mut st = self.state.lock().unwrap();
-        let dir = tri!(unsafe { self.parent_path(&st, parent) });
+        let dir = tri!(unsafe { Self::dir_of(parent) });
         let name = tri!(unsafe { Self::name_of(name) });
-        let path = child_path(&dir, name);
-        let is_dir = match st.entries.get(&path) {
-            Some(e) => e.mode & sys::S_IFMT == sys::S_IFDIR,
+        let oid = match st.child(dir, name) {
+            Some(oid) => oid,
             None => return libc::ENOENT,
         };
-        if is_dir {
-            let below: Vec<Vec<u8>> = st
-                .entries
-                .keys()
-                .filter(|k| is_below(k, &path))
-                .cloned()
-                .collect();
-            if !below.is_empty() && !force {
-                return libc::ENOTEMPTY;
-            }
-            for k in below {
-                st.entries.remove(&k);
-            }
+        let e = st.nodes.get(&oid).expect("an entry names an object");
+        if e.mode & sys::S_IFMT == sys::S_IFDIR && !e.children.is_empty() && !force {
+            return libc::ENOTEMPTY;
         }
-        st.entries.remove(&path);
+        st.drop_name(dir, name);
+        let mut emptied = Vec::new();
+        st.punch(oid, &mut emptied);
+        self.reclaim(&mut st, emptied);
         0
     }
 
@@ -2363,14 +2584,14 @@ unsafe impl Raw for MemDfs {
             return libc::EINVAL;
         }
         let st = self.state.lock().unwrap();
-        let path = if parent.is_null() && name.is_null() {
-            b"/".to_vec()
+        let oid = if parent.is_null() && name.is_null() {
+            Some(ROOT)
         } else {
-            let dir = tri!(unsafe { self.parent_path(&st, parent) });
+            let dir = tri!(unsafe { Self::dir_of(parent) });
             let name = tri!(unsafe { Self::name_of(name) });
-            child_path(&dir, name)
+            st.child(dir, name)
         };
-        match st.entries.get(&path) {
+        match oid.and_then(|oid| st.nodes.get(&oid)) {
             // SAFETY: out-pointer from the caller.
             Some(e) => Self::fill_stat(e, unsafe { &mut *stbuf }),
             None => return libc::ENOENT,
@@ -2383,14 +2604,96 @@ unsafe impl Raw for MemDfs {
             return rc;
         }
         tri!(unsafe { self.mount_ro(dfs) });
-        if stbuf.is_null() {
+        if stbuf.is_null() || obj.is_null() {
             return libc::EINVAL;
         }
-        let mut st = self.state.lock().unwrap();
-        let (_, e) = tri!(unsafe { self.obj_entry(&mut st, obj) });
-        // SAFETY: out-pointer from the caller.
-        Self::fill_stat(e, unsafe { &mut *stbuf });
+        let st = self.state.lock().unwrap();
+        // SAFETY: a pointer this backend created.
+        let o = unsafe { &*(obj as *const MemObj) };
+        // As libdfs: the entry is read again by the directory and the name
+        // of the handle, and must still name the object of the handle.
+        let named = if o.oid == ROOT {
+            Some(ROOT)
+        } else {
+            st.child(o.parent, &o.name)
+        };
+        match named
+            .filter(|oid| *oid == o.oid)
+            .and_then(|oid| st.nodes.get(&oid))
+        {
+            // SAFETY: out-pointer from the caller.
+            Some(e) => Self::fill_stat(e, unsafe { &mut *stbuf }),
+            None => return libc::ENOENT,
+        }
         0
+    }
+
+    unsafe fn dfs_lookup_rel(
+        &self,
+        dfs: *mut dfs_t,
+        parent: *mut dfs_obj_t,
+        name: *const c_char,
+        flags: c_int,
+        obj: *mut *mut dfs_obj_t,
+        mode: *mut mode_t,
+        stbuf: *mut stat_t,
+    ) -> Option<c_int> {
+        if self.gone("dfs_lookup_rel") {
+            return None;
+        }
+        let run = || {
+            if let Some(rc) = self.enter("dfs_lookup_rel") {
+                return rc;
+            }
+            let ro = tri!(unsafe { self.mount_ro(dfs) });
+            if ro && flags & libc::O_ACCMODE != libc::O_RDONLY {
+                return libc::EPERM;
+            }
+            if obj.is_null() {
+                return libc::EINVAL;
+            }
+            if flags & libc::O_APPEND != 0 {
+                return libc::ENOTSUP;
+            }
+            let st = self.state.lock().unwrap();
+            let dir = tri!(unsafe { Self::dir_of(parent) });
+            let name = tri!(unsafe { Self::name_of(name) });
+            #[cfg(all(test, feature = "mock"))]
+            self.rel_lookups
+                .lock()
+                .unwrap()
+                .push((name.to_vec(), flags, stbuf.is_null()));
+            let child = match st.child(dir, name) {
+                Some(oid) => oid,
+                None => return libc::ENOENT,
+            };
+            let mut found = Found {
+                oid: child,
+                parent: dir,
+                name: name.to_vec(),
+            };
+            let mut e = st.nodes.get(&child).expect("an entry names an object");
+            if e.mode & sys::S_IFMT == sys::S_IFLNK && flags & libc::O_NOFOLLOW == 0 {
+                found = tri!(st.walk(dir, &e.link, true, 0));
+                e = match st.nodes.get(&found.oid) {
+                    Some(e) => e,
+                    None => return libc::ENOENT,
+                };
+            }
+            if !mode.is_null() {
+                // SAFETY: out-pointer from the caller.
+                unsafe { *mode = e.mode };
+            }
+            if !stbuf.is_null() {
+                // SAFETY: out-pointer from the caller.
+                Self::fill_stat(e, unsafe { &mut *stbuf });
+            }
+            let o = self.new_obj(found, e.mode, flags);
+            // SAFETY: out-pointer from the caller.
+            unsafe { *obj = o };
+            0
+        };
+        Some(run())
     }
 
     unsafe fn dfs_query(&self, dfs: *mut dfs_t, attr: *mut dfs_attr_t) -> Option<c_int> {

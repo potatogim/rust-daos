@@ -98,6 +98,12 @@ minor-version change and are listed here.
   library loads without them, and a call that needs an absent one returns
   `Error::MissingSymbol` with its name and the libdfs path. The first is
   `dfs_query`; without it `effective_consistency()` is `Unknown`.
+- Entry types without a size query: `Dfs::file_type(path)`,
+  `Dfs::try_file_type(path)` (`None` for `ENOENT` and `ENOTDIR`) and
+  `ReadDir::file_type_of(&entry)`, which uses the directory handle of the
+  listing and the bytes of the listed name. One `dfs_lookup_rel` each; a
+  symbolic link in the last component is reported as `FileType::Symlink` and
+  not followed.
 
 ### Changed
 - The crate may start one helper thread ("daos-helper") per backend, at the

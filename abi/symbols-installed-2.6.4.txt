@@ -76,5 +76,6 @@ daos_tx_close found
 daos_tx_restart found
 daos_tx_hdl2epoch found
 dfs_query found
+dfs_lookup_rel found
 daos_fini found
 dfs_fini found

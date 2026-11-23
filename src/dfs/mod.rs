@@ -1650,6 +1650,42 @@ impl Dfs {
         Ok(Metadata::from_stat(&st))
     }
 
+    /// The type of the entry at `path`, without its size or times: one
+    /// `dfs_lookup_rel` on the parent directory that does not follow a
+    /// symbolic link in the last component, so a link is
+    /// [`FileType::Symlink`] also when its target is missing. Cheaper than
+    /// [`Dfs::metadata`] for files, whose size is a query of its own. The
+    /// container root is [`FileType::Dir`].
+    ///
+    /// [`Error::MissingSymbol`] when the loaded libdfs has no
+    /// `dfs_lookup_rel`.
+    pub fn file_type(&self, path: &str) -> Result<FileType> {
+        self.mount.stamp.check()?;
+        let p = path::normalize(path)?;
+        let op = self.mount.enter()?;
+        if p == "/" {
+            return Ok(FileType::Dir);
+        }
+        self.mount.with_parent(&op, &p, false, |parent, name| {
+            entry_type(&op, parent, name, &p)
+        })
+    }
+
+    /// As [`Dfs::file_type`], or `None` when the path does not exist
+    /// (`ENOENT`, `ENOTDIR`).
+    pub fn try_file_type(&self, path: &str) -> Result<Option<FileType>> {
+        match self.file_type(path) {
+            Ok(t) => Ok(Some(t)),
+            Err(e)
+                if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR))
+                    && is_dfs(&e) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Metadata, or `None` when the path does not exist (`ENOENT`, `ENOTDIR`).
     pub fn try_metadata(&self, path: &str) -> Result<Option<Metadata>> {
         match self.metadata(path) {
@@ -1944,6 +1980,42 @@ impl Dfs {
     pub fn is_closed(&self) -> bool {
         self.mount.is_closed()
     }
+}
+
+/// The type of the entry `name` of `parent` (NULL: the root directory): one
+/// `dfs_lookup_rel` that does not follow a link, without a stat buffer, and
+/// the release of the handle it returns.
+pub(crate) fn entry_type(
+    op: &Op<'_>,
+    parent: *mut dfs_obj_t,
+    name: &CStr,
+    path: &str,
+) -> Result<FileType> {
+    let mut obj: *mut dfs_obj_t = std::ptr::null_mut();
+    let mut mode: sys::mode_t = 0;
+    // SAFETY: parent is NULL (root) or a live handle under the gate; the
+    // name is NUL-terminated; out-pointers to locals; stbuf may be NULL.
+    let rc = unsafe {
+        sys::api::opt::dfs_lookup_rel(
+            op.backend(),
+            op.dfs(),
+            parent,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW,
+            &mut obj,
+            &mut mode,
+            std::ptr::null_mut(),
+        )
+    }?;
+    if rc != 0 {
+        return Err(Error::dfs("dfs_lookup_rel", rc, path));
+    }
+    // SAFETY: the handle the lookup just returned, known to nothing else.
+    let rc = unsafe { op.backend().dfs_release(obj) };
+    if rc != 0 {
+        return Err(Error::dfs("dfs_release", rc, path));
+    }
+    Ok(FileType::from_mode(mode))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2647,6 +2719,210 @@ mod mount_tests {
         }
         drop(guard);
         assert!(registry.lock().pending.is_empty());
+    }
+
+    #[test]
+    fn file_type_of_each_entry_kind() {
+        let mem = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        dfs.write("/d/file", b"12345").unwrap();
+        dfs.create_dir("/d/dir").unwrap();
+        mem.symlink(&dfs, "/d/dangling", "nowhere");
+        mem.symlink(&dfs, "/d/to_file", "file");
+        mem.symlink(&dfs, "/top", "/d");
+        let before = (mem.objects_created(), mem.open_objects());
+        let sizes = mem.calls("dfs_get_size") + mem.calls("dfs_stat") + mem.calls("dfs_ostat");
+
+        // The root needs no call, only a live mount.
+        assert_eq!(dfs.file_type("/").unwrap(), FileType::Dir);
+        assert_eq!(dfs.file_type("//./").unwrap(), FileType::Dir);
+        assert_eq!(mem.calls("dfs_lookup_rel"), 0);
+        for (path, want) in [
+            ("/d/file", FileType::File),
+            ("/d/dir", FileType::Dir),
+            ("/d", FileType::Dir),
+            // A link is not followed: its own type, whatever it names.
+            ("/d/dangling", FileType::Symlink),
+            ("/d/to_file", FileType::Symlink),
+            ("/top", FileType::Symlink),
+        ] {
+            assert_eq!(dfs.file_type(path).unwrap(), want, "{path}");
+            assert_eq!(dfs.try_file_type(path).unwrap(), Some(want), "{path}");
+        }
+        // Every call passed the no-follow flag and no stat buffer.
+        let seen = mem.rel_lookups();
+        assert_eq!(seen.len(), 12);
+        for (name, flags, no_stat) in &seen {
+            assert_eq!(*flags, libc::O_RDONLY | libc::O_NOFOLLOW, "{name:?}");
+            assert!(no_stat, "{name:?}");
+        }
+        assert_eq!(seen[0].0, b"file");
+        // No size was asked for, and every handle was released.
+        assert_eq!(
+            mem.calls("dfs_get_size") + mem.calls("dfs_stat") + mem.calls("dfs_ostat"),
+            sizes
+        );
+        assert_eq!(mem.open_objects(), before.1);
+        assert!(mem.objects_created() > before.0);
+
+        let errno = |r: Result<FileType>| r.unwrap_err().raw_os_error();
+        // A missing leaf, a missing parent, a file used as a parent.
+        assert_eq!(errno(dfs.file_type("/d/missing")), Some(libc::ENOENT));
+        assert_eq!(errno(dfs.file_type("/nodir/x")), Some(libc::ENOENT));
+        assert_eq!(errno(dfs.file_type("/d/file/x")), Some(libc::ENOTDIR));
+        for path in ["/d/missing", "/nodir/x", "/d/file/x", "/nodir/a/b"] {
+            assert_eq!(dfs.try_file_type(path).unwrap(), None, "{path}");
+        }
+        // Any other error is returned by both forms.
+        mem.fail_next("dfs_lookup_rel", libc::EIO);
+        assert_eq!(errno(dfs.file_type("/d/file")), Some(libc::EIO));
+        mem.fail_next("dfs_lookup_rel", libc::EIO);
+        assert!(dfs.try_file_type("/d/file").is_err());
+        // A failed release is reported, with the lookup already done.
+        let lookups = mem.calls("dfs_lookup_rel");
+        mem.fail_next("dfs_release", libc::EIO);
+        match dfs.file_type("/d/file") {
+            Err(Error::Dfs {
+                op: "dfs_release",
+                errno: libc::EIO,
+                ..
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(mem.calls("dfs_lookup_rel"), lookups + 1);
+        // A library without the function says which one is missing.
+        mem.set_absent("dfs_lookup_rel", true);
+        match dfs.file_type("/d/file") {
+            Err(Error::MissingSymbol { name, .. }) => assert_eq!(name, "dfs_lookup_rel"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            dfs.try_file_type("/d/file"),
+            Err(Error::MissingSymbol { .. })
+        ));
+        assert_eq!(dfs.file_type("/").unwrap(), FileType::Dir);
+        mem.set_absent("dfs_lookup_rel", false);
+        dfs.close(T1).unwrap();
+        assert!(matches!(dfs.file_type("/"), Err(Error::Closed)));
+    }
+
+    #[test]
+    fn listing_entry_type_uses_the_entry_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let mem = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        dfs.write("/l/file", b"1").unwrap();
+        dfs.create_dir("/l/dir").unwrap();
+        mem.symlink(&dfs, "/l/link", "/l/file");
+        // A name that is not UTF-8, made through the backend.
+        {
+            let raw = dfs.mount.cookie() as *mut dfs_t;
+            let name = c"n\xff\xfe";
+            let mut parent: *mut dfs_obj_t = std::ptr::null_mut();
+            // SAFETY: a live mount of this backend, NUL-terminated strings,
+            // out-pointers to locals.
+            unsafe {
+                assert_eq!(
+                    mem.dfs_lookup(
+                        raw,
+                        c"/l".as_ptr(),
+                        libc::O_RDWR,
+                        &mut parent,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    ),
+                    0
+                );
+                assert_eq!(mem.dfs_mkdir(raw, parent, name.as_ptr(), 0o755, 0), 0);
+                assert_eq!(mem.dfs_release(parent), 0);
+            }
+        }
+        let listing = dfs.read_dir("/l").unwrap();
+        let mut second = dfs.read_dir("/l").unwrap();
+        let foreign = second.next().unwrap().unwrap();
+        let mut listing = listing;
+        let entries: Vec<DirEntry> = listing.by_ref().map(|e| e.unwrap()).collect();
+        assert_eq!(entries.len(), 4);
+        let mut kinds = Vec::new();
+        for e in &entries {
+            // A clone is the same entry of the same listing.
+            let t = listing.file_type_of(&e.clone()).unwrap();
+            kinds.push((e.file_name().as_bytes().to_vec(), t));
+        }
+        kinds.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            kinds,
+            [
+                (b"dir".to_vec(), FileType::Dir),
+                (b"file".to_vec(), FileType::File),
+                (b"link".to_vec(), FileType::Symlink),
+                (b"n\xff\xfe".to_vec(), FileType::Dir),
+            ]
+        );
+        // The lookups used the bytes of the names, not their lossy text.
+        assert!(mem
+            .rel_lookups()
+            .iter()
+            .any(|(name, _, _)| name == b"n\xff\xfe"));
+        // An entry of another listing of the same directory is refused
+        // before any call.
+        let calls = mem.calls("dfs_lookup_rel");
+        assert!(matches!(
+            listing.file_type_of(&foreign),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(mem.calls("dfs_lookup_rel"), calls);
+        assert_eq!(
+            second.file_type_of(&foreign).unwrap(),
+            kinds_of(&foreign, &kinds)
+        );
+        // An entry removed after it was listed is not found.
+        dfs.remove_file("/l/file").unwrap();
+        let gone = entries.iter().find(|e| e.file_name() == "file").unwrap();
+        assert_eq!(
+            listing.file_type_of(gone).unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+        // The root directory lists through a handle of its own.
+        let mut root = dfs.read_dir("/").unwrap();
+        let first = root.next().unwrap().unwrap();
+        assert_eq!(root.file_type_of(&first).unwrap(), FileType::Dir);
+    }
+
+    /// The type recorded for the name of `entry` in `kinds`.
+    fn kinds_of(entry: &DirEntry, kinds: &[(Vec<u8>, FileType)]) -> FileType {
+        use std::os::unix::ffi::OsStrExt;
+        kinds
+            .iter()
+            .find(|(name, _)| name == entry.file_name().as_bytes())
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn removed_objects_are_given_back() {
+        let mem = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        dfs.create_dir("/d").unwrap();
+        let empty = mem.stored();
+        // Written, closed and removed again and again under one name.
+        for _ in 0..20 {
+            dfs.write("/d/f", &[7u8; 1 << 16]).unwrap();
+            dfs.remove_file("/d/f").unwrap();
+        }
+        dfs.create_dir_all("/d/a/b").unwrap();
+        dfs.write("/d/a/b/g", &[7u8; 1 << 16]).unwrap();
+        dfs.remove_dir_all("/d/a").unwrap();
+        assert_eq!(mem.stored(), empty);
+        // An object without a name stays for a handle that is open on it,
+        // without its content, and goes with the handle.
+        dfs.write("/d/f", &[7u8; 1 << 16]).unwrap();
+        let open = dfs.open("/d/f").unwrap();
+        dfs.remove_file("/d/f").unwrap();
+        assert_eq!(mem.stored(), (empty.0 + 1, 0));
+        assert_eq!(open.size().unwrap(), 0);
+        open.close().unwrap();
+        assert_eq!(mem.stored(), empty);
     }
 
     #[test]

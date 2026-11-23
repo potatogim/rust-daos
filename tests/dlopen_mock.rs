@@ -699,6 +699,10 @@ fn optional_functions_are_resolved_one_by_one() {
     // The mount could not be asked how its container was created.
     assert_eq!(dfs.requested_consistency(), Consistency::Auto);
     assert_eq!(dfs.effective_consistency(), EffectiveConsistency::Unknown);
+    // A function that is present works next to the absent ones.
+    assert_eq!(dfs.file_type("/d/f").unwrap(), daos::FileType::File);
+    assert_eq!(dfs.file_type("/d").unwrap(), daos::FileType::Dir);
+    assert_eq!(dfs.try_file_type("/d/none").unwrap(), None);
     dfs.close(T).unwrap();
 }
 

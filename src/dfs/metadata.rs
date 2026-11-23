@@ -20,6 +20,18 @@ pub enum FileType {
     Other,
 }
 
+impl FileType {
+    /// The type encoded in mode bits (`st_mode`, or the mode of a lookup).
+    pub(crate) fn from_mode(mode: u32) -> FileType {
+        match mode & sys::S_IFMT {
+            m if m == sys::S_IFREG => FileType::File,
+            m if m == sys::S_IFDIR => FileType::Dir,
+            m if m == sys::S_IFLNK => FileType::Symlink,
+            _ => FileType::Other,
+        }
+    }
+}
+
 /// Metadata of a DFS entry (from `dfs_stat` or `dfs_ostat`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Metadata {
@@ -57,12 +69,7 @@ impl Metadata {
 
     /// Entry type from `st_mode`.
     pub fn file_type(&self) -> FileType {
-        match self.mode & sys::S_IFMT {
-            m if m == sys::S_IFREG => FileType::File,
-            m if m == sys::S_IFDIR => FileType::Dir,
-            m if m == sys::S_IFLNK => FileType::Symlink,
-            _ => FileType::Other,
-        }
+        FileType::from_mode(self.mode)
     }
 
     /// Regular file.

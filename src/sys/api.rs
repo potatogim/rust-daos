@@ -703,5 +703,14 @@ raw_api! {
     }
     @optional {
         dfs_query(dfs: *mut dfs_t, attr: *mut dfs_attr_t) -> c_int;
+        dfs_lookup_rel(
+            dfs: *mut dfs_t,
+            parent: *mut dfs_obj_t,
+            name: *const c_char,
+            flags: c_int,
+            obj: *mut *mut dfs_obj_t,
+            mode: *mut mode_t,
+            stbuf: *mut stat_t,
+        ) -> c_int;
     }
 }

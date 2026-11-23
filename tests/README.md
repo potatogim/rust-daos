@@ -132,6 +132,15 @@ set to `0`, `1`, `00` and `0` followed by a space. `balanced_container_mounts`
 request gets `EPERM`. It needs the `daos` tool (`RUST_DAOS_TOOL`) and is
 skipped without it, or fails with `RUST_DAOS_REQUIRE_REAL=1`.
 
+## Symbolic links
+
+The crate creates no symbolic links. `links_types_and_layout` (`real_daos`)
+builds a small tree with relative, absolute and dangling links in the local
+temporary directory and copies it into the test container with `daos
+filesystem copy`, which stores link values as they are. It needs the `daos`
+tool like the case above. The in-memory backend makes links through its
+`dfs_open`, which the unit tests call directly.
+
 ## A pool shared with others
 
 With `RUST_DAOS_NAMED_FIXTURES=1`, `real_daos_obj` touches only containers

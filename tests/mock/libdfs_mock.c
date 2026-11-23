@@ -752,6 +752,44 @@ dfs_ostat(dfs_t *dfs, dfs_obj_t *obj, struct stat *stbuf)
 	return rc;
 }
 
+int
+dfs_lookup_rel(dfs_t *dfs, dfs_obj_t *parent, const char *name, int flags, dfs_obj_t **obj,
+	       mode_t *mode, struct stat *stbuf)
+{
+	const char *dir;
+	char        path[4096];
+	int         rc;
+
+	ENTER("dfs_lookup_rel");
+	EVENT();
+	if (!dfs || !obj)
+		return EINVAL;
+	if (dfs->ro && (flags & O_ACCMODE) != O_RDONLY)
+		return EPERM;
+	pthread_mutex_lock(&lock);
+	rc = parent_path(parent, &dir);
+	if (rc == 0)
+		rc = child(path, dir, name);
+	struct entry *e = rc ? NULL : find(path);
+	if (rc == 0 && !e)
+		rc = ENOENT;
+	if (rc == 0) {
+		dfs_obj_t *o = calloc(1, sizeof(*o));
+		live_objects++;
+		snprintf(o->path, sizeof(o->path), "%s", path);
+		o->oid   = e->oid;
+		o->mode  = e->mode;
+		o->flags = flags;
+		if (mode)
+			*mode = e->mode;
+		if (stbuf)
+			fill(e, stbuf);
+		*obj = o;
+	}
+	pthread_mutex_unlock(&lock);
+	return rc;
+}
+
 #ifndef OMIT_DFS_QUERY
 int
 dfs_query(dfs_t *dfs, dfs_attr_t *attr)

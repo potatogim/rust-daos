@@ -10,6 +10,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
+use super::metadata::FileType;
 use super::{DirHandle, MountRef};
 use crate::error::{Error, Result};
 use crate::path;
@@ -84,9 +85,10 @@ unsafe extern "C" fn filler(
 
 /// Iterator over the names in one directory, fetched in batches of 1024.
 ///
-/// `"."` and `".."` are not produced. Entry types are not known without a
-/// [`Dfs::metadata`](crate::Dfs::metadata) call per entry. After an error the
-/// iterator ends.
+/// `"."` and `".."` are not produced. The listing carries names only:
+/// [`ReadDir::file_type_of`] asks for the type of one entry, and
+/// [`Dfs::metadata`](crate::Dfs::metadata) for all of its metadata. After an
+/// error the iterator ends.
 ///
 /// After a close of the mount, `next` may still return names it had already
 /// read; the next read from DFS returns [`Error::Closed`](crate::Error::Closed).
@@ -132,6 +134,27 @@ impl ReadDir {
             done: false,
             failed: false,
         }
+    }
+
+    /// The type of an entry this iterator produced: one `dfs_lookup_rel` on
+    /// the directory handle of the listing with the exact bytes of the
+    /// name, so it also works for names that are not UTF-8. A symbolic link
+    /// is [`FileType::Symlink`]; it is not followed. No size is queried.
+    ///
+    /// An entry of another listing, also of the same directory, is
+    /// [`Error::InvalidArgument`]. An entry removed since it was listed
+    /// gives `ENOENT`.
+    pub fn file_type_of(&self, entry: &DirEntry) -> Result<FileType> {
+        if !Arc::ptr_eq(&self.path, &entry.parent) {
+            return Err(Error::InvalidArgument(
+                "the entry does not belong to this listing",
+            ));
+        }
+        self.mount.stamp.check()?;
+        let name = std::ffi::CString::new(entry.name.as_bytes())
+            .map_err(|_| Error::InvalidArgument("the entry name contains a NUL byte"))?;
+        let op = self.mount.enter()?;
+        super::entry_type(&op, self.dir.obj.0, &name, &entry.path())
     }
 
     /// Fetch batches until at least one name arrives or the end is reached.
