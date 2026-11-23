@@ -898,6 +898,7 @@ mod tests {
         "daos_cont_open2",
         "daos_pool_connect2",
         "daos_server",
+        "dfs_query",
     ];
 
     #[test]

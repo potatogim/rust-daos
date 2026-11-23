@@ -10,7 +10,12 @@
 // container (its daos_cont_close returns -DER_BUSY until dfs_umount); it
 // fails with EINVAL on a container that is not a POSIX container.
 //
-// Build variants: -DOMIT_DFS_STAT leaves out a required symbol.
+// Build variants: -DOMIT_DFS_STAT leaves out a required symbol;
+// -DOMIT_DFS_QUERY leaves out an optional one.
+//
+// A POSIX container keeps the dfs_attr_t it was created with (in
+// libdaos_mock). dfs_mount refuses a container created with DFS_BALANCED
+// unless the flags carry that bit, as libdfs does.
 //
 // Load pause: when RUST_DAOS_MOCK_LOAD_PAUSE names a directory, the library
 // constructor creates "entered" in it and waits (up to 10 s) until "release"
@@ -82,6 +87,10 @@ int mock_daos_initialized(void);
 int mock_cont_use(daos_handle_t poh, daos_handle_t coh, int delta, int *posix, int *rw);
 int mock_cont_create(daos_handle_t poh, const char *label, void *prop, unsigned char *uuid,
 		     int posix);
+int mock_cont_dfs_attr_store(const unsigned char *uuid, const void *attr, size_t len);
+int mock_cont_dfs_attr_load(daos_handle_t coh, void *attr, size_t len);
+
+#define DFS_BALANCED 4
 
 /* dfs_attr_t (daos_fs.h); da_props points to a daos_prop_t. */
 typedef struct {
@@ -288,10 +297,34 @@ dfs_fini(void)
 	return 0;
 }
 
+/* Create a POSIX container and keep its attributes. */
+static int
+cont_create(daos_handle_t poh, const char *label, dfs_attr_t *attr, unsigned char *uuid)
+{
+	unsigned char made[16];
+	dfs_attr_t    kept;
+	int           rc;
+
+	if (attr && (attr->da_mode & ~(uint32_t)DFS_BALANCED))
+		return EINVAL;
+	rc = der2errno(mock_cont_create(poh, label, attr ? attr->da_props : NULL, made, 1));
+	if (rc)
+		return rc;
+	memset(&kept, 0, sizeof(kept));
+	if (attr)
+		kept = *attr;
+	kept.da_props = NULL;
+	rc = mock_cont_dfs_attr_store(made, &kept, sizeof(kept));
+	if (uuid)
+		memcpy(uuid, made, 16);
+	return rc;
+}
+
 int
 dfs_mount(daos_handle_t poh, daos_handle_t coh, int flags, dfs_t **dfs)
 {
-	int posix = 0, rw = 0, rc;
+	int        posix = 0, rw = 0, rc;
+	dfs_attr_t attr;
 
 	ENTER("dfs_mount");
 	EVENT();
@@ -305,6 +338,11 @@ dfs_mount(daos_handle_t poh, daos_handle_t coh, int flags, dfs_t **dfs)
 	if (!posix)
 		return EINVAL;
 	if ((flags & O_ACCMODE) == O_RDWR && !rw)
+		return EPERM;
+	rc = mock_cont_dfs_attr_load(coh, &attr, sizeof(attr));
+	if (rc)
+		return rc;
+	if ((attr.da_mode & DFS_BALANCED) && !(flags & DFS_BALANCED))
 		return EPERM;
 	rc = mock_cont_use(poh, coh, 1, NULL, NULL);
 	if (rc)
@@ -324,7 +362,7 @@ dfs_cont_create(daos_handle_t poh, unsigned char *uuid, dfs_attr_t *attr, daos_h
 	EVENT();
 	if (!uuid || coh || dfs)
 		return EINVAL;
-	return der2errno(mock_cont_create(poh, NULL, attr ? attr->da_props : NULL, uuid, 1));
+	return cont_create(poh, NULL, attr, uuid);
 }
 
 int
@@ -335,7 +373,7 @@ dfs_cont_create_with_label(daos_handle_t poh, const char *label, dfs_attr_t *att
 	EVENT();
 	if (!label || coh || dfs)
 		return EINVAL;
-	return der2errno(mock_cont_create(poh, label, attr ? attr->da_props : NULL, uuid, 1));
+	return cont_create(poh, label, attr, uuid);
 }
 
 int
@@ -713,3 +751,15 @@ dfs_ostat(dfs_t *dfs, dfs_obj_t *obj, struct stat *stbuf)
 	pthread_mutex_unlock(&lock);
 	return rc;
 }
+
+#ifndef OMIT_DFS_QUERY
+int
+dfs_query(dfs_t *dfs, dfs_attr_t *attr)
+{
+	ENTER("dfs_query");
+	EVENT();
+	if (!dfs || !attr)
+		return EINVAL;
+	return mock_cont_dfs_attr_load(dfs->coh, attr, sizeof(*attr));
+}
+#endif

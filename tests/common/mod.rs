@@ -79,6 +79,22 @@ pub fn skip(reason: &str) -> ! {
     std::process::exit(SKIP);
 }
 
+/// Run the `daos` tool (`RUST_DAOS_TOOL`, default `daos`). A case that needs
+/// it is skipped where the tool cannot be started, and fails there with
+/// `RUST_DAOS_REQUIRE_REAL=1`.
+pub fn daos_tool(args: &[&str]) -> std::process::Output {
+    let tool = std::env::var("RUST_DAOS_TOOL").unwrap_or_else(|_| "daos".into());
+    match Command::new(&tool).args(args).stdin(Stdio::null()).output() {
+        Ok(out) => out,
+        Err(e) => {
+            if std::env::var("RUST_DAOS_REQUIRE_REAL").as_deref() == Ok("1") {
+                panic!("RUST_DAOS_REQUIRE_REAL=1 but `{tool}` cannot be run: {e}");
+            }
+            skip(&format!("the `{tool}` tool cannot be run: {e}"));
+        }
+    }
+}
+
 /// Entry point of a `harness = false` test binary.
 ///
 /// `prepare` runs once in the parent and returns environment variables passed
@@ -568,6 +584,9 @@ pub enum MockVariant {
     PlainNames,
     /// Lacks the `daos_kv_*` group.
     NoKv,
+    /// Lacks some of the libdfs functions that are resolved one by one
+    /// (`dfs_query`).
+    FewerOptional,
 }
 
 impl MockVariant {
@@ -578,6 +597,7 @@ impl MockVariant {
             MockVariant::NoDfsStat => "nostat",
             MockVariant::PlainNames => "plain",
             MockVariant::NoKv => "nokv",
+            MockVariant::FewerOptional => "feweropt",
         }
     }
 }
@@ -593,6 +613,7 @@ pub fn build_mocks(root: &Path) -> bool {
         MockVariant::NoDfsStat,
         MockVariant::PlainNames,
         MockVariant::NoKv,
+        MockVariant::FewerOptional,
     ] {
         let dir = root.join(v.dir_name());
         std::fs::create_dir_all(&dir).unwrap();
@@ -622,6 +643,9 @@ pub fn build_mocks(root: &Path) -> bool {
         dfs.args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-pthread"]);
         if matches!(v, MockVariant::NoDfsStat) {
             dfs.arg("-DOMIT_DFS_STAT");
+        }
+        if matches!(v, MockVariant::FewerOptional) {
+            dfs.arg("-DOMIT_DFS_QUERY");
         }
         dfs.arg("-o")
             .arg(dir.join("libdfs_mock.so"))

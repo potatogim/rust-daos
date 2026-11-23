@@ -20,7 +20,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::*;
-use daos::{ConnectOptions, Dfs, Error, ErrorClass, ErrorScope, Health, InitOptions, OpenOptions};
+use daos::{
+    ConnectOptions, Consistency, Dfs, EffectiveConsistency, Error, ErrorClass, ErrorScope, Health,
+    InitOptions, OpenOptions,
+};
 
 const ROOT: &str = "/daos-crate-test";
 const T: Duration = Duration::from_secs(60);
@@ -103,6 +106,15 @@ fn setup() -> (Env, Dfs, String) {
 
 fn connect(e: &Env, read_only: bool) -> Dfs {
     let mut o = ConnectOptions::new(&e.pool, &e.cont).read_only(read_only);
+    if let Some(s) = &e.sys {
+        o = o.sys_name(s);
+    }
+    Dfs::connect_with(&o).expect("connect")
+}
+
+/// A read-write mount of the test container with a consistency request.
+fn connect_mode(e: &Env, mode: Consistency) -> Dfs {
+    let mut o = ConnectOptions::new(&e.pool, &e.cont).consistency(mode);
     if let Some(s) = &e.sys {
         o = o.sys_name(s);
     }
@@ -888,6 +900,72 @@ fn bench_dir_cache() {
     finish(dfs, &base);
 }
 
+/// The mode a mount of the test container (created relaxed) runs in, for
+/// each request and for `DFS_USE_DTX` set in helper processes.
+fn mount_consistency_on_a_relaxed_container() {
+    let (e, dfs, base) = setup();
+    assert_eq!(dfs.requested_consistency(), Consistency::Auto);
+    assert_eq!(dfs.effective_consistency(), EffectiveConsistency::NoDtx);
+    let relaxed = connect_mode(&e, Consistency::Relaxed);
+    assert_eq!(relaxed.effective_consistency(), EffectiveConsistency::NoDtx);
+    let balanced = connect_mode(&e, Consistency::Balanced);
+    assert_eq!(balanced.requested_consistency(), Consistency::Balanced);
+    assert_eq!(balanced.effective_consistency(), EffectiveConsistency::Dtx);
+    // Three requests are three mounts of one container.
+    assert_ne!(dfs.generation(), balanced.generation());
+    assert_ne!(dfs.generation(), relaxed.generation());
+    balanced.write(&format!("{base}/b"), b"balanced").unwrap();
+    assert_eq!(dfs.read(&format!("{base}/b")).unwrap(), b"balanced");
+    // The variable overrides the request on a container created relaxed.
+    for (value, request, want) in [
+        ("0", "balanced", "nodtx"),
+        ("1", "auto", "dtx"),
+        ("00", "balanced", "nodtx"),
+        ("0 ", "auto", "dtx"),
+    ] {
+        assert!(
+            run_helper(
+                "mount_mode",
+                &[
+                    ("DFS_USE_DTX", value),
+                    ("RUST_DAOS_HELPER_REQUEST", request),
+                    ("RUST_DAOS_HELPER_WANT", want),
+                ],
+            ),
+            "DFS_USE_DTX={value:?} {request}"
+        );
+    }
+    relaxed.close(T).unwrap();
+    balanced.close(T).unwrap();
+    // The answers stay after the unmount.
+    assert_eq!(balanced.effective_consistency(), EffectiveConsistency::Dtx);
+    finish(dfs, &base);
+}
+
+fn helper_mount_mode() {
+    let e = env();
+    unsafe { daos::init(&InitOptions::default()) }.unwrap();
+    let request = match std::env::var("RUST_DAOS_HELPER_REQUEST").unwrap().as_str() {
+        "auto" => Consistency::Auto,
+        "relaxed" => Consistency::Relaxed,
+        "balanced" => Consistency::Balanced,
+        other => panic!("{other}"),
+    };
+    let want = match std::env::var("RUST_DAOS_HELPER_WANT").unwrap().as_str() {
+        "dtx" => EffectiveConsistency::Dtx,
+        "nodtx" => EffectiveConsistency::NoDtx,
+        other => panic!("{other}"),
+    };
+    let dfs = connect_mode(&e, request);
+    let got = dfs.effective_consistency();
+    println!(
+        "DFS_USE_DTX={:?} request {request:?}: {got:?}",
+        std::env::var_os("DFS_USE_DTX")
+    );
+    dfs.close(T).unwrap();
+    std::process::exit(i32::from(got != want));
+}
+
 fn helper_remove_recreate() {
     let e = env();
     unsafe { daos::init(&InitOptions::default()) }.unwrap();
@@ -1001,6 +1079,12 @@ fn main() {
             shutdown_is_terminal_on_real_daos,
         ),
         case("manual_evicted_pool_handles", manual_evicted_pool_handles),
+        Case {
+            name: "mount_consistency_on_a_relaxed_container",
+            run: mount_consistency_on_a_relaxed_container,
+            env: &[("DFS_USE_DTX", None)],
+        },
+        case("helper_mount_mode", helper_mount_mode),
         case("helper_remove_recreate", helper_remove_recreate),
         case("helper_exists", helper_exists),
         case("helper_create", helper_create),

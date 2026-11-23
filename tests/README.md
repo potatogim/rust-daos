@@ -122,6 +122,24 @@ The file bdev and the logs go to `target/daos-ct` (`DAOS_CT_WORK`). The
 container mounts its own hugetlbfs and has its own IPC namespace, so it
 leaves no hugepage files or SysV shared memory on the host.
 
+## Mount consistency
+
+`mount_consistency_on_a_relaxed_container` (`real_daos`) mounts the test
+container with each request and, in helper processes, with `DFS_USE_DTX`
+set to `0`, `1`, `00` and `0` followed by a space. `balanced_container_mounts`
+(`real_daos_obj`) makes a container with `daos container create --type POSIX
+--mode balanced`: the default request mounts it with DTX and a relaxed
+request gets `EPERM`. It needs the `daos` tool (`RUST_DAOS_TOOL`) and is
+skipped without it, or fails with `RUST_DAOS_REQUIRE_REAL=1`.
+
+## A pool shared with others
+
+With `RUST_DAOS_NAMED_FIXTURES=1`, `real_daos_obj` touches only containers
+it made in this run: `sweep_leftovers` removes nothing, and
+`container_lifecycle` leaves out its two unlabelled containers. Every
+container of the suite is destroyed by the UUID its creation returned.
+`DAOS_CONT` of `real_daos` should then be a container made for the run.
+
 ## Fork detection
 
 The unit tests in `src/fork.rs` and the `process` and `dlopen_mock` cases

@@ -191,6 +191,15 @@ pub struct MemDfs {
     /// A symbol group reported missing.
     #[cfg(all(test, feature = "mock"))]
     missing: Mutex<Option<crate::sys::api::Group>>,
+    /// Optional functions reported absent.
+    #[cfg(all(test, feature = "mock"))]
+    absent: Mutex<Vec<&'static str>>,
+    /// Environment variables as this backend sees them.
+    #[cfg(all(test, feature = "mock"))]
+    variables: Mutex<HashMap<String, Vec<u8>>>,
+    /// The flags of every `dfs_mount` call, in order.
+    #[cfg(all(test, feature = "mock"))]
+    mount_flags: Mutex<Vec<c_int>>,
 }
 
 /// One line of the call log of the in-memory backend.
@@ -299,6 +308,60 @@ impl MemDfs {
             panics: Mutex::new(Vec::new()),
             #[cfg(all(test, feature = "mock"))]
             missing: Mutex::new(None),
+            #[cfg(all(test, feature = "mock"))]
+            absent: Mutex::new(Vec::new()),
+            #[cfg(all(test, feature = "mock"))]
+            variables: Mutex::new(HashMap::new()),
+            #[cfg(all(test, feature = "mock"))]
+            mount_flags: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Report the optional function `name` as absent (or present again).
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn set_absent(&self, name: &'static str, absent: bool) {
+        let mut list = self.absent.lock().unwrap();
+        list.retain(|n| *n != name);
+        if absent {
+            list.push(name);
+        }
+    }
+
+    /// Set (or with `None` unset) an environment variable as this backend
+    /// and the crate's calls on it see it. The process environment is never
+    /// read for a backend of the unit tests.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn set_variable(&self, name: &str, value: Option<&[u8]>) {
+        let mut vars = self.variables.lock().unwrap();
+        match value {
+            Some(v) => vars.insert(name.to_string(), v.to_vec()),
+            None => vars.remove(name),
+        };
+    }
+
+    /// The flags of every `dfs_mount` call so far, in order.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn mount_flags(&self) -> Vec<c_int> {
+        self.mount_flags.lock().unwrap().clone()
+    }
+
+    /// Add a POSIX container labelled `label` that was created in the
+    /// balanced mode.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn add_balanced_container(&self, label: &str) {
+        self.daos.add_balanced(label);
+    }
+
+    /// True when the optional function `name` is reported absent.
+    fn gone(&self, name: &str) -> bool {
+        #[cfg(all(test, feature = "mock"))]
+        {
+            self.absent.lock().unwrap().contains(&name)
+        }
+        #[cfg(not(all(test, feature = "mock")))]
+        {
+            let _ = name;
+            false
         }
     }
 
@@ -771,6 +834,21 @@ fn der_to_errno(rc: c_int) -> c_int {
     }
 }
 
+/// The property list and the creation attributes of a `dfs_attr_t` (NULL:
+/// none, and the defaults).
+///
+/// # Safety
+///
+/// `attr` is NULL or points to a `dfs_attr_t`.
+unsafe fn posix_attr(attr: *mut dfs_attr_t) -> (*mut daos_prop_t, daos::PosixAttr) {
+    if attr.is_null() {
+        return (std::ptr::null_mut(), daos::PosixAttr::default());
+    }
+    // SAFETY: a `dfs_attr_t` from the caller.
+    let a = unsafe { &*attr };
+    (a.da_props, daos::PosixAttr { mode: a.da_mode })
+}
+
 macro_rules! tri {
     ($e:expr) => {
         match $e {
@@ -796,6 +874,19 @@ unsafe impl Raw for MemDfs {
             drop(p);
             panic!("test action: panic {name}");
         }
+    }
+
+    #[cfg(all(test, feature = "mock"))]
+    fn lacks(&self, name: &'static str) -> Option<Error> {
+        self.gone(name).then(|| Error::MissingSymbol {
+            name,
+            library: "the in-memory backend".into(),
+        })
+    }
+
+    #[cfg(all(test, feature = "mock"))]
+    fn test_variable(&self, name: &str) -> Option<Option<Vec<u8>>> {
+        Some(self.variables.lock().unwrap().get(name).cloned())
     }
 
     #[cfg(all(test, feature = "mock"))]
@@ -968,7 +1059,7 @@ unsafe impl Raw for MemDfs {
         // SAFETY: pointers from the caller with the libdaos meaning.
         unsafe {
             self.daos
-                .cont_create(poh, std::ptr::null(), cont_prop, uuid, false)
+                .cont_create(poh, std::ptr::null(), cont_prop, uuid, None)
         }
     }
 
@@ -987,7 +1078,7 @@ unsafe impl Raw for MemDfs {
             return -daos::DER_INVAL;
         }
         // SAFETY: pointers from the caller with the libdaos meaning.
-        unsafe { self.daos.cont_create(poh, label, cont_prop, uuid, false) }
+        unsafe { self.daos.cont_create(poh, label, cont_prop, uuid, None) }
     }
 
     unsafe fn daos_cont_destroy2(
@@ -1093,15 +1184,11 @@ unsafe impl Raw for MemDfs {
             return libc::EINVAL;
         }
         // SAFETY: attr from the caller (may be NULL).
-        let props = if attr.is_null() {
-            std::ptr::null_mut()
-        } else {
-            unsafe { (*attr).da_props }
-        };
+        let (props, posix) = unsafe { posix_attr(attr) };
         // SAFETY: pointers from the caller with the libdfs meaning.
         let rc = unsafe {
             self.daos
-                .cont_create(poh, std::ptr::null(), props, uuid, true)
+                .cont_create(poh, std::ptr::null(), props, uuid, Some(posix))
         };
         der_to_errno(rc)
     }
@@ -1122,13 +1209,9 @@ unsafe impl Raw for MemDfs {
             return libc::EINVAL;
         }
         // SAFETY: attr from the caller (may be NULL).
-        let props = if attr.is_null() {
-            std::ptr::null_mut()
-        } else {
-            unsafe { (*attr).da_props }
-        };
+        let (props, posix) = unsafe { posix_attr(attr) };
         // SAFETY: pointers from the caller with the libdfs meaning.
-        let rc = unsafe { self.daos.cont_create(poh, label, props, uuid, true) };
+        let rc = unsafe { self.daos.cont_create(poh, label, props, uuid, Some(posix)) };
         der_to_errno(rc)
     }
 
@@ -1784,6 +1867,8 @@ unsafe impl Raw for MemDfs {
         dfs: *mut *mut dfs_t,
     ) -> c_int {
         self.logged("dfs_mount", coh.cookie, || {
+            #[cfg(all(test, feature = "mock"))]
+            self.mount_flags.lock().unwrap().push(flags);
             if let Some(rc) = self.enter("dfs_mount") {
                 return rc;
             }
@@ -1800,6 +1885,16 @@ unsafe impl Raw for MemDfs {
                     }
                 }
                 Ok((false, _)) | Err(_) => return libc::EINVAL,
+            }
+            // A container created balanced is mounted balanced or not at
+            // all.
+            let created = match self.daos.lock().container_of(coh) {
+                Ok(c) => c.attr.mode,
+                Err(_) => return libc::EINVAL,
+            };
+            let balanced = sys::DFS_BALANCED;
+            if created & balanced as u32 != 0 && flags & balanced == 0 {
+                return libc::EPERM;
             }
             let _ = self.daos.cont_use(Some(poh), coh, 1);
             let read_only = flags & libc::O_ACCMODE == libc::O_RDONLY;
@@ -2296,5 +2391,33 @@ unsafe impl Raw for MemDfs {
         // SAFETY: out-pointer from the caller.
         Self::fill_stat(e, unsafe { &mut *stbuf });
         0
+    }
+
+    unsafe fn dfs_query(&self, dfs: *mut dfs_t, attr: *mut dfs_attr_t) -> Option<c_int> {
+        if self.gone("dfs_query") {
+            return None;
+        }
+        let run = || {
+            if let Some(rc) = self.enter("dfs_query") {
+                return rc;
+            }
+            tri!(unsafe { self.mount_ro(dfs) });
+            if attr.is_null() {
+                return libc::EINVAL;
+            }
+            // SAFETY: a pointer this backend created.
+            let coh = unsafe { &*(dfs as *const MemMount) }.coh;
+            let mut d = self.daos.lock();
+            let created = match d.container_of(daos_handle_t { cookie: coh }) {
+                Ok(c) => c.attr.clone(),
+                Err(_) => return libc::EINVAL,
+            };
+            let mut out = dfs_attr_t::zeroed();
+            out.da_mode = created.mode;
+            // SAFETY: out-pointer from the caller.
+            unsafe { *attr = out };
+            0
+        };
+        Some(run())
     }
 }

@@ -47,10 +47,18 @@ pub(super) struct MemContHandle {
     pub(super) evicted: bool,
 }
 
+/// What a POSIX container was created with (`dfs_attr_t`).
+#[derive(Clone, Default)]
+pub(super) struct PosixAttr {
+    /// `da_mode`: `DFS_RELAXED` (0) or `DFS_BALANCED`.
+    pub(super) mode: u32,
+}
+
 pub(super) struct MemContainer {
     pub(super) uuid: [u8; 16],
     pub(super) label: Option<String>,
     pub(super) posix: bool,
+    pub(super) attr: PosixAttr,
     pub(super) props: Vec<(u32, u64)>,
     pub(super) snapshots: Vec<u64>,
     pub(super) handles: usize,
@@ -109,6 +117,7 @@ impl DaosInner {
             uuid,
             label: Some(name.to_string()),
             posix: !name.starts_with("plain"),
+            attr: PosixAttr::default(),
             props: Vec::new(),
             snapshots: Vec::new(),
             handles: 0,
@@ -180,6 +189,28 @@ impl Daos {
 
     pub(super) fn prop_lists(&self) -> usize {
         self.lock().props.len()
+    }
+
+    /// A POSIX container labelled `label` that was created in the balanced
+    /// mode.
+    #[cfg(all(test, feature = "mock"))]
+    pub(super) fn add_balanced(&self, label: &str) {
+        let mut d = self.lock();
+        let uuid = d.new_uuid();
+        d.containers.push(MemContainer {
+            uuid,
+            label: Some(label.to_string()),
+            posix: true,
+            attr: PosixAttr {
+                mode: sys::DFS_BALANCED as u32,
+            },
+            props: vec![(
+                sys::DAOS_PROP_CO_LAYOUT_TYPE,
+                sys::DAOS_PROP_CO_LAYOUT_POSIX,
+            )],
+            snapshots: Vec::new(),
+            handles: 0,
+        });
     }
 
     pub(super) fn containers(&self) -> Vec<(Uuid, Option<String>, bool)> {
@@ -337,16 +368,20 @@ impl Daos {
         Ok((posix, ro))
     }
 
-    /// Create a container. `posix_props` is the `da_props` of a DFS create
-    /// (must not carry layout, label or roots entries).
+    /// Create a container. `posix` is given for a DFS create, whose
+    /// `da_props` must not carry layout, label or roots entries.
     pub(super) unsafe fn cont_create(
         &self,
         poh: daos_handle_t,
         label: *const c_char,
         prop: *mut daos_prop_t,
         uuid: *mut sys::uuid_t,
-        posix: bool,
+        posix: Option<PosixAttr>,
     ) -> c_int {
+        let (posix, attr) = (posix.is_some(), posix.unwrap_or_default());
+        if attr.mode & !(sys::DFS_BALANCED as u32) != 0 {
+            return -DER_INVAL;
+        }
         let mut d = self.lock();
         match d.pools.get(&poh.cookie) {
             None => return -DER_NO_HDL,
@@ -404,6 +439,7 @@ impl Daos {
             uuid: new_uuid,
             label,
             posix,
+            attr,
             props,
             snapshots: Vec::new(),
             handles: 0,

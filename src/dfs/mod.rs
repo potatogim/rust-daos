@@ -45,6 +45,46 @@ use crate::sys::{self, dfs_obj_t, dfs_t};
 /// Default number of cached directory handles per mount.
 pub const DEFAULT_DIR_CACHE_CAPACITY: usize = 1024;
 
+/// How a mount asks libdfs to keep the namespace consistent.
+///
+/// libdfs updates several objects for one namespace change (a move, a
+/// create). In its balanced mode it runs them in one distributed
+/// transaction (DTX); in its relaxed mode it issues them one after the
+/// other. A POSIX container is created in one of the two modes (relaxed by
+/// default). A container created balanced can only be mounted balanced; a
+/// container created relaxed can be mounted either way.
+///
+/// The mode a mount really runs in is
+/// [`Dfs::effective_consistency`](Dfs::effective_consistency).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum Consistency {
+    /// Mount without the balanced flag; when libdfs refuses that with
+    /// `EPERM` (as it does for a container created balanced), try once more
+    /// with the flag. The default.
+    #[default]
+    Auto,
+    /// Mount without the balanced flag and return the error libdfs gives.
+    Relaxed,
+    /// Mount with the balanced flag (`DFS_BALANCED`).
+    Balanced,
+}
+
+/// Whether a mount runs its namespace changes in a distributed transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EffectiveConsistency {
+    /// Changes that touch several objects commit together or not at all.
+    Dtx,
+    /// Such changes are separate updates; a failure between them leaves the
+    /// earlier ones in place.
+    NoDtx,
+    /// The library could not be asked (`dfs_query` is absent or failed).
+    /// Calls that need [`EffectiveConsistency::Dtx`] treat this as
+    /// [`EffectiveConsistency::NoDtx`].
+    Unknown,
+}
+
 /// Options of [`Dfs::connect_with`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -64,11 +104,13 @@ pub struct ConnectOptions {
     /// rename of an ancestor by another writer is not noticed; use 0 when
     /// other writers rename directories this process uses.
     pub dir_cache_capacity: usize,
+    /// Consistency mode asked of libdfs; default [`Consistency::Auto`].
+    pub consistency: Consistency,
 }
 
 impl ConnectOptions {
     /// Options for `pool` and `container` with defaults (read-write, default
-    /// system, 1024 cached directory handles).
+    /// system, 1024 cached directory handles, [`Consistency::Auto`]).
     pub fn new(pool: impl Into<String>, container: impl Into<String>) -> Self {
         ConnectOptions {
             pool: pool.into(),
@@ -76,6 +118,7 @@ impl ConnectOptions {
             sys_name: None,
             read_only: false,
             dir_cache_capacity: DEFAULT_DIR_CACHE_CAPACITY,
+            consistency: Consistency::Auto,
         }
     }
 
@@ -94,6 +137,12 @@ impl ConnectOptions {
     /// Set the directory handle cache capacity (0 disables it).
     pub fn dir_cache_capacity(mut self, n: usize) -> Self {
         self.dir_cache_capacity = n;
+        self
+    }
+
+    /// Set the consistency mode asked of libdfs.
+    pub fn consistency(mut self, mode: Consistency) -> Self {
+        self.consistency = mode;
         self
     }
 
@@ -361,6 +410,10 @@ pub(crate) struct Mount {
     container: String,
     sys_name: Option<String>,
     read_only: bool,
+    /// The mode this mount was asked for; part of its registry key.
+    requested: Consistency,
+    /// The mode libdfs runs it in, derived once after `dfs_mount`.
+    effective: EffectiveConsistency,
     pub(crate) stamp: Stamp,
     gate: Gate,
     handles: Mutex<HashMap<u64, ObjPtr>>,
@@ -935,8 +988,8 @@ pub(crate) fn cstring(s: &str) -> Result<CString> {
 /// (`src/client/dfs/mnt.c`, 7 attempts with a sleep of 10^b microseconds).
 const MOUNT_ATTEMPTS: u32 = 7;
 
-/// `dfs_mount` on a container connection, retried while it reports `ENOENT`.
-fn mount_raw(cont: &Arc<ContConn>, access: Access) -> std::result::Result<*mut dfs_t, i32> {
+/// `dfs_mount` with `flags`, retried while it reports `ENOENT`.
+fn mount_with_flags(cont: &Arc<ContConn>, flags: i32) -> std::result::Result<*mut dfs_t, i32> {
     let mut rc = 0;
     for attempt in 0..MOUNT_ATTEMPTS {
         if attempt > 0 {
@@ -945,10 +998,7 @@ fn mount_raw(cont: &Arc<ContConn>, access: Access) -> std::result::Result<*mut d
         let mut raw: *mut dfs_t = std::ptr::null_mut();
         // SAFETY: live pool and container handles (the Arc holds both
         // leases); out-pointer to a local.
-        rc = unsafe {
-            cont.backend
-                .dfs_mount(cont.poh, cont.coh, access.open_flags(), &mut raw)
-        };
+        rc = unsafe { cont.backend.dfs_mount(cont.poh, cont.coh, flags, &mut raw) };
         if rc == 0 {
             return Ok(raw);
         }
@@ -959,6 +1009,108 @@ fn mount_raw(cont: &Arc<ContConn>, access: Access) -> std::result::Result<*mut d
     Err(rc)
 }
 
+/// `dfs_mount` on a container connection in the requested mode. Returns the
+/// mount and the flags of the call that succeeded.
+///
+/// The first flags are retried while libdfs reports `ENOENT`. With
+/// [`Consistency::Auto`], an `EPERM` for them is followed by one call with
+/// the balanced flag added; the result of that call stands.
+fn mount_raw(
+    cont: &Arc<ContConn>,
+    access: Access,
+    mode: Consistency,
+) -> std::result::Result<(*mut dfs_t, i32), i32> {
+    let balanced = |flags: i32| flags | sys::DFS_BALANCED;
+    let first = match mode {
+        Consistency::Balanced => balanced(access.open_flags()),
+        Consistency::Auto | Consistency::Relaxed => access.open_flags(),
+    };
+    match mount_with_flags(cont, first) {
+        Ok(raw) => Ok((raw, first)),
+        Err(libc::EPERM) if mode == Consistency::Auto => {
+            let second = balanced(first);
+            let mut raw: *mut dfs_t = std::ptr::null_mut();
+            // SAFETY: as in mount_with_flags.
+            let rc = unsafe { cont.backend.dfs_mount(cont.poh, cont.coh, second, &mut raw) };
+            if rc == 0 {
+                Ok((raw, second))
+            } else {
+                Err(rc)
+            }
+        }
+        Err(rc) => Err(rc),
+    }
+}
+
+/// `d_getenv_bool` of libgurt applied to the bytes of a variable: the
+/// variable turns a flag off only when `strtoll(value, &end, 10)` reads the
+/// whole value, at least one digit, without a range error, and gives 0. An
+/// unset variable keeps `flag`.
+fn apply_bool_variable(flag: bool, value: Option<&[u8]>) -> bool {
+    let Some(value) = value else {
+        return flag;
+    };
+    // strtoll skips leading white space of the C locale and takes one sign.
+    let rest = match value
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))
+    {
+        Some(i) => &value[i..],
+        None => return true,
+    };
+    let digits = match rest.first() {
+        Some(b'+') | Some(b'-') => &rest[1..],
+        _ => rest,
+    };
+    // Any other digit makes the number non-zero (or out of range); any
+    // other byte ends the number before the end of the value.
+    digits.is_empty() || !digits.iter().all(|b| *b == b'0')
+}
+
+/// The bytes of `DFS_USE_DTX` as libdfs saw them at the mount.
+fn dtx_variable(backend: &dyn Raw) -> Option<Vec<u8>> {
+    #[cfg(all(test, feature = "mock"))]
+    if let Some(v) = backend.test_variable("DFS_USE_DTX") {
+        return v;
+    }
+    let _ = backend;
+    use std::os::unix::ffi::OsStringExt;
+    std::env::var_os("DFS_USE_DTX").map(|v| v.into_vec())
+}
+
+/// The mode libdfs chose at `dfs_mount` (`mnt.c`): a container created
+/// balanced always uses DTX; one created relaxed uses it when the mount
+/// flags had the balanced bit, and `DFS_USE_DTX`, when set, replaces that
+/// answer.
+fn effective_mode(created: u32, flags: i32, variable: Option<&[u8]>) -> EffectiveConsistency {
+    let balanced = sys::DFS_BALANCED as u32;
+    let dtx = if created & balanced != 0 {
+        true
+    } else {
+        apply_bool_variable(flags & sys::DFS_BALANCED != 0, variable)
+    };
+    if dtx {
+        EffectiveConsistency::Dtx
+    } else {
+        EffectiveConsistency::NoDtx
+    }
+}
+
+/// Ask a fresh mount how its container was created and derive the mode it
+/// runs in. `Unknown` when `dfs_query` is absent or fails; the mount is
+/// usable either way.
+fn query_effective(backend: &dyn Raw, raw: *mut dfs_t, flags: i32) -> EffectiveConsistency {
+    // Read first: libdfs read the variable inside `dfs_mount`.
+    let variable = dtx_variable(backend);
+    let mut attr = sys::dfs_attr_t::zeroed();
+    // SAFETY: a mount that `dfs_mount` just returned and nothing else uses
+    // yet; out-pointer to a local of the layout libdfs writes.
+    match unsafe { crate::sys::api::opt::dfs_query(backend, raw, &mut attr) } {
+        Ok(0) => effective_mode(attr.da_mode, flags, variable.as_deref()),
+        Ok(_) | Err(_) => EffectiveConsistency::Unknown,
+    }
+}
+
 /// Options of [`Container::mount_dfs_with`](crate::Container::mount_dfs_with).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -966,18 +1118,22 @@ pub struct MountOptions {
     /// Number of cached directory handles; default 1024, 0 disables the
     /// cache (see [`ConnectOptions::dir_cache_capacity`]).
     pub dir_cache_capacity: usize,
+    /// Consistency mode asked of libdfs; default [`Consistency::Auto`].
+    pub consistency: Consistency,
 }
 
 impl Default for MountOptions {
     fn default() -> Self {
         MountOptions {
             dir_cache_capacity: DEFAULT_DIR_CACHE_CAPACITY,
+            consistency: Consistency::Auto,
         }
     }
 }
 
 impl MountOptions {
-    /// Default options (1024 cached directory handles).
+    /// Default options (1024 cached directory handles,
+    /// [`Consistency::Auto`]).
     pub fn new() -> Self {
         Self::default()
     }
@@ -985,6 +1141,12 @@ impl MountOptions {
     /// Set the directory handle cache capacity (0 disables it).
     pub fn dir_cache_capacity(mut self, n: usize) -> Self {
         self.dir_cache_capacity = n;
+        self
+    }
+
+    /// Set the consistency mode asked of libdfs.
+    pub fn consistency(mut self, mode: Consistency) -> Self {
+        self.consistency = mode;
         self
     }
 }
@@ -1012,11 +1174,21 @@ pub(crate) fn mount(
     // Check the system rule before any connection is opened.
     registry.acquire::<MountRef>(
         &req,
-        Key::Mount(opts.pool.clone(), opts.container.clone(), access),
+        Key::Mount(
+            opts.pool.clone(),
+            opts.container.clone(),
+            access,
+            opts.consistency,
+        ),
         &sys_key,
         None,
         |r| {
-            let key = (opts.pool.clone(), opts.container.clone(), access);
+            let key = (
+                opts.pool.clone(),
+                opts.container.clone(),
+                access,
+                opts.consistency,
+            );
             r.mounts.get(&key).and_then(Weak::upgrade)
         },
         |m| m.reusable(),
@@ -1034,7 +1206,13 @@ pub(crate) fn mount(
                     access,
                 )?;
                 let stamp = Stamp::fresh()?;
-                new_mount(cont, opts.sys_name.clone(), opts.dir_cache_capacity, stamp)
+                new_mount(
+                    cont,
+                    opts.sys_name.clone(),
+                    opts.dir_cache_capacity,
+                    opts.consistency,
+                    stamp,
+                )
             };
             match attempt() {
                 // The shared container connection was closed by another
@@ -1068,12 +1246,17 @@ pub(crate) fn mount_on_for(
 ) -> Result<Arc<MountRef>> {
     let registry = cont.backend.registry();
     let sys_key = crate::conn::system_key(sys_name.as_deref());
-    let key = (cont.pool_name.clone(), cont.name.clone(), cont.access);
+    let key = (
+        cont.pool_name.clone(),
+        cont.name.clone(),
+        cont.access,
+        options.consistency,
+    );
     // A container whose chain is retired gets no new mount; a marked one
     // is probed first.
     registry.acquire::<MountRef>(
         req,
-        Key::Mount(key.0.clone(), key.1.clone(), key.2),
+        Key::Mount(key.0.clone(), key.1.clone(), key.2, key.3),
         &sys_key,
         Some(Parent::Cont(cont)),
         |r| r.mounts.get(&key).and_then(Weak::upgrade),
@@ -1090,6 +1273,7 @@ pub(crate) fn mount_on_for(
                 cont.clone(),
                 sys_name.clone(),
                 options.dir_cache_capacity,
+                options.consistency,
                 stamp,
             )
         },
@@ -1113,7 +1297,7 @@ fn store_mount(r: &mut crate::conn::RegistryInner, m: &Arc<MountRef>) {
     }
     r.mounts.retain(|_, w| w.strong_count() > 0);
     r.mounts.insert(
-        (m.pool.clone(), m.container.clone(), m.access()),
+        (m.pool.clone(), m.container.clone(), m.access(), m.requested),
         Arc::downgrade(m),
     );
 }
@@ -1125,6 +1309,7 @@ fn new_mount(
     cont: Arc<ContConn>,
     sys_name: Option<String>,
     dir_cache_capacity: usize,
+    requested: Consistency,
     stamp: Stamp,
 ) -> Result<Arc<MountRef>> {
     let access = cont.access;
@@ -1143,7 +1328,9 @@ fn new_mount(
     if let Some(e) = cont.standing_error() {
         return Err(e);
     }
-    let raw = mount_raw(&cont, access).map_err(|rc| Error::dfs("dfs_mount", rc, cont.target()))?;
+    let (raw, flags) = mount_raw(&cont, access, requested)
+        .map_err(|rc| Error::dfs("dfs_mount", rc, cont.target()))?;
+    let effective = query_effective(cont.backend.as_ref(), raw, flags);
     let m = Arc::new_cyclic(|view| MountRef {
         core: Arc::new(Mount {
             backend: cont.backend.clone(),
@@ -1152,6 +1339,8 @@ fn new_mount(
             container: cont.name.clone(),
             sys_name,
             read_only: access == Access::ReadOnly,
+            requested,
+            effective,
             stamp,
             gate: Gate::new(),
             handles: Mutex::new(HashMap::new()),
@@ -1237,14 +1426,19 @@ impl Dfs {
     /// Connects to the pool, opens the existing container and mounts it with
     /// `dfs_mount`. Pool and container connections are shared through a
     /// process-wide registry keyed by the strings given and the access mode;
-    /// a second connect with the same pool, container and access mode
-    /// returns the live mount (with that mount's settings). A read-only and
-    /// a read-write mount of the same container use separate pool and
-    /// container handles.
+    /// a second connect with the same pool, container, access mode and
+    /// [`Consistency`] request returns the live mount (with that mount's
+    /// settings). A read-only and a read-write mount of the same container
+    /// use separate pool and container handles. Two consistency requests on
+    /// one container are two mounts on the same container handle.
     ///
     /// The first successful connect of the process fixes the system name
     /// (`None` and `"daos_server"`, the DAOS default, are the same); another
     /// system returns [`Error::Conflict`].
+    ///
+    /// With the default [`Consistency::Auto`] a container created in the
+    /// balanced mode is mounted too: libdfs refuses the first `dfs_mount`
+    /// with `EPERM`, and one more call adds the balanced flag.
     ///
     /// The container must exist and be a POSIX container. Errors:
     /// [`Error::Daos`] with `op` `"daos_pool_connect"` or
@@ -1304,6 +1498,31 @@ impl Dfs {
     /// True for a read-only mount.
     pub fn is_read_only(&self) -> bool {
         self.mount.read_only
+    }
+
+    /// The consistency mode this mount was asked for
+    /// ([`ConnectOptions::consistency`], [`MountOptions::consistency`]).
+    /// Works on a closed mount.
+    pub fn requested_consistency(&self) -> Consistency {
+        self.mount.requested
+    }
+
+    /// Whether libdfs runs the namespace changes of this mount in a
+    /// distributed transaction. Derived once, right after `dfs_mount`, from
+    /// the mode the container was created with (`dfs_query`), the flags of
+    /// the mount and the environment variable `DFS_USE_DTX` as libdfs reads
+    /// it; it never changes afterwards. Works on a closed mount.
+    ///
+    /// A container created balanced always gives
+    /// [`EffectiveConsistency::Dtx`]. On a container created relaxed,
+    /// `DFS_USE_DTX` overrides the request when it is set: a value that the
+    /// C function `strtoll` reads completely as the number 0 (`0`, `+0`,
+    /// `00`, with leading white space) turns DTX off, any other value turns
+    /// it on. So a [`Consistency::Balanced`] request can give
+    /// [`EffectiveConsistency::NoDtx`], and code that needs atomic changes
+    /// checks this value, not the request.
+    pub fn effective_consistency(&self) -> EffectiveConsistency {
+        self.mount.effective
     }
 
     /// The container connection this mount uses: the same handle, as a new
@@ -2236,6 +2455,198 @@ mod mount_tests {
             w.write_all(b"x").unwrap();
             Box::new(move || w.finish().map(|_| ()))
         });
+    }
+
+    #[test]
+    fn dtx_variable_values() {
+        for flag in [false, true] {
+            assert_eq!(apply_bool_variable(flag, None), flag);
+            for off in ["0", " 0", "+0", "-0", "00", "\t\n 0", "-000"] {
+                assert!(!apply_bool_variable(flag, Some(off.as_bytes())), "{off:?}");
+            }
+            let huge = "9".repeat(30);
+            for on in [
+                "", " ", "0 ", "false", "0x0", "1", "-1", "+", "0.0", "0\0", &huge,
+            ] {
+                assert!(apply_bool_variable(flag, Some(on.as_bytes())), "{on:?}");
+            }
+        }
+    }
+
+    /// One mount of container "c" (created balanced or relaxed) with
+    /// `DFS_USE_DTX` as given: the result, and the flags of every
+    /// `dfs_mount` call.
+    fn mount_once(
+        created_balanced: bool,
+        request: Consistency,
+        variable: Option<&str>,
+        prepare: impl FnOnce(&MemDfs),
+    ) -> (Result<Dfs>, Vec<i32>) {
+        let mem = Arc::new(MemDfs::new());
+        if created_balanced {
+            mem.add_balanced_container("c");
+        }
+        mem.set_variable("DFS_USE_DTX", variable.map(str::as_bytes));
+        let cont = Container::open_mock(mem.clone(), &ContainerOptions::new("p", "c")).unwrap();
+        prepare(&mem);
+        let r = cont.mount_dfs_with(&MountOptions::new().consistency(request));
+        (r, mem.mount_flags())
+    }
+
+    #[test]
+    fn mount_flags_and_effective_mode() {
+        use Consistency::{Auto, Balanced, Relaxed};
+        use EffectiveConsistency::{Dtx, NoDtx};
+        const RW: i32 = libc::O_RDWR;
+        const BAL: i32 = RW | sys::DFS_BALANCED;
+        let (rw, bal) = (RW, BAL);
+        // Created balanced, request, DFS_USE_DTX, flags of the calls, result.
+        type Row = (
+            bool,
+            Consistency,
+            Option<&'static str>,
+            &'static [i32],
+            EffectiveConsistency,
+        );
+        let ok: &[Row] = &[
+            (false, Auto, None, &[RW], NoDtx),
+            (false, Relaxed, None, &[RW], NoDtx),
+            (false, Balanced, None, &[BAL], Dtx),
+            (true, Auto, None, &[RW, BAL], Dtx),
+            (true, Balanced, None, &[BAL], Dtx),
+            (false, Balanced, Some("0"), &[BAL], NoDtx),
+            (false, Auto, Some("1"), &[RW], Dtx),
+            (false, Relaxed, Some("yes"), &[RW], Dtx),
+            (true, Auto, Some("0"), &[RW, BAL], Dtx),
+        ];
+        for (created, request, variable, flags, effective) in ok {
+            let (r, seen) = mount_once(*created, *request, *variable, |_| {});
+            let dfs = r.unwrap_or_else(|e| panic!("{created} {request:?} {variable:?}: {e}"));
+            assert_eq!(&seen, flags, "{created} {request:?} {variable:?}");
+            assert_eq!(dfs.requested_consistency(), *request);
+            assert_eq!(
+                dfs.effective_consistency(),
+                *effective,
+                "{created} {request:?} {variable:?}"
+            );
+            // Both answers stay after the unmount.
+            dfs.close(T1).unwrap();
+            assert_eq!(dfs.requested_consistency(), *request);
+            assert_eq!(dfs.effective_consistency(), *effective);
+        }
+
+        let errno = |r: &Result<Dfs>| match r {
+            Err(Error::Dfs {
+                op: "dfs_mount",
+                errno,
+                ..
+            }) => *errno,
+            other => panic!("{other:?}"),
+        };
+        // A relaxed request never adds the flag.
+        let (r, seen) = mount_once(true, Relaxed, None, |_| {});
+        assert_eq!(errno(&r), libc::EPERM);
+        assert_eq!(seen, [rw]);
+        // ENOENT is retried with the same flags; the retry count belongs to
+        // the first flags only.
+        let (r, seen) = mount_once(false, Balanced, None, |m| {
+            m.fail_nth("dfs_mount", 0, libc::ENOENT, 2)
+        });
+        assert_eq!(r.unwrap().effective_consistency(), Dtx);
+        assert_eq!(seen, [bal, bal, bal]);
+        let (r, seen) = mount_once(true, Auto, None, |m| {
+            m.fail_nth("dfs_mount", 0, libc::ENOENT, 2)
+        });
+        assert_eq!(r.unwrap().effective_consistency(), Dtx);
+        assert_eq!(seen, [rw, rw, rw, bal]);
+        // Any other errno is returned at once.
+        let (r, seen) = mount_once(false, Auto, None, |m| m.fail_next("dfs_mount", libc::EIO));
+        assert_eq!(errno(&r), libc::EIO);
+        assert_eq!(seen, [rw]);
+        // The call with the flag added is made once; its errno is the
+        // result.
+        let (r, seen) = mount_once(true, Auto, None, |m| {
+            m.fail_nth("dfs_mount", 1, libc::ENOENT, 1)
+        });
+        assert_eq!(errno(&r), libc::ENOENT);
+        assert_eq!(seen, [rw, bal]);
+
+        // Without an answer from dfs_query the mount works and its mode is
+        // not known.
+        let (r, _) = mount_once(false, Balanced, None, |m| m.set_absent("dfs_query", true));
+        let dfs = r.unwrap();
+        assert_eq!(dfs.effective_consistency(), EffectiveConsistency::Unknown);
+        dfs.write("/f", b"x").unwrap();
+        let (r, _) = mount_once(true, Auto, None, |m| m.fail_next("dfs_query", libc::EIO));
+        let dfs = r.unwrap();
+        assert_eq!(dfs.effective_consistency(), EffectiveConsistency::Unknown);
+        assert_eq!(
+            dfs.read("/f").unwrap_err().raw_os_error(),
+            Some(libc::ENOENT)
+        );
+    }
+
+    #[test]
+    fn mounts_are_shared_per_requested_mode() {
+        let mem = Arc::new(MemDfs::new());
+        let auto = ConnectOptions::new("mock", "mock");
+        let balanced = auto.clone().consistency(Consistency::Balanced);
+        let a = Dfs::connect_mock_with(mem.clone(), &auto).unwrap();
+        let cont = a.container_handle().unwrap();
+        // The same mode gives the same mount through both constructors.
+        let a2 = cont.mount_dfs().unwrap();
+        assert!(Arc::ptr_eq(&a.mount, &a2.mount));
+        let b = Dfs::connect_mock_with(mem.clone(), &balanced).unwrap();
+        let b2 = cont
+            .mount_dfs_with(&MountOptions::new().consistency(Consistency::Balanced))
+            .unwrap();
+        assert!(Arc::ptr_eq(&b.mount, &b2.mount));
+        // Another mode is another mount on the same container handle.
+        assert!(!Arc::ptr_eq(&a.mount, &b.mount));
+        assert_eq!(mem.calls("dfs_mount"), 2);
+        assert_eq!(mem.calls("daos_cont_open2"), 1);
+        assert_ne!(a.generation(), b.generation());
+        assert_eq!(a.requested_consistency(), Consistency::Auto);
+        assert_eq!(a.effective_consistency(), EffectiveConsistency::NoDtx);
+        assert_eq!(b.requested_consistency(), Consistency::Balanced);
+        assert_eq!(b.effective_consistency(), EffectiveConsistency::Dtx);
+        assert_eq!(listed(&cont.conn).len(), 2);
+        assert_eq!(mem.stats().open.mounts, 2);
+        // A cache hit returns the mount with the modes it was made with.
+        let relaxed = auto.clone().consistency(Consistency::Relaxed);
+        let c = Dfs::connect_mock_with(mem.clone(), &relaxed).unwrap();
+        assert_eq!(mem.calls("dfs_mount"), 3);
+        assert_eq!(c.requested_consistency(), Consistency::Relaxed);
+        drop(c);
+        assert_eq!(mem.calls("dfs_umount"), 1);
+
+        // Both mounts keep the container from being destroyed.
+        let pool = a.pool_handle().unwrap();
+        assert!(matches!(
+            pool.destroy_container("mock", true),
+            Err(Error::Busy { .. })
+        ));
+        // One container close unmounts both.
+        cont.close(T1).unwrap();
+        assert_eq!(mem.calls("dfs_umount"), 3);
+        assert!(a.is_closed() && b.is_closed());
+        assert_eq!(mem.stats().open.mounts, 0);
+        assert_eq!(b.effective_consistency(), EffectiveConsistency::Dtx);
+        // A destroy holds off the mounts of every mode.
+        let registry = crate::sys::api::Raw::registry(&*mem);
+        let guard = registry.reserve_destroy("mock", "mock").unwrap();
+        for mode in [
+            Consistency::Auto,
+            Consistency::Relaxed,
+            Consistency::Balanced,
+        ] {
+            for access in [Access::ReadOnly, Access::ReadWrite] {
+                let key = Key::Mount("mock".into(), "mock".into(), access, mode);
+                assert!(registry.lock().pending.contains(&key), "{key:?}");
+            }
+        }
+        drop(guard);
+        assert!(registry.lock().pending.is_empty());
     }
 
     #[test]

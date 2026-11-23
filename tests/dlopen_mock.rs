@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::*;
-use daos::{ConnectOptions, Dfs, Error, InitOptions};
+use daos::{ConnectOptions, Consistency, Dfs, EffectiveConsistency, Error, InitOptions};
 
 const T: Duration = Duration::from_secs(10);
 
@@ -680,6 +680,54 @@ fn plain_names_variant() {
     assert_eq!(ctl.live_pools(), 0);
     let info = daos::library_info().unwrap();
     assert!(info.plain_names.contains(&"daos_pool_connect"), "{info:?}");
+}
+
+/// A library without some of the functions that are resolved one by one
+/// loads and serves every call that does not need them.
+fn optional_functions_are_resolved_one_by_one() {
+    let r = init_mock(MockVariant::FewerOptional);
+    assert!(r.library.missing_symbols.is_empty(), "{:?}", r.library);
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    dfs.write("/d/f", b"bytes").unwrap();
+    assert_eq!(dfs.read("/d/f").unwrap(), b"bytes");
+    let names: Vec<String> = dfs
+        .read_dir("/d")
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(names, ["/d/f"]);
+    // The mount could not be asked how its container was created.
+    assert_eq!(dfs.requested_consistency(), Consistency::Auto);
+    assert_eq!(dfs.effective_consistency(), EffectiveConsistency::Unknown);
+    dfs.close(T).unwrap();
+}
+
+/// With `dfs_query` the mount reports the mode it runs in.
+fn mount_modes_through_the_library() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let auto = Dfs::connect("pool", "cont").unwrap();
+    assert_eq!(auto.effective_consistency(), EffectiveConsistency::NoDtx);
+    let options = ConnectOptions::new("pool", "cont").consistency(Consistency::Balanced);
+    let balanced = Dfs::connect_with(&options).unwrap();
+    assert_eq!(balanced.effective_consistency(), EffectiveConsistency::Dtx);
+    assert_eq!(ctl.calls("dfs_mount"), 2);
+    assert_eq!(ctl.calls("dfs_query"), 2);
+    assert_eq!(ctl.calls("daos_cont_open"), 1);
+    // A failing query leaves the mount usable.
+    ctl.set_fail("dfs_query", libc::EIO, 0, 1);
+    let options = ConnectOptions::new("pool", "cont").consistency(Consistency::Relaxed);
+    let relaxed = Dfs::connect_with(&options).unwrap();
+    assert_eq!(
+        relaxed.effective_consistency(),
+        EffectiveConsistency::Unknown
+    );
+    relaxed.write("/q", b"1").unwrap();
+    for d in [auto, balanced, relaxed] {
+        d.close(T).unwrap();
+    }
+    assert_eq!(ctl.calls("dfs_umount"), 3);
+    assert_eq!(ctl.live_conts(), 0);
 }
 
 fn registry_rules() {
@@ -1872,6 +1920,15 @@ fn main() {
         ),
         case("mount_enoent_retry", mount_enoent_retry),
         case("plain_names_variant", plain_names_variant),
+        case(
+            "optional_functions_are_resolved_one_by_one",
+            optional_functions_are_resolved_one_by_one,
+        ),
+        Case {
+            name: "mount_modes_through_the_library",
+            run: mount_modes_through_the_library,
+            env: &[("DFS_USE_DTX", None)],
+        },
         case("registry_rules", registry_rules),
         case("last_close_no_reinit", last_close_no_reinit),
         case(

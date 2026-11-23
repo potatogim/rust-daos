@@ -132,6 +132,7 @@ cargo run --example kv -- tank objects
 | `unsafe fn init(&InitOptions)` | Load libdfs, `daos_init`, `dfs_init`. Once per process. |
 | `init_report()`, `library_info()`, `is_available()` | What was loaded and observed. |
 | `Dfs::connect`, `Dfs::connect_with(&ConnectOptions)` | Mount a container (shared per pool and container). |
+| `ConnectOptions::consistency`, `Dfs::requested_consistency`, `effective_consistency` | Ask for a consistency mode and read the one in effect (see "Consistency"). |
 | `Dfs::open`, `create`, `open_with(&OpenOptions)` | Open files. |
 | `File::read_at`, `read_exact_at`, `write_all_at`, `size`, `metadata` | Positional I/O on `&self`. |
 | `Dfs::writer` / `Writer` | Sequential writer, implements `std::io::Write`. |
@@ -187,6 +188,38 @@ detected. The cached handle still points at the renamed directory, so paths
 below the old name keep resolving to its new place until the handle leaves
 the cache. Set `dir_cache_capacity` to 0 when other writers rename
 directories that this process uses.
+
+### Consistency
+
+libdfs changes several objects for one namespace change. In its balanced
+mode it runs them in one distributed transaction (DTX); in its relaxed mode,
+the default of a new POSIX container, it issues them one after the other.
+`ConnectOptions::consistency` and `MountOptions::consistency` take a
+`Consistency` request:
+
+| Request | `dfs_mount` flags |
+|---|---|
+| `Auto` (default) | The access mode; when libdfs answers `EPERM`, one more call with `DFS_BALANCED` added. |
+| `Relaxed` | The access mode. The error of libdfs is returned. |
+| `Balanced` | The access mode and `DFS_BALANCED`. |
+
+A container created in the balanced mode (`daos container create --mode
+balanced`) refuses a mount without the flag with `EPERM`; with `Auto` it
+mounts, which version 0.1 could not do. Two requests on one container are
+two mounts on the same container handle; a container close unmounts both.
+
+`Dfs::requested_consistency()` returns the request and
+`Dfs::effective_consistency()` what libdfs does: `Dtx`, `NoDtx`, or
+`Unknown` when the library could not be asked (`dfs_query` missing or
+failing; the mount works all the same). The crate derives the value once,
+right after `dfs_mount`, the way libdfs does: a container created balanced
+always uses DTX; on a container created relaxed the flag decides, and the
+environment variable `DFS_USE_DTX`, when set, replaces that answer. libdfs
+reads the variable with `strtoll`: a value that is read completely as the
+number 0 (`0`, `+0`, `00`, leading white space) turns DTX off, and every
+other value, also an empty one, `false` or `0` followed by a space, turns it
+on. So a `Balanced` request does not guarantee `Dtx`; code that needs
+atomic changes checks `effective_consistency()`.
 
 ## Pools and containers
 
@@ -703,8 +736,12 @@ none; needed with 2.6.0 to 2.6.4), `RUST_DAOS_REQUIRE_REAL=1` (fail when the
 variables are missing), `RUST_DAOS_SHOW_OUTPUT=1`.
 
 The libdaos layer has its own suite. It creates containers labelled
-`rust-daos-test-<pid>-<case>` in `DAOS_POOL` and destroys them, also when a
-case fails; its first case removes leftovers with that prefix:
+`rust-daos-test-<pid>-<case>` in `DAOS_POOL` and destroys each by the UUID
+its creation returned, also when a case fails; its first case removes
+leftovers with that prefix. In a pool shared with other users set
+`RUST_DAOS_NAMED_FIXTURES=1`: the first case then removes nothing and no
+unlabelled container is made. Cases that need a container made by the `daos`
+tool (`RUST_DAOS_TOOL`, default `daos`) are skipped where it cannot be run:
 
 ```sh
 CRT_MRC_ENABLE=0 DAOS_POOL=tank cargo test --test real_daos_obj

@@ -87,10 +87,30 @@ minor-version change and are listed here.
 - `mock::MemDfs::evict_pool_handles`, `evict_container_handles` and
   `evict_object_handles` (feature `mock`): the servers forget the open
   handles while their local records stay, as after an eviction.
+- Mount consistency: `Consistency` (`Auto`, `Relaxed`, `Balanced`) as the
+  field and builder `consistency` of `ConnectOptions` and `MountOptions`,
+  `Dfs::requested_consistency()`, and `Dfs::effective_consistency()` with
+  `EffectiveConsistency` (`Dtx`, `NoDtx`, `Unknown`): whether libdfs runs
+  the namespace changes of the mount in a distributed transaction, derived
+  after `dfs_mount` from the mode the container was created with, the mount
+  flags and `DFS_USE_DTX` as libdfs reads it.
+- libdfs functions that only some calls need are resolved one by one. The
+  library loads without them, and a call that needs an absent one returns
+  `Error::MissingSymbol` with its name and the libdfs path. The first is
+  `dfs_query`; without it `effective_consistency()` is `Unknown`.
 
 ### Changed
 - The crate may start one helper thread ("daos-helper") per backend, at the
   first `close_all` or `shutdown`.
+- The default mount (`Consistency::Auto`) calls `dfs_mount` once more with
+  `DFS_BALANCED` when the first call returns `EPERM`, so a container created
+  in the balanced mode mounts. A read-write request that libdfs refuses with
+  `EPERM` for another reason gets the result of that second call. Every
+  mount is followed by one `dfs_query`.
+- The registry key of a mount includes the consistency request: a second
+  request on one container is a second mount on the same container handle,
+  with its own generation. `Container::close` unmounts all of them, and a
+  container destroy holds off new mounts of every request.
 - A container connection whose close by `close_all` panicked is kept open
   for good: later closes return `Busy` with all counts 0 at once, and
   neither a drop nor a release closes it. The last drop of a pool
@@ -126,6 +146,10 @@ minor-version change and are listed here.
 ### Tests
 - The JavaScript actions of the workflows run on Node 24, and all actions
   are pinned by commit.
+- `real_daos_obj` destroys each of its containers by the UUID recorded at
+  its creation. `RUST_DAOS_NAMED_FIXTURES=1` keeps the suite to those
+  containers in a pool that others use: nothing is removed by label prefix,
+  and `container_lifecycle` makes no unlabelled container.
 
 ## [0.1.1] - 2026-11-20
 ### Fixed

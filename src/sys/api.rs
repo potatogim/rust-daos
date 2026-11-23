@@ -23,6 +23,12 @@
 //! `Error::MissingSymbol` by the first call
 //! that needs the group.
 //!
+//! The functions of the `@optional` block belong to no group. Each is
+//! resolved on its own: the library loads without it, and only the calls
+//! that need it return `Error::MissingSymbol`. Their trait methods return
+//! `None` when the function is absent; the wrappers in `opt` turn that
+//! into the error.
+//!
 //! `daos_fini`, `dfs_fini` and `daos_reinit` are deliberately absent from the
 //! callable list: the crate never finalises DAOS (a finalised and
 //! re-initialised libdaos leaves stale thread-local events in other threads)
@@ -77,9 +83,13 @@ impl Group {
 
 /// Generates the `Raw` trait, the function table and its loader.
 ///
-/// Input: groups of `name [/ fallback] (args) -> ret;` entries.
+/// Input: groups of `name [/ fallback] (args) -> ret;` entries, then one
+/// `@optional` block of `name (args) -> ret;` entries.
 macro_rules! raw_api {
-    ($( $group:ident { $( $name:ident $( / $alt:ident )? ( $( $arg:ident : $ty:ty ),* $(,)? ) -> $ret:ty ; )* } )*) => {
+    (
+        $( $group:ident { $( $name:ident $( / $alt:ident )? ( $( $arg:ident : $ty:ty ),* $(,)? ) -> $ret:ty ; )* } )*
+        @optional { $( $oname:ident ( $( $oarg:ident : $oty:ty ),* $(,)? ) -> $oret:ty ; )* }
+    ) => {
         /// One method per C function. Implemented by the dlopen symbol table
         /// and by the in-memory stand-in.
         ///
@@ -102,11 +112,27 @@ macro_rules! raw_api {
                 panic!("this backend has no connection registry")
             }
 
+            /// The error to report when the optional function `name` is
+            /// absent, or `None` when it can be called.
+            fn lacks(&self, name: &'static str) -> Option<crate::error::Error> {
+                let _ = name;
+                None
+            }
+
             /// A named point of the crate's own code where the in-memory
             /// backend of the tests can act.
             #[cfg(all(test, feature = "mock"))]
             fn test_point(&self, name: &str) {
                 let _ = name;
+            }
+
+            /// An environment variable as the tests set it for this backend:
+            /// `None` when the backend does not stand in for the process
+            /// environment, else its value (`None`: unset).
+            #[cfg(all(test, feature = "mock"))]
+            fn test_variable(&self, name: &str) -> Option<Option<Vec<u8>>> {
+                let _ = name;
+                None
             }
 
             $( $(
@@ -116,6 +142,39 @@ macro_rules! raw_api {
                     panic!(concat!("this backend does not implement ", stringify!($name)))
                 }
             )* )*
+
+            $(
+                /// `None` when the backend does not have the function.
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn $oname(&self, $( $oarg: $oty ),*) -> Option<$oret> {
+                    let _ = ($( $oarg, )*);
+                    None
+                }
+            )*
+        }
+
+        /// The optional functions as calls that return
+        /// `Error::MissingSymbol` when the backend lacks them.
+        pub(crate) mod opt {
+            use super::*;
+
+            $(
+                /// # Safety
+                ///
+                /// The requirements of the C prototype.
+                #[allow(clippy::too_many_arguments)]
+                pub(crate) unsafe fn $oname(
+                    backend: &dyn Raw,
+                    $( $oarg: $oty ),*
+                ) -> crate::error::Result<$oret> {
+                    // SAFETY: the caller upholds the requirements of the C
+                    // prototype.
+                    match unsafe { backend.$oname($( $oarg ),*) } {
+                        Some(r) => Ok(r),
+                        None => Err(absent(backend, stringify!($oname))),
+                    }
+                }
+            )*
         }
 
         /// Function pointers resolved from the loaded library.
@@ -124,6 +183,9 @@ macro_rules! raw_api {
             $( $(
                 pub(crate) $name: Option<unsafe extern "C" fn($( $ty ),*) -> $ret>,
             )* )*
+            $(
+                pub(crate) $oname: Option<unsafe extern "C" fn($( $oty ),*) -> $oret>,
+            )*
             /// Symbols found only under their plain (header) name.
             pub(crate) plain_names: Vec<&'static str>,
             /// First missing symbol of each group.
@@ -167,8 +229,25 @@ macro_rules! raw_api {
                         }
                     };
                 )* )*
+                $(
+                    let $oname = {
+                        let p = lookup(stringify!($oname));
+                        if p.is_null() {
+                            None
+                        } else {
+                            // SAFETY: as for the functions above.
+                            Some(unsafe {
+                                std::mem::transmute::<
+                                    *mut c_void,
+                                    unsafe extern "C" fn($( $oty ),*) -> $oret,
+                                >(p)
+                            })
+                        }
+                    };
+                )*
                 RawFns {
                     $( $( $name, )* )*
+                    $( $oname, )*
                     plain_names,
                     missing,
                 }
@@ -191,6 +270,16 @@ macro_rules! raw_api {
             fn registry(&self) -> &crate::conn::Registry {
                 &self.registry
             }
+            fn lacks(&self, name: &'static str) -> Option<crate::error::Error> {
+                let present = match name {
+                    $( stringify!($oname) => self.fns.$oname.is_some(), )*
+                    _ => true,
+                };
+                (!present).then(|| crate::error::Error::MissingSymbol {
+                    name,
+                    library: self.path.clone(),
+                })
+            }
             $( $(
                 #[allow(clippy::too_many_arguments)]
                 unsafe fn $name(&self, $( $arg: $ty ),*) -> $ret {
@@ -204,8 +293,27 @@ macro_rules! raw_api {
                     unsafe { f($( $arg ),*) }
                 }
             )* )*
+            $(
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn $oname(&self, $( $oarg: $oty ),*) -> Option<$oret> {
+                    let f = self.fns.$oname?;
+                    // SAFETY: the caller upholds the requirements of the C
+                    // prototype; f has that prototype.
+                    Some(unsafe { f($( $oarg ),*) })
+                }
+            )*
         }
     };
+}
+
+/// The error for the optional function `name` that `backend` lacks.
+fn absent(backend: &dyn Raw, name: &'static str) -> crate::error::Error {
+    backend
+        .lacks(name)
+        .unwrap_or_else(|| crate::error::Error::MissingSymbol {
+            name,
+            library: "the backend".to_string(),
+        })
 }
 
 raw_api! {
@@ -592,5 +700,8 @@ raw_api! {
         daos_tx_close(th: daos_handle_t, ev: *mut c_void) -> c_int;
         daos_tx_restart(th: daos_handle_t, ev: *mut c_void) -> c_int;
         daos_tx_hdl2epoch(th: daos_handle_t, epoch: *mut daos_epoch_t) -> c_int;
+    }
+    @optional {
+        dfs_query(dfs: *mut dfs_t, attr: *mut dfs_attr_t) -> c_int;
     }
 }

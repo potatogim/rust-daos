@@ -438,6 +438,7 @@ struct daos_pool_cont_info {
 #define MAX_CONTS   256
 #define MAX_PROPS   16
 #define MAX_SNAPS   64
+#define DFS_ATTR_MAX 192
 
 enum hkind { H_FREE = 0, H_POOL, H_CONT };
 
@@ -461,6 +462,8 @@ struct container {
 	uint64_t      pval[MAX_PROPS];
 	int           nsnap;
 	uint64_t      snaps[MAX_SNAPS];
+	/* The dfs_attr_t libdfs_mock keeps with a POSIX container. */
+	unsigned char dfs_attr[DFS_ATTR_MAX];
 };
 
 static struct handle    handles[MAX_HANDLES];
@@ -690,6 +693,45 @@ mock_cont_create(daos_handle_t poh, const char *label, daos_prop_t *prop, unsign
 			if (uuid)
 				memcpy(uuid, conts[c].uuid, 16);
 		}
+	}
+	pthread_mutex_unlock(&lock);
+	return rc;
+}
+
+/*
+ * For libdfs_mock: keep `len` bytes of creation attributes with the container
+ * `uuid`, and copy them back for the container of handle `coh`. A container
+ * that was not created through libdfs_mock has all zero attributes.
+ */
+int
+mock_cont_dfs_attr_store(const unsigned char *uuid, const void *attr, size_t len)
+{
+	int rc = EINVAL;
+
+	if (len > DFS_ATTR_MAX)
+		return EINVAL;
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < MAX_CONTS; i++)
+		if (conts[i].used && memcmp(conts[i].uuid, uuid, 16) == 0) {
+			memcpy(conts[i].dfs_attr, attr, len);
+			rc = 0;
+		}
+	pthread_mutex_unlock(&lock);
+	return rc;
+}
+
+int
+mock_cont_dfs_attr_load(daos_handle_t coh, void *attr, size_t len)
+{
+	int rc = EINVAL;
+
+	if (len > DFS_ATTR_MAX)
+		return EINVAL;
+	pthread_mutex_lock(&lock);
+	struct handle *c = h_find(coh.cookie, H_CONT);
+	if (c != NULL) {
+		memcpy(attr, conts[c->cont].dfs_attr, len);
+		rc = 0;
 	}
 	pthread_mutex_unlock(&lock);
 	return rc;

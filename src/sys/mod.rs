@@ -417,6 +417,9 @@ pub(crate) const DAOS_TX_NONE: daos_handle_t = daos_handle_t { cookie: 0 };
 
 /// `OC_UNKNOWN` (`daos_obj_class.h`): inherit the object class.
 pub(crate) const OC_UNKNOWN: daos_oclass_id_t = 0;
+/// `DFS_BALANCED` (`daos_fs.h`): mount flag and container mode in which
+/// DFS runs its multi-step updates in a distributed transaction.
+pub(crate) const DFS_BALANCED: c_int = 4;
 /// `DFS_MAX_NAME` (`daos_fs.h`).
 pub(crate) const DFS_MAX_NAME: usize = 255;
 /// `DFS_MAX_PATH` (`daos_fs.h`).

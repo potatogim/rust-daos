@@ -929,7 +929,9 @@ fn error_classes_from_dfs_errnos() {
 fn error_scope_of_connect_steps() {
     use daos::{ErrorClass, ErrorScope};
     let fresh = Arc::new(MemDfs::new());
-    fresh.fail_next("dfs_mount", libc::EPERM);
+    // The default request answers EPERM with one more call that adds the
+    // balanced flag: both calls fail here.
+    fresh.fail_nth("dfs_mount", 0, libc::EPERM, 2);
     let e = Dfs::connect_mock(fresh.clone()).unwrap_err();
     injected(&e, "dfs_mount", libc::EPERM);
     assert_eq!(e.class(), ErrorClass::PermissionDenied);

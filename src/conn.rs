@@ -1833,7 +1833,7 @@ impl Drop for ContConn {
 pub(crate) enum Key {
     Pool(String, Access),
     Cont(String, String, Access),
-    Mount(String, String, Access),
+    Mount(String, String, Access, crate::dfs::Consistency),
 }
 
 /// A connection of the registry's list of native handles.
@@ -1861,7 +1861,7 @@ pub(crate) struct RegistryInner {
     pub(crate) pending: HashSet<Key>,
     pools: HashMap<(String, Access), Weak<PoolConn>>,
     conts: HashMap<(String, String, Access), Weak<ContConn>>,
-    pub(crate) mounts: HashMap<(String, String, Access), Weak<MountRef>>,
+    pub(crate) mounts: HashMap<(String, String, Access, crate::dfs::Consistency), Weak<MountRef>>,
     /// `(pool, container, life)` of every container connection made through
     /// this registry whose native handle was not closed yet (see
     /// `ContConn::life`). Entries that read closed are dropped when a
@@ -1960,7 +1960,7 @@ impl RegistryInner {
         upgraded: &mut Upgraded,
     ) -> Result<bool> {
         let pending = self.pending.iter().any(|k| match k {
-            Key::Cont(p, c, _) | Key::Mount(p, c, _) => p == pool && c == cont,
+            Key::Cont(p, c, _) | Key::Mount(p, c, _, _) => p == pool && c == cont,
             Key::Pool(..) => false,
         });
         if pending {
@@ -2378,13 +2378,19 @@ impl Registry {
             return Err(Error::busy_open(1));
         }
         let mut keys = Vec::new();
+        use crate::dfs::Consistency;
         for access in [Access::ReadOnly, Access::ReadWrite] {
-            for k in [
-                Key::Cont(pool.to_string(), cont.to_string(), access),
-                Key::Mount(pool.to_string(), cont.to_string(), access),
-            ] {
+            let mut reserve = |k: Key| {
                 inner.pending.insert(k.clone());
                 keys.push(k);
+            };
+            reserve(Key::Cont(pool.to_string(), cont.to_string(), access));
+            for mode in [
+                Consistency::Auto,
+                Consistency::Relaxed,
+                Consistency::Balanced,
+            ] {
+                reserve(Key::Mount(pool.to_string(), cont.to_string(), access, mode));
             }
         }
         Ok(DestroyGuard {

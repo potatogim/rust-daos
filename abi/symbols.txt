@@ -1,5 +1,6 @@
 # Every symbol the crate resolves through the libdfs handle (generated
-# from the raw_api! list in src/sys/api.rs, plus the two it only checks).
+# from the raw_api! list in src/sys/api.rs, its optional functions after
+# the groups, plus the two it only checks).
 # The real_daos_obj case `symbols` checks each one with dlsym.
 daos_init
 daos_pool_connect2
@@ -78,5 +79,6 @@ daos_tx_abort
 daos_tx_close
 daos_tx_restart
 daos_tx_hdl2epoch
+dfs_query
 daos_fini
 dfs_fini

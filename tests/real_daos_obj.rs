@@ -7,9 +7,12 @@
 //! failure.
 //!
 //! The suite creates containers in `DAOS_POOL`, labelled
-//! `rust-daos-test-<pid>-<case>`, and destroys them at the end of each case,
-//! also when the case fails. The first case removes leftovers whose label
-//! starts with `rust-daos-test-`; no other container is touched.
+//! `rust-daos-test-<pid>-<case>`, and destroys each by the UUID its creation
+//! returned at the end of the case, also when the case fails. The first case
+//! removes leftovers whose label starts with `rust-daos-test-`; no other
+//! container is touched. With `RUST_DAOS_NAMED_FIXTURES=1` (for a pool that
+//! other users share) that first case removes nothing, and
+//! `container_lifecycle` leaves out its two unlabelled containers.
 //!
 //! ```text
 //! CRT_MRC_ENABLE=0 DAOS_POOL=tank cargo test --test real_daos_obj
@@ -33,7 +36,9 @@ use daos::obj::{
 };
 use daos::pool::{Access, PoolOptions};
 use daos::tx::TxMode;
-use daos::{Container, Error, InitOptions, Pool};
+use daos::{
+    Consistency, Container, EffectiveConsistency, Error, InitOptions, MountOptions, Pool, Uuid,
+};
 
 const PREFIX: &str = "rust-daos-test-";
 const T: Duration = Duration::from_secs(60);
@@ -75,21 +80,58 @@ fn connect(e: &Env, access: Access) -> Pool {
     Pool::connect_with(&o).expect("pool connect")
 }
 
-/// A test container that is destroyed when dropped (also on panic).
+/// True when the pool is shared with others: only containers this run
+/// created by name are touched.
+fn named_fixtures_only() -> bool {
+    std::env::var("RUST_DAOS_NAMED_FIXTURES").as_deref() == Ok("1")
+}
+
+/// A test container that is destroyed when dropped (also on panic), by the
+/// UUID recorded when it was made.
 struct TestCont {
     pool: Pool,
     label: String,
+    uuid: Uuid,
 }
 
 impl TestCont {
-    fn create(pool: &Pool, suffix: &str, spec: ContainerCreate) -> TestCont {
+    /// The label of a container of the running case.
+    fn label_for(suffix: &str) -> String {
         let case = std::env::var("RUST_DAOS_CASE").unwrap_or_default();
-        let label = format!("{PREFIX}{}-{case}{suffix}", std::process::id());
-        pool.create_container(&spec.label(label.clone()))
+        format!("{PREFIX}{}-{case}{suffix}", std::process::id())
+    }
+
+    fn create(pool: &Pool, suffix: &str, spec: ContainerCreate) -> TestCont {
+        let label = Self::label_for(suffix);
+        let uuid = pool
+            .create_container(&spec.label(label.clone()))
             .unwrap_or_else(|e| panic!("create {label}: {e}"));
         TestCont {
             pool: pool.clone(),
             label,
+            uuid,
+        }
+    }
+
+    /// Take over a container that the `daos` tool just made under `label`:
+    /// its UUID is read from the pool's list, without opening it. With
+    /// `made`, the UUID the tool printed, a container of that label with
+    /// another UUID is not this run's and is left alone.
+    fn adopt(pool: &Pool, label: &str, made: Option<Uuid>) -> TestCont {
+        let uuid = pool
+            .list_containers()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.label == label)
+            .unwrap_or_else(|| panic!("{label} is not listed"))
+            .uuid;
+        if let Some(made) = made {
+            assert_eq!(uuid, made, "{label} is another container");
+        }
+        TestCont {
+            pool: pool.clone(),
+            label: label.to_string(),
+            uuid,
         }
     }
 
@@ -100,8 +142,8 @@ impl TestCont {
 
 impl Drop for TestCont {
     fn drop(&mut self) {
-        if let Err(e) = self.pool.destroy_container(&self.label, true) {
-            eprintln!("cleanup of {} failed: {e}", self.label);
+        if let Err(e) = self.pool.destroy_container(&self.uuid.to_string(), true) {
+            eprintln!("cleanup of {} ({}) failed: {e}", self.label, self.uuid);
         }
     }
 }
@@ -122,6 +164,10 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
 
 fn sweep_leftovers() {
     let (_e, pool) = setup();
+    if named_fixtures_only() {
+        println!("RUST_DAOS_NAMED_FIXTURES=1: no container is removed by label");
+        return;
+    }
     for c in pool.list_containers().unwrap() {
         if c.label.starts_with(PREFIX) {
             match pool.destroy_container(&c.label, true) {
@@ -211,11 +257,6 @@ fn container_lifecycle() {
             .redundancy_level(RedundancyLevel::Rank),
     );
     let posix = TestCont::create(&pool, "-p", ContainerCreate::new().layout(Layout::Posix));
-    // Unlabelled routes: destroyed by UUID string.
-    let anon_g = pool.create_container(&ContainerCreate::new()).unwrap();
-    let anon_p = pool
-        .create_container(&ContainerCreate::new().layout(Layout::Posix))
-        .unwrap();
     let c = generic.open();
     let info = c.query().unwrap();
     assert_eq!(info.uuid, c.uuid());
@@ -246,6 +287,15 @@ fn container_lifecycle() {
     c.close(T).unwrap();
     by_uuid.close(T).unwrap();
     p.close(T).unwrap();
+    if named_fixtures_only() {
+        println!("RUST_DAOS_NAMED_FIXTURES=1: the unlabelled containers are left out");
+        return;
+    }
+    // Unlabelled routes: destroyed by UUID string.
+    let anon_g = pool.create_container(&ContainerCreate::new()).unwrap();
+    let anon_p = pool
+        .create_container(&ContainerCreate::new().layout(Layout::Posix))
+        .unwrap();
     let d = pool
         .open_container(&anon_p.to_string())
         .unwrap()
@@ -264,6 +314,72 @@ fn container_lifecycle() {
     );
     assert_eq!(e.class(), daos::ErrorClass::NotFound, "{e}");
     assert_eq!(e.scope(), daos::ErrorScope::Container, "{e}");
+}
+
+/// A container created in the balanced mode mounts with the default
+/// request and runs with DTX; a relaxed request is refused by libdfs.
+fn balanced_container_mounts() {
+    let (e, pool) = setup();
+    let label = TestCont::label_for("");
+    let out = daos_tool(&[
+        "container",
+        "create",
+        &e.pool,
+        &label,
+        "--type",
+        "POSIX",
+        "--mode",
+        "balanced",
+    ]);
+    // A failed exit status is accepted in one case: some releases report a
+    // failed query after they created the container. The container is
+    // then known by the UUID the tool printed for it.
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let made = text
+        .split("Successfully created container ")
+        .nth(1)
+        .and_then(|rest| rest.get(..36))
+        .and_then(Uuid::parse);
+    if !out.status.success() {
+        println!("daos container create: {:?}\n{text}", out.status);
+        assert!(
+            made.is_some() && text.contains("failed to query new container"),
+            "the tool did not create {label}"
+        );
+    }
+    let tc = TestCont::adopt(&pool, &label, made);
+    let c = tc.open();
+    let auto = c.mount_dfs().unwrap();
+    assert_eq!(auto.requested_consistency(), Consistency::Auto);
+    assert_eq!(auto.effective_consistency(), EffectiveConsistency::Dtx);
+    let explicit = c
+        .mount_dfs_with(&MountOptions::new().consistency(Consistency::Balanced))
+        .unwrap();
+    assert_eq!(explicit.effective_consistency(), EffectiveConsistency::Dtx);
+    let err = c
+        .mount_dfs_with(&MountOptions::new().consistency(Consistency::Relaxed))
+        .unwrap_err();
+    println!("relaxed request on a balanced container: {err}");
+    assert!(
+        matches!(
+            err,
+            Error::Dfs {
+                op: "dfs_mount",
+                errno: libc::EPERM,
+                ..
+            }
+        ),
+        "{err}"
+    );
+    auto.write("/dir/f", b"balanced").unwrap();
+    assert_eq!(explicit.read("/dir/f").unwrap(), b"balanced");
+    explicit.close(T).unwrap();
+    auto.close(T).unwrap();
+    c.close(T).unwrap();
 }
 
 fn posix_container_mount_and_objects() {
@@ -1256,6 +1372,11 @@ fn main() {
         case("symbols", symbols),
         case("pool_query", pool_query),
         case("container_lifecycle", container_lifecycle),
+        Case {
+            name: "balanced_container_mounts",
+            run: balanced_container_mounts,
+            env: &[("DFS_USE_DTX", None)],
+        },
         case(
             "posix_container_mount_and_objects",
             posix_container_mount_and_objects,
