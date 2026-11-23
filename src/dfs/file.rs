@@ -87,12 +87,18 @@ impl OpenOptions {
         self.mode = permission_bits & 0o7777;
         self
     }
-    /// Object class id of a new file; 0 inherits from the container (default).
+    /// Object class id of a new file; 0 inherits from the directory or the
+    /// container (default). It applies only when the open creates the file;
+    /// an existing file keeps its class. libdfs prepares the object id for
+    /// the class before it looks for the file, so a class the pool cannot
+    /// use fails the open also for an existing file, which is then left as
+    /// it was (not truncated).
     pub fn object_class(&mut self, id: u32) -> &mut Self {
         self.object_class = id;
         self
     }
-    /// Chunk size of a new file in bytes; 0 inherits (default).
+    /// Chunk size of a new file in bytes; 0 inherits (default). It applies
+    /// only when the open creates the file.
     pub fn chunk_size(&mut self, bytes: u64) -> &mut Self {
         self.chunk_size = bytes;
         self

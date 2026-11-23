@@ -136,7 +136,7 @@ cargo run --example kv -- tank objects
 | `Dfs::open`, `create`, `open_with(&OpenOptions)` | Open files. |
 | `File::read_at`, `read_exact_at`, `write_all_at`, `size`, `metadata` | Positional I/O on `&self`. |
 | `Dfs::writer` / `Writer` | Sequential writer, implements `std::io::Write`. |
-| `Dfs::read`, `read_range_into`, `write` | Whole-object helpers. |
+| `Dfs::read`, `read_range_into`, `write`, `write_with(&CreateLayout)` | Whole-object helpers. |
 | `Dfs::metadata`, `try_metadata`, `exists` | `stat`. |
 | `Dfs::file_type`, `try_file_type`, `ReadDir::file_type_of` | The type of an entry without its size (see "Listing"). |
 | `Dfs::create_dir`, `create_dir_all`, `read_dir`, `read_dir_plus` | Directories. |
@@ -263,6 +263,28 @@ fn describe(dfs: &daos::Dfs) -> Result<(), daos::Error> {
     Ok(())
 }
 ```
+
+A new file gets its object class and chunk size from its directory or, when
+the directory has none, from the container. `Dfs::write_with` (and
+`OpenOptions::object_class` and `chunk_size` for an open) choose them for
+one file:
+
+```rust,no_run
+fn replicated(dfs: &daos::Dfs, data: &[u8]) -> Result<(), daos::Error> {
+    let mut layout = daos::CreateLayout::default();
+    layout.object_class = Some(daos::ObjectClass::RP_2G1);
+    layout.chunk_size = Some(4 << 20);
+    dfs.write_with("/data/index.bin", data, &layout)?;
+    assert_eq!(dfs.layout("/data/index.bin")?.chunk_size, 4 << 20);
+    Ok(())
+}
+```
+
+The layout applies only when the call creates the file; an existing file
+keeps its class, chunk size and mode and gets new content. libdfs prepares
+the object id for the requested class before it looks for the file, so a
+class the pool cannot place fails the call also for an existing file, which
+then keeps its content.
 
 `Dfs::attributes()` returns the attributes of the container as the loaded
 library reports them (`dfs_query`): default chunk size and object classes,

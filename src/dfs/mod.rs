@@ -26,7 +26,7 @@ mod writer;
 
 pub use dir::{DirEntry, ReadDir, ReadDirPlus};
 pub use file::{File, OpenOptions};
-pub use layout::{DfsAttributes, Layout};
+pub use layout::{CreateLayout, DfsAttributes, Layout};
 pub use metadata::{FileType, Metadata};
 pub use writer::Writer;
 
@@ -1610,7 +1610,9 @@ impl Dfs {
         File::open(&self.mount, path, options)
     }
 
-    /// Streaming writer: create or truncate, parents created.
+    /// Streaming writer: create or truncate, parents created. For a new
+    /// file with an object class or chunk size of its own, open it with
+    /// [`Dfs::open_with`] and write through the [`File`].
     pub fn writer(&self, path: &str) -> Result<Writer> {
         let f = self.open_with(
             path,
@@ -1646,7 +1648,9 @@ impl Dfs {
         Ok(n)
     }
 
-    /// Create or truncate `path` (parents created) and write `data`.
+    /// Create or truncate `path` (parents created) and write `data`. A new
+    /// file gets the object class and chunk size its directory or the
+    /// container gives it; [`Dfs::write_with`] chooses them.
     pub fn write(&self, path: &str, data: &[u8]) -> Result<()> {
         let f = self.open_with(
             path,

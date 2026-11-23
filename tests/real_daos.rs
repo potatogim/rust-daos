@@ -21,8 +21,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::*;
 use daos::{
-    ConnectOptions, Consistency, Dfs, EffectiveConsistency, Error, ErrorClass, ErrorScope,
-    FileType, Health, InitOptions, OpenOptions,
+    ConnectOptions, Consistency, CreateLayout, Dfs, EffectiveConsistency, Error, ErrorClass,
+    ErrorScope, FileType, Health, InitOptions, OpenOptions,
 };
 
 const ROOT: &str = "/daos-crate-test";
@@ -1162,6 +1162,7 @@ fn read_dir_plus_matches_metadata() {
 
 /// Layouts by handle and by path.
 fn layout_and_write_with() {
+    use daos::ObjectClass;
     let (_e, dfs, base) = setup();
     let path = format!("{base}/plain");
     dfs.write(&path, &pattern(10_000, 3)).unwrap();
@@ -1190,6 +1191,49 @@ fn layout_and_write_with() {
     println!("attributes: {attributes:?}");
     assert_eq!(attributes.consistency, Consistency::Relaxed);
     assert_eq!(attributes.chunk_size, dir.chunk_size);
+
+    // A file with a class and a chunk size of its own. The class has the
+    // redundancy the container uses by default and one group, so it fits
+    // whatever the pool looks like.
+    let one_group = ObjectClass::from_id((by_path.object_class.id() >> 24) << 24 | 1);
+    let mut wanted = CreateLayout::default();
+    wanted.object_class = Some(one_group);
+    wanted.chunk_size = Some(64 << 10);
+    wanted.mode = Some(0o600);
+    let made = format!("{base}/made/with/layout");
+    let first = pattern(200_000, 5);
+    dfs.write_with(&made, &first, &wanted).unwrap();
+    assert_eq!(dfs.read(&made).unwrap(), first);
+    let layout = dfs.layout(&made).unwrap();
+    println!("layout of the file made with {wanted:?}: {layout:?}");
+    assert_eq!(layout.object_class, one_group);
+    assert_eq!(layout.chunk_size, 64 << 10);
+    assert_eq!(layout.object_id.groups(), 1);
+    assert_eq!(dfs.metadata(&made).unwrap().mode() & 0o7777, 0o600);
+    // An overwrite with another class and chunk size replaces the bytes
+    // and keeps the layout.
+    let mut other = CreateLayout::default();
+    other.object_class = Some(by_path.object_class);
+    other.chunk_size = Some(1 << 20);
+    let second = pattern(1_000, 6);
+    dfs.write_with(&made, &second, &other).unwrap();
+    assert_eq!(dfs.read(&made).unwrap(), second);
+    assert_eq!(dfs.layout(&made).unwrap(), layout);
+    assert_eq!(dfs.metadata(&made).unwrap().mode() & 0o7777, 0o600);
+    // A class the pool cannot place fails the call and leaves the file.
+    let mut unplaceable = CreateLayout::default();
+    unplaceable.object_class = Some(ObjectClass::EC_16P2G1);
+    match dfs.write_with(&made, b"lost", &unplaceable) {
+        Err(err) => {
+            println!("overwrite with a class the pool cannot place: {err}");
+            assert_eq!(dfs.read(&made).unwrap(), second);
+            assert_eq!(dfs.layout(&made).unwrap(), layout);
+            let fresh = format!("{base}/made/never");
+            assert!(dfs.write_with(&fresh, b"x", &unplaceable).is_err());
+            assert!(!dfs.exists(&fresh).unwrap());
+        }
+        Ok(()) => println!("this pool places EC 16+2: the refusal was not seen"),
+    }
     finish(dfs, &base);
 }
 

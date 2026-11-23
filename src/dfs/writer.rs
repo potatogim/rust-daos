@@ -15,6 +15,12 @@ use crate::error::Result;
 /// nothing. Dropping a `Writer` without [`Writer::finish`] leaves the bytes
 /// written so far in the file.
 ///
+/// A file the writer creates gets the object class and chunk size of its
+/// directory or of the container. An object class, chunk size or mode of
+/// its own is given at creation only, with
+/// [`OpenOptions`](crate::OpenOptions) or
+/// [`Dfs::write_with`](crate::Dfs::write_with).
+///
 /// ```no_run
 /// # fn f(dfs: &daos::Dfs) -> Result<(), daos::Error> {
 /// let mut w = dfs.writer("/out/data.bin")?;

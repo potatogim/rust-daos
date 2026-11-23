@@ -118,6 +118,9 @@ minor-version change and are listed here.
   itself, also absolute ones below the root directory, which `dfs_lookup`
   refuses. `Dfs::attributes()` returns `DfsAttributes` from `dfs_query`:
   chunk size, classes, the creation mode and the hints of the container.
+- `Dfs::write_with(path, data, &CreateLayout)`: `write` with an object
+  class, chunk size and mode for a file the call creates. `CreateLayout` is
+  built from `default()` and field assignment.
 - Class geometry without the library: `ObjectClass::redundancy()` returns a
   `ClassRedundancy` (`None`, `Replicated { copies }`, `ErasureCode { data,
   parity }`), `ObjectId::geometry()` a `Geometry` with the group count

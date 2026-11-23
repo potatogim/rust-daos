@@ -1231,3 +1231,151 @@ fn layout_of_files_and_directories() {
     assert_eq!(a.hints, "");
     assert!(m.calls("dfs_obj_get_info") >= 10);
 }
+
+#[test]
+fn write_with_applies_layout_at_creation_only() {
+    use daos::{CreateLayout, ObjectClass};
+    let (m, dfs) = mount();
+    let mut first = CreateLayout::default();
+    first.object_class = Some(ObjectClass::RP_2G1);
+    first.chunk_size = Some(16384);
+    first.mode = Some(0o600);
+    // Missing parents are created; the file gets what was asked for.
+    dfs.write_with("/new/dirs/f", b"first content", &first)
+        .unwrap();
+    assert_eq!(dfs.read("/new/dirs/f").unwrap(), b"first content");
+    let made = dfs.layout("/new/dirs/f").unwrap();
+    assert_eq!(made.object_class, ObjectClass::RP_2G1);
+    assert_eq!(made.chunk_size, 16384);
+    assert_eq!(dfs.metadata("/new/dirs/f").unwrap().mode() & 0o7777, 0o600);
+    assert!(dfs.metadata("/new/dirs").unwrap().is_dir());
+    // An overwrite with other valid values replaces the bytes only.
+    let mut second = CreateLayout::default();
+    second.object_class = Some(ObjectClass::RP_3G1);
+    second.chunk_size = Some(4096);
+    second.mode = Some(0o644);
+    dfs.write_with("/new/dirs/f", b"second", &second).unwrap();
+    assert_eq!(dfs.read("/new/dirs/f").unwrap(), b"second");
+    assert_eq!(dfs.layout("/new/dirs/f").unwrap(), made);
+    assert_eq!(dfs.metadata("/new/dirs/f").unwrap().mode() & 0o7777, 0o600);
+    // Empty data truncates.
+    dfs.write_with("/new/dirs/f", b"", &second).unwrap();
+    assert_eq!(dfs.metadata("/new/dirs/f").unwrap().len(), 0);
+    assert_eq!(dfs.layout("/new/dirs/f").unwrap(), made);
+    // Nothing set: the defaults, as `write` gives them.
+    dfs.write_with("/new/plain", b"p", &CreateLayout::default())
+        .unwrap();
+    dfs.write("/new/written", b"w").unwrap();
+    let (plain, written) = (
+        dfs.layout("/new/plain").unwrap(),
+        dfs.layout("/new/written").unwrap(),
+    );
+    assert_eq!(
+        (plain.object_class, plain.chunk_size),
+        (written.object_class, written.chunk_size)
+    );
+    assert_eq!(dfs.metadata("/new/plain").unwrap().mode() & 0o7777, 0o644);
+    // One field alone.
+    let mut chunk_only = CreateLayout::default();
+    chunk_only.chunk_size = Some(1 << 16);
+    dfs.write_with("/new/chunk", b"c", &chunk_only).unwrap();
+    let chunk = dfs.layout("/new/chunk").unwrap();
+    assert_eq!(chunk.chunk_size, 1 << 16);
+    assert_eq!(chunk.object_class, written.object_class);
+    // Path rules are those of `write`.
+    assert!(matches!(
+        dfs.write_with("/new/dir/", b"x", &first),
+        Err(Error::InvalidPath { .. })
+    ));
+    assert_eq!(
+        errno(&dfs.write_with("/new", b"x", &first).unwrap_err()),
+        Some(libc::EINVAL),
+        "a directory under that name"
+    );
+    assert!(m.calls("dfs_open") >= 7);
+}
+
+#[test]
+fn write_with_unusable_class_keeps_the_existing_file() {
+    use daos::{CreateLayout, ObjectClass};
+    let (m, dfs) = mount();
+    dfs.write("/keep", b"precious").unwrap();
+    let before = dfs.layout("/keep").unwrap();
+    // More shards per group than the pool of this backend has targets
+    // (8), more groups than its targets hold (two replicas in 8 groups),
+    // and an id that is no class.
+    let rp_2g8 = ObjectClass::from_id(ObjectClass::RP_2G1.id() - 1 + 8);
+    for class in [
+        ObjectClass::EC_16P2G1,
+        rp_2g8,
+        ObjectClass::from_id(0x3100_0001),
+    ] {
+        let mut bad = CreateLayout::default();
+        bad.object_class = Some(class);
+        let writes = m.calls("dfs_write");
+        let e = dfs.write_with("/keep", b"lost", &bad).unwrap_err();
+        assert!(
+            matches!(
+                e,
+                Error::Dfs {
+                    op: "dfs_open",
+                    errno: libc::EINVAL,
+                    ..
+                }
+            ),
+            "{class:?}: {e}"
+        );
+        // Not truncated, not written, same object.
+        assert_eq!(m.calls("dfs_write"), writes);
+        assert_eq!(dfs.read("/keep").unwrap(), b"precious");
+        assert_eq!(dfs.layout("/keep").unwrap(), before);
+        // A new name is not created either.
+        assert!(dfs.write_with("/fresh", b"x", &bad).is_err());
+        assert!(!dfs.exists("/fresh").unwrap());
+    }
+    // The same through the open options.
+    let e = dfs
+        .open_with(
+            "/keep",
+            OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .object_class(ObjectClass::EC_16P2G1.id()),
+        )
+        .unwrap_err();
+    assert_eq!(errno(&e), Some(libc::EINVAL));
+    assert_eq!(dfs.read("/keep").unwrap(), b"precious");
+    // What fits: 8 single shards, 4 groups of two replicas, and "all
+    // groups", which is sized to the pool.
+    for (name, class, groups) in [
+        ("s8", ObjectClass::from_id(ObjectClass::S1.id() - 1 + 8), 8),
+        (
+            "rp4",
+            ObjectClass::from_id(ObjectClass::RP_2G1.id() - 1 + 4),
+            4,
+        ),
+        ("rpx", ObjectClass::RP_2GX, 4),
+        ("ecx", ObjectClass::EC_4P2GX, 1),
+    ] {
+        let mut ok = CreateLayout::default();
+        ok.object_class = Some(class);
+        let path = format!("/fits-{name}");
+        dfs.write_with(&path, b"x", &ok).unwrap();
+        assert_eq!(
+            dfs.layout(&path).unwrap().object_id.groups(),
+            groups,
+            "{name}"
+        );
+    }
+    // Without create the class is not looked at.
+    let f = dfs
+        .open_with(
+            "/keep",
+            OpenOptions::new()
+                .read(true)
+                .object_class(ObjectClass::EC_16P2G1.id()),
+        )
+        .unwrap();
+    assert_eq!(f.size().unwrap(), 8);
+}

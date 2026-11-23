@@ -68,6 +68,27 @@ pub struct DfsAttributes {
     pub hints: String,
 }
 
+/// What a new file is created with ([`Dfs::write_with`]). Start from
+/// [`CreateLayout::default`] and set the fields that matter; an unset field
+/// leaves the choice to DFS (the defaults of the parent directory, then
+/// those of the container).
+///
+/// ```
+/// let mut layout = daos::CreateLayout::default();
+/// layout.object_class = Some(daos::ObjectClass::RP_2G1);
+/// layout.chunk_size = Some(4 << 20);
+/// ```
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct CreateLayout {
+    /// Object class of the file.
+    pub object_class: Option<ObjectClass>,
+    /// Chunk size of the file in bytes.
+    pub chunk_size: Option<u64>,
+    /// Permission bits of the file; default 0o644.
+    pub mode: Option<u32>,
+}
+
 /// `dfs_obj_get_info` on an open entry. `is_dir` says which fields libdfs
 /// writes: it leaves the default classes of a file untouched.
 pub(crate) fn obj_layout(op: &Op<'_>, obj: ObjPtr, is_dir: bool, path: &str) -> Result<Layout> {
@@ -179,6 +200,35 @@ impl Dfs {
     }
 }
 
+impl Dfs {
+    /// Create or truncate `path` (parents created) and write `data`, like
+    /// [`Dfs::write`], with the object class, chunk size and permission
+    /// bits of `layout` for a file this call creates.
+    ///
+    /// The layout applies only at creation: an existing file keeps its
+    /// object class, chunk size and mode, and only its content is replaced.
+    /// Read the result back with [`Dfs::layout`].
+    ///
+    /// libdfs prepares the object id for the requested class before it
+    /// looks whether the file exists. A class that cannot be used in the
+    /// pool (for example more replicas than fault domains) therefore fails
+    /// the call also for an existing file, which then keeps its content.
+    pub fn write_with(&self, path: &str, data: &[u8], layout: &CreateLayout) -> Result<()> {
+        let mut options = super::OpenOptions::new();
+        options
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .create_parents(true)
+            .mode(layout.mode.unwrap_or(0o644))
+            .object_class(layout.object_class.map_or(sys::OC_UNKNOWN, |c| c.id()))
+            .chunk_size(layout.chunk_size.unwrap_or(0));
+        let f = self.open_with(path, &options)?;
+        f.write_all_at(data, 0)?;
+        f.close()
+    }
+}
+
 impl File {
     /// The layout of this file: object id, object class and chunk size
     /// (`dfs_obj_get_info` on the open handle; no request to the servers).
@@ -279,6 +329,37 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_class_sized_by_the_pool_is_usable() {
+        // RP_XSF has no replica count of its own.
+        let xsf = ObjectClass::from_id(80);
+        let mem = Arc::new(MemDfs::new());
+        mem.add_container_with(
+            "xsf",
+            PosixAttr {
+                file_oclass: xsf.id(),
+                ..PosixAttr::default()
+            },
+        );
+        // As the file class of the container.
+        let dfs = Dfs::connect_mock_with(mem.clone(), &ConnectOptions::new("p", "xsf")).unwrap();
+        dfs.write("/f", b"x").unwrap();
+        dfs.write("/f", b"again").unwrap();
+        assert_eq!(dfs.read("/f").unwrap(), b"again");
+        // Named in the call, in a container without a class.
+        let plain = Dfs::connect_mock(Arc::new(MemDfs::new())).unwrap();
+        let class = |c| CreateLayout {
+            object_class: Some(c),
+            ..CreateLayout::default()
+        };
+        plain.write_with("/g", b"y", &class(xsf)).unwrap();
+        assert_eq!(plain.read("/g").unwrap(), b"y");
+        // An id that is no class is still refused.
+        let none = class(ObjectClass::from_id(51));
+        assert!(plain.write_with("/h", b"z", &none).is_err());
+        assert!(!plain.exists("/h").unwrap());
     }
 
     #[test]

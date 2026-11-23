@@ -117,7 +117,7 @@ const ROOT: u64 = 1;
 const DIR_CLASS: u32 = (1 << 24) | 1;
 /// Class of a file made without one (`OC_SX`).
 const FILE_CLASS: u32 = (1 << 24) | 0xFFFF;
-/// Groups an object gets for a class that asks for as many as possible.
+/// Targets of the pool of this backend: the shards an object can have.
 const MAX_GROUPS: u64 = 8;
 
 /// Chunk size of a file made without one, in a container without one
@@ -128,9 +128,50 @@ const DEFAULT_CHUNK: u64 = 1 << 20;
 /// one the object got when the class leaves it open.
 fn placed_class(class: u32) -> u32 {
     match class & 0xFFFF {
-        0xFFFF => (class & !0xFFFF) | MAX_GROUPS as u32,
+        // As many groups as the targets of the pool hold, at least one.
+        0xFFFF => {
+            let groups = (MAX_GROUPS / group_shards(class).unwrap_or(1)).max(1);
+            (class & !0xFFFF) | groups as u32
+        }
         _ => class,
     }
+}
+
+/// The replicated class without a fixed number of replicas (`OC_RP_XSF`).
+const RP_XSF: u32 = 80;
+
+/// Shards of one group of class `class`; `None` for an id that is no
+/// class.
+fn group_shards(class: u32) -> Option<u64> {
+    use crate::obj::ClassRedundancy;
+    Some(match crate::ObjectClass::from_id(class).redundancy()? {
+        ClassRedundancy::None => 1,
+        ClassRedundancy::Replicated { copies } => u64::from(copies),
+        ClassRedundancy::ErasureCode { data, parity } => u64::from(data) + u64::from(parity),
+    })
+}
+
+/// True when the pool of this backend (8 targets) can place an object of
+/// class `class`, by the rule of `daos_oclass_fit_max`: one group must fit,
+/// and a class with a fixed number of groups needs targets for all of
+/// them. An id that is no class cannot be placed. `RP_XSF` always fits:
+/// its replicas are counted from the fault domains of the pool when the
+/// object is made.
+fn class_fits(class: u32) -> bool {
+    if class == RP_XSF {
+        return true;
+    }
+    let Some(shards) = group_shards(class) else {
+        return false;
+    };
+    let groups = match class & 0xFFFF {
+        // Chosen to fit (see `placed_class`).
+        0xFFFF => 1,
+        // A class without a redundancy value has one group.
+        _ if class >> 24 == 0 => 1,
+        n => u64::from(n),
+    };
+    shards <= MAX_GROUPS && groups * shards <= MAX_GROUPS
 }
 
 /// The upper half of a DAOS object id as `daos_obj_generate_oid` writes it:
@@ -2414,6 +2455,12 @@ unsafe impl Raw for MemDfs {
         let kind = mode & sys::S_IFMT;
         if kind != sys::S_IFREG && kind != sys::S_IFLNK {
             return libc::EINVAL; // directories are made with dfs_mkdir
+        }
+        // As libdfs: the object id for the class is prepared before the
+        // entry is looked up, so a class that cannot be placed fails the
+        // call whether the file exists or not.
+        if flags & libc::O_CREAT != 0 && cid != 0 && !class_fits(cid) {
+            return libc::EINVAL;
         }
         let mut st = self.state.lock().unwrap();
         let dir = tri!(unsafe { Self::dir_of(parent) });
