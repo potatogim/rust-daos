@@ -63,7 +63,9 @@ pub use key::{key_u64, u64_key};
 pub use list::{
     KeyBatch, KeyIter, TxKeyIter, DEFAULT_BATCH_BYTES, DEFAULT_BATCH_KEYS, DEFAULT_MAX_KEY_BUFFER,
 };
-pub use oid::{ClassHints, ObjectClass, ObjectId, ObjectType, Redundancy, Sharding};
+pub use oid::{
+    ClassHints, ClassRedundancy, Geometry, ObjectClass, ObjectId, ObjectType, Redundancy, Sharding,
+};
 
 pub(crate) use handle::ObjInner;
 use key::Key;

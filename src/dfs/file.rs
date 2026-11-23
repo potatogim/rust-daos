@@ -131,10 +131,10 @@ impl OpenOptions {
 /// object allocated in libdfs; a later close of the container may then fail
 /// with the `daos_cont_close` error and leave the container handle open.
 pub struct File {
-    mount: Arc<MountRef>,
-    obj: ObjPtr,
+    pub(super) mount: Arc<MountRef>,
+    pub(super) obj: ObjPtr,
     slot: u64,
-    path: String,
+    pub(super) path: String,
     released: bool,
 }
 

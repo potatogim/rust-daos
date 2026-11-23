@@ -262,6 +262,30 @@ pub(crate) struct dfs_attr_t {
     pub da_hints: [c_char; DAOS_CONT_HINT_MAX_LEN],
 }
 
+/// `dfs_obj_info_t` (`daos_fs.h`). DAOS 2.6.0 to 2.6.3 have no `doi_oid`
+/// and write only the fields before it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct dfs_obj_info_t {
+    pub doi_oclass_id: daos_oclass_id_t,
+    pub doi_chunk_size: daos_size_t,
+    pub doi_dir_oclass_id: daos_oclass_id_t,
+    pub doi_file_oclass_id: daos_oclass_id_t,
+    pub doi_oid: daos_obj_id_t,
+}
+
+impl dfs_obj_info_t {
+    pub(crate) fn zeroed() -> Self {
+        dfs_obj_info_t {
+            doi_oclass_id: 0,
+            doi_chunk_size: 0,
+            doi_dir_oclass_id: 0,
+            doi_file_oclass_id: 0,
+            doi_oid: daos_obj_id_t { lo: 0, hi: 0 },
+        }
+    }
+}
+
 impl dfs_attr_t {
     pub(crate) fn zeroed() -> Self {
         // SAFETY: integers, a nullable pointer and a char array: all-zero is
@@ -545,6 +569,11 @@ const _: () = {
     assert!(size_of::<daos_array_stbuf_t>() == 16);
     assert!(offset_of!(dfs_attr_t, da_props) == 24);
     assert!(offset_of!(dfs_attr_t, da_hints) == 44);
+    assert!(size_of::<dfs_obj_info_t>() == 40);
+    assert!(offset_of!(dfs_obj_info_t, doi_chunk_size) == 8);
+    assert!(offset_of!(dfs_obj_info_t, doi_dir_oclass_id) == 16);
+    assert!(offset_of!(dfs_obj_info_t, doi_file_oclass_id) == 20);
+    assert!(offset_of!(dfs_obj_info_t, doi_oid) == 24);
     assert!(size_of::<mode_t>() == 4);
 };
 
@@ -553,7 +582,7 @@ mod tests {
     use super::*;
     use crate::der_table::DER_TABLE;
     use std::collections::HashMap;
-    use std::mem::{offset_of, size_of};
+    use std::mem::{offset_of, size_of, size_of_val};
 
     /// The lines the ABI probe prints, produced from the crate's declarations.
     fn crate_lines() -> Vec<String> {
@@ -676,6 +705,18 @@ mod tests {
         off!(dfs_attr_t, "dfs_attr_t", da_dir_oclass_id);
         off!(dfs_attr_t, "dfs_attr_t", da_file_oclass_id);
         off!(dfs_attr_t, "dfs_attr_t", da_hints);
+        sz!(dfs_obj_info_t, "dfs_obj_info_t");
+        off!(dfs_obj_info_t, "dfs_obj_info_t", doi_oclass_id);
+        off!(dfs_obj_info_t, "dfs_obj_info_t", doi_chunk_size);
+        off!(dfs_obj_info_t, "dfs_obj_info_t", doi_dir_oclass_id);
+        off!(dfs_obj_info_t, "dfs_obj_info_t", doi_file_oclass_id);
+        off!(dfs_obj_info_t, "dfs_obj_info_t", doi_oid);
+        sz!(dirent, "dirent");
+        off!(dirent, "dirent", d_name);
+        v.push(format!(
+            "sizeof dirent.d_name {}",
+            size_of_val(&zeroed_dirent().d_name)
+        ));
         sz!(daos_recx_t, "daos_recx_t");
         off!(daos_recx_t, "daos_recx_t", rx_idx);
         off!(daos_recx_t, "daos_recx_t", rx_nr);
@@ -836,19 +877,39 @@ mod tests {
         v.push(format!("const MAX_NUM_GROUPS {}", MAX_NUM_GROUPS));
         v.push(format!("const DAOS_TF_RDONLY {}", DAOS_TF_RDONLY));
         v.push(format!("const DAOS_TF_ZERO_COPY {}", DAOS_TF_ZERO_COPY));
+        v.push(format!("const DFS_BALANCED {}", DFS_BALANCED));
         // Object types, compiled-in class ids, class hints and object id
         // vectors of crate::obj.
         v.extend(crate::obj::probe_lines());
         v
     }
 
-    const PROBE_FILES: &[(&str, &str)] = &[
-        ("v2.6.0", include_str!("../../abi/layout-v2.6.0.txt")),
-        ("v2.6.4", include_str!("../../abi/layout-v2.6.4.txt")),
-        ("v2.8.1", include_str!("../../abi/layout-v2.8.1.txt")),
+    /// What the headers of DAOS 2.6.0 do not have: the object id in
+    /// `dfs_obj_info_t` (the crate passes the larger structure and reads the
+    /// id with `dfs_obj2id` when the library left it zero) and the
+    /// redundancy values of the classes with three parity cells.
+    const NOT_IN_2_6_0: &[&str] = &[
+        "sizeof dfs_obj_info_t 40",
+        "offsetof dfs_obj_info_t doi_oid 24",
+        "const OR_RS_4P3 40",
+        "const OR_RS_8P3 41",
+        "const OR_RS_16P3 42",
+    ];
+
+    /// Label, probe output, and the crate's lines that the headers of that
+    /// label cannot produce.
+    const PROBE_FILES: &[(&str, &str, &[&str])] = &[
+        (
+            "v2.6.0",
+            include_str!("../../abi/layout-v2.6.0.txt"),
+            NOT_IN_2_6_0,
+        ),
+        ("v2.6.4", include_str!("../../abi/layout-v2.6.4.txt"), &[]),
+        ("v2.8.1", include_str!("../../abi/layout-v2.8.1.txt"), &[]),
         (
             "installed-2.8.1-4",
             include_str!("../../abi/layout-installed-2.8.1-4.txt"),
+            &[],
         ),
     ];
 
@@ -856,11 +917,17 @@ mod tests {
     fn abi_layout_matches_probe_files() {
         let ours = crate_lines();
         let crate_der: HashMap<&str, i32> = DER_TABLE.iter().map(|e| (e.1, e.0)).collect();
-        for (label, text) in PROBE_FILES {
+        for (label, text, absent) in PROBE_FILES {
             let probe: Vec<&str> = text.lines().filter(|l| !l.starts_with("der ")).collect();
+            for line in *absent {
+                assert!(ours.iter().any(|l| l == line), "{label}: {line}");
+            }
             assert_eq!(
                 probe,
-                ours.iter().map(String::as_str).collect::<Vec<_>>(),
+                ours.iter()
+                    .map(String::as_str)
+                    .filter(|l| !absent.contains(l))
+                    .collect::<Vec<_>>(),
                 "layout differs from abi/layout-{label}.txt"
             );
             // DER codes: the crate table is a superset with equal values.

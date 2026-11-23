@@ -92,6 +92,45 @@ impl ObjectId {
         (sys::OR_RS_2P1..OC_BACK_COMPAT).contains(&self.ord())
     }
 
+    /// How the object is laid out: the redundancy of its class, the number
+    /// of redundancy groups written into this id when it was generated, and
+    /// the shards of one group. Because the group count comes from the id,
+    /// an object of a class that asks for "as many groups as possible"
+    /// (`SX`, `RP_2GX`, ...) reports the count it really got.
+    ///
+    /// An object of one of the few classes without a redundancy value
+    /// (the classes that start at a named rank, and the echo classes)
+    /// carries its class id where the group count is otherwise; those
+    /// classes have one group.
+    ///
+    /// `None` when the redundancy value of the id is not one this crate
+    /// knows (see [`ObjectClass::redundancy`]).
+    pub fn geometry(self) -> Option<Geometry> {
+        if self.ord() == 0 {
+            // `daos_oclass_fit_max` writes redundancy 0 and the class id
+            // as the group count for these classes.
+            let redundancy = ObjectClass(self.groups()).redundancy()?;
+            return Some(Geometry {
+                redundancy,
+                groups: 1,
+                shards_per_group: redundancy.shards(),
+            });
+        }
+        let redundancy = redundancy_of(self.ord())?;
+        Some(Geometry {
+            redundancy,
+            groups: self.groups(),
+            shards_per_group: redundancy.shards(),
+        })
+    }
+
+    /// The shards of one redundancy group: 1 without redundancy, the number
+    /// of copies of a replicated class, data plus parity cells of an
+    /// erasure-code class. `None` as for [`ObjectId::geometry`].
+    pub fn shards_per_group(self) -> Option<u32> {
+        self.geometry().map(|g| g.shards_per_group)
+    }
+
     /// Build `hi` the way `daos_obj_generate_oid` does: keep the low 32
     /// bits, write type, redundancy and groups into the upper 32.
     #[cfg(test)]
@@ -270,6 +309,106 @@ classes! {
     EC_16P2GX = "OC_EC_16P2GX" (39, X),
 }
 
+/// The redundancy of an object class, decoded from its id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClassRedundancy {
+    /// One copy of the data.
+    None,
+    /// Every shard of a group holds a full copy.
+    Replicated {
+        /// Copies per group.
+        copies: u16,
+    },
+    /// Reed-Solomon erasure code.
+    ErasureCode {
+        /// Data cells per group.
+        data: u16,
+        /// Parity cells per group.
+        parity: u16,
+    },
+}
+
+impl ClassRedundancy {
+    /// Shards of one redundancy group.
+    fn shards(self) -> u32 {
+        match self {
+            ClassRedundancy::None => 1,
+            ClassRedundancy::Replicated { copies } => u32::from(copies),
+            ClassRedundancy::ErasureCode { data, parity } => u32::from(data) + u32::from(parity),
+        }
+    }
+}
+
+/// The layout of one object ([`ObjectId::geometry`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Geometry {
+    /// Redundancy of the object's class.
+    pub redundancy: ClassRedundancy,
+    /// Redundancy groups of this object.
+    pub groups: u32,
+    /// Shards of one group.
+    pub shards_per_group: u32,
+}
+
+/// Replica counts of the redundancy values `OR_RP_2` to `OR_RP_128`
+/// (`enum daos_obj_redun`, `daos_obj_class.h`; the same in DAOS 2.6.4 and
+/// 2.8.1), in the order of the enum from `OR_RP_2` on.
+const REPLICAS: [u16; 13] = [2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 128];
+/// `OR_RP_1`: one copy.
+const OR_RP_1: u32 = 1;
+/// `OR_RP_2`: first replicated redundancy value.
+const OR_RP_2: u32 = 8;
+/// Data and parity cells of the redundancy values from `OR_RS_2P1` on, in
+/// the order of the enum.
+const ERASURE: [(u16, u16); 11] = [
+    (2, 1),
+    (2, 2),
+    (4, 1),
+    (4, 2),
+    (8, 1),
+    (8, 2),
+    (16, 1),
+    (16, 2),
+    (4, 3),
+    (8, 3),
+    (16, 3),
+];
+
+/// Classes whose id has no redundancy value in its upper bits, with the
+/// replica count their definition gives (`daos_obj_classes` in
+/// `src/object/obj_class_def.c`, ids from `src/include/daos/object.h`): the
+/// echo classes and the classes that start at a named rank.
+const LEGACY: [(u32, u16); 7] = [
+    (14, 1),
+    (15, 2),
+    (16, 3),
+    (17, 4),
+    (18, 1),
+    (19, 2),
+    (20, 3),
+];
+
+/// The redundancy of a redundancy value (`enum daos_obj_redun`).
+fn redundancy_of(ord: u32) -> Option<ClassRedundancy> {
+    if ord == OR_RP_1 {
+        return Some(ClassRedundancy::None);
+    }
+    if let Some(copies) = ord
+        .checked_sub(OR_RP_2)
+        .and_then(|i| REPLICAS.get(i as usize))
+    {
+        return Some(ClassRedundancy::Replicated { copies: *copies });
+    }
+    ord.checked_sub(sys::OR_RS_2P1)
+        .and_then(|i| ERASURE.get(i as usize))
+        .map(|(data, parity)| ClassRedundancy::ErasureCode {
+            data: *data,
+            parity: *parity,
+        })
+}
+
 impl fmt::Debug for ObjectClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match Self::NAMED.iter().find(|e| e.1 == *self) {
@@ -292,6 +431,25 @@ impl ObjectClass {
     /// From a class id.
     pub fn from_id(id: u32) -> ObjectClass {
         ObjectClass(id)
+    }
+
+    /// The redundancy this class id stands for, decoded without the
+    /// library: none, a number of replicas, or the data and parity cells of
+    /// an erasure code. Works for every class id of DAOS 2.6.4 to 2.8.1,
+    /// also for classes this crate has no constant for and for the class of
+    /// an object ([`ObjectId::class`]).
+    ///
+    /// `None` for [`ObjectClass::UNKNOWN`], for an id whose redundancy value
+    /// this crate does not know, and for a class whose replica count is
+    /// chosen when an object is made (`RP_XSF`).
+    pub fn redundancy(self) -> Option<ClassRedundancy> {
+        match self.0 >> OC_REDUN_SHIFT {
+            0 => LEGACY.iter().find(|e| e.0 == self.0).map(|e| match e.1 {
+                1 => ClassRedundancy::None,
+                copies => ClassRedundancy::Replicated { copies },
+            }),
+            ord => redundancy_of(ord),
+        }
     }
 
     /// Look a class up by name (for example `"RP_2G1"` or `"EC_4P3GX"`) in
@@ -452,6 +610,16 @@ pub(crate) fn probe_lines() -> Vec<String> {
     for (name, value) in HINT_NAMES {
         v.push(format!("const {name} {value}"));
     }
+    v.push(format!("const OR_RP_1 {OR_RP_1}"));
+    for (i, copies) in REPLICAS.iter().enumerate() {
+        v.push(format!("const OR_RP_{copies} {}", OR_RP_2 + i as u32));
+    }
+    for (i, (data, parity)) in ERASURE.iter().enumerate() {
+        v.push(format!(
+            "const OR_RS_{data}P{parity} {}",
+            sys::OR_RS_2P1 + i as u32
+        ));
+    }
     for (ty, ord, grp, low) in OID_VECTORS {
         let oid = ObjectId::encode(1, low, ty, ord, grp);
         let raw_type = (oid.hi >> TYPE_SHIFT) as u32;
@@ -469,6 +637,121 @@ pub(crate) fn probe_lines() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn class_geometry_from_object_ids() {
+        use ClassRedundancy::{ErasureCode, Replicated};
+        let id = |class: ObjectClass, groups: u32| {
+            ObjectId::encode(
+                7,
+                0x55,
+                ObjectType::ArrayByte.value(),
+                class.id() >> OC_REDUN_SHIFT,
+                groups,
+            )
+        };
+        let geometry = |redundancy, groups, shards_per_group| {
+            Some(Geometry {
+                redundancy,
+                groups,
+                shards_per_group,
+            })
+        };
+        // One copy.
+        assert_eq!(ObjectClass::S1.redundancy(), Some(ClassRedundancy::None));
+        assert_eq!(
+            id(ObjectClass::S1, 1).geometry(),
+            geometry(ClassRedundancy::None, 1, 1)
+        );
+        // RP_3G2: a class this crate has no constant for.
+        let rp_3g2 = ObjectClass::from_id(9 << OC_REDUN_SHIFT | 2);
+        assert_eq!(rp_3g2.redundancy(), Some(Replicated { copies: 3 }));
+        assert_eq!(
+            id(rp_3g2, 2).geometry(),
+            geometry(Replicated { copies: 3 }, 2, 3)
+        );
+        assert_eq!(id(rp_3g2, 2).shards_per_group(), Some(3));
+        // EC_2P1G1.
+        let ec = ErasureCode { data: 2, parity: 1 };
+        assert_eq!(ObjectClass::EC_2P1G1.redundancy(), Some(ec));
+        assert_eq!(id(ObjectClass::EC_2P1G1, 1).geometry(), geometry(ec, 1, 3));
+        // An object of a class with "all groups" that got 7 of them: the
+        // count comes from the id, and its class is no named one.
+        let seven = id(ObjectClass::RP_2GX, 7);
+        assert_ne!(seven.class(), ObjectClass::RP_2GX);
+        assert_eq!(seven.geometry(), geometry(Replicated { copies: 2 }, 7, 2));
+        assert_eq!(seven.class().redundancy(), Some(Replicated { copies: 2 }));
+        // Every redundancy value of the header, in its order.
+        let replicas = [2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 128];
+        for (i, copies) in replicas.into_iter().enumerate() {
+            assert_eq!(
+                redundancy_of(8 + i as u32),
+                Some(Replicated { copies }),
+                "OR_RP_{copies}"
+            );
+        }
+        assert_eq!(redundancy_of(20), Some(Replicated { copies: 128 }));
+        assert_eq!(redundancy_of(21), None);
+        assert_eq!(
+            ObjectClass::EC_16P2GX.redundancy(),
+            Some(ErasureCode {
+                data: 16,
+                parity: 2
+            })
+        );
+        assert_eq!(
+            redundancy_of(42),
+            Some(ErasureCode {
+                data: 16,
+                parity: 3
+            })
+        );
+        assert_eq!(redundancy_of(40), Some(ErasureCode { data: 4, parity: 3 }));
+        // A legacy id: three replicas starting at a named rank.
+        assert_eq!(
+            ObjectClass::from_id(20).redundancy(),
+            Some(Replicated { copies: 3 })
+        );
+        assert_eq!(
+            ObjectClass::from_id(14).redundancy(),
+            Some(ClassRedundancy::None)
+        );
+        // RP_XSF (80) has no fixed replica count; 51 is no class at all.
+        assert_eq!(ObjectClass::from_id(80).redundancy(), None);
+        assert_eq!(ObjectClass::from_id(51).redundancy(), None);
+        assert_eq!(ObjectClass::UNKNOWN.redundancy(), None);
+        // Unknown redundancy values: between the ranges and after them.
+        for ord in [2, 7, 21, 31, 43, 49, 50, 255] {
+            assert_eq!(redundancy_of(ord), None, "{ord}");
+            assert_eq!(
+                ObjectClass::from_id(ord << OC_REDUN_SHIFT | 1).redundancy(),
+                None
+            );
+            let oid = ObjectId::encode(1, 0, 0, ord, 1);
+            assert_eq!(oid.geometry(), None, "{ord}");
+            assert_eq!(oid.shards_per_group(), None, "{ord}");
+        }
+        assert_eq!(ObjectId::default().geometry(), None);
+        // An object of a legacy class: no redundancy value in the id, the
+        // class id in place of the group count. Three replicas from a
+        // named rank, one group.
+        let legacy = ObjectId::encode(1, 0, 0, 0, 20);
+        assert_eq!(legacy.class().redundancy(), Some(Replicated { copies: 3 }));
+        assert_eq!(legacy.geometry(), geometry(Replicated { copies: 3 }, 1, 3));
+        assert_eq!(legacy.shards_per_group(), Some(3));
+        assert_eq!(
+            ObjectId::encode(1, 0, 0, 0, 14).geometry(),
+            geometry(ClassRedundancy::None, 1, 1)
+        );
+        // Not one of them: no geometry.
+        for not_a_class in [1, 13, 21, 80, 0xFFFF] {
+            assert_eq!(ObjectId::encode(1, 0, 0, 0, not_a_class).geometry(), None);
+        }
+        // The older answers are unchanged.
+        assert_eq!(seven.groups(), 7);
+        assert!(!seven.is_erasure_coded());
+        assert!(id(ObjectClass::EC_2P1G1, 1).is_erasure_coded());
+    }
 
     #[test]
     fn decode_and_classify() {

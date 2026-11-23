@@ -1160,3 +1160,74 @@ fn read_dir_plus_pairs_names_with_metadata() {
     );
     assert!(dfs.read_dir_plus("/missing").unwrap_err().is_not_found());
 }
+
+#[test]
+fn layout_of_files_and_directories() {
+    use daos::ObjectClass;
+    let (m, dfs) = mount();
+    dfs.create_dir_all("/d/sub").unwrap();
+    let f = dfs
+        .open_with(
+            "/d/f",
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .object_class(ObjectClass::RP_2G1.id())
+                .chunk_size(8192),
+        )
+        .unwrap();
+    f.write_all_at(b"content", 0).unwrap();
+    // The handle and the path agree, and the handle asks no server.
+    let by_handle = f.layout().unwrap();
+    let by_path = dfs.layout("/d/f").unwrap();
+    assert_eq!(by_handle, by_path);
+    assert_eq!(by_path.object_class, ObjectClass::RP_2G1);
+    assert_eq!(by_path.chunk_size, 8192);
+    assert_eq!(by_path.object_id.class(), ObjectClass::RP_2G1);
+    assert_eq!(by_path.object_id.groups(), 1);
+    assert_eq!(by_path.object_id.shards_per_group(), Some(2));
+    // A file has no defaults for new entries.
+    assert_eq!(by_path.dir_default_class, None);
+    assert_eq!(by_path.file_default_class, None);
+    // A file made without a class reports the groups it got.
+    dfs.write("/d/plain", b"x").unwrap();
+    let plain = dfs.layout("/d/plain").unwrap();
+    assert_ne!(plain.object_class, ObjectClass::SX);
+    assert_eq!(
+        plain.object_class.redundancy(),
+        ObjectClass::SX.redundancy()
+    );
+    let geometry = plain.object_id.geometry().unwrap();
+    assert_eq!(geometry.groups, plain.object_id.groups());
+    assert!(geometry.groups > 1);
+    assert_eq!(geometry.shards_per_group, 1);
+    assert_eq!(plain.chunk_size, 1 << 20);
+    assert_ne!(plain.object_id, by_path.object_id);
+    // A directory and the root have them.
+    for dir in ["/d", "/d/sub", "/"] {
+        let l = dfs.layout(dir).unwrap();
+        assert_eq!(l.dir_default_class, Some(ObjectClass::S1), "{dir}");
+        assert_eq!(l.file_default_class, Some(ObjectClass::SX), "{dir}");
+        assert_eq!(l.object_class, ObjectClass::S1, "{dir}");
+        assert_eq!(l.chunk_size, 1 << 20, "{dir}");
+    }
+    assert_ne!(
+        dfs.layout("/d").unwrap().object_id,
+        dfs.layout("/d/sub").unwrap().object_id
+    );
+    // The layout stays with the object after a move, and is gone with the
+    // name.
+    dfs.rename("/d/f", "/d/sub/g").unwrap();
+    assert_eq!(dfs.layout("/d/sub/g").unwrap(), by_path);
+    assert_eq!(f.layout().unwrap(), by_path);
+    assert!(dfs.layout("/d/f").unwrap_err().is_not_found());
+    assert_eq!(errno(&dfs.layout("/d/f").unwrap_err()), Some(libc::ENOENT));
+    f.close().unwrap();
+    // The attributes of the container, as this backend reports them.
+    let a = dfs.attributes().unwrap();
+    assert_eq!(a.consistency, daos::Consistency::Relaxed);
+    assert_eq!(a.chunk_size, 1 << 20);
+    assert_eq!(a.hints, "");
+    assert!(m.calls("dfs_obj_get_info") >= 10);
+}

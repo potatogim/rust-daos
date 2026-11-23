@@ -16,7 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::*;
-use daos::{ConnectOptions, Consistency, Dfs, EffectiveConsistency, Error, InitOptions};
+use daos::{
+    ConnectOptions, Consistency, Dfs, EffectiveConsistency, Error, InitOptions, OpenOptions,
+};
 
 const T: Duration = Duration::from_secs(10);
 
@@ -711,6 +713,15 @@ fn optional_functions_are_resolved_one_by_one() {
         }
         other => panic!("{other:?}"),
     }
+    match dfs.attributes() {
+        Err(Error::MissingSymbol { name, library, .. }) => {
+            assert_eq!(name, "dfs_query");
+            assert!(library.ends_with("feweropt/libdfs_mock.so"), "{library}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // The layout calls need neither of the two.
+    assert_eq!(dfs.layout("/d/f").unwrap().chunk_size, 1 << 20);
     dfs.close(T).unwrap();
 }
 
@@ -791,6 +802,94 @@ fn mount_modes_through_the_library() {
     }
     assert_eq!(ctl.calls("dfs_umount"), 3);
     assert_eq!(ctl.live_conts(), 0);
+}
+
+/// Structures and argument lists as the C side lays them out: the object
+/// information of a file and of a directory, the entries and stat buffers
+/// of one listing batch, and the arguments of a move.
+fn structures_cross_the_library_as_c_lays_them_out() {
+    use daos::ObjectId;
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let options = ConnectOptions::new("pool", "cont").consistency(Consistency::Balanced);
+    let dfs = Dfs::connect_with(&options).unwrap();
+
+    // dfs_obj_info_t: class, chunk size and both halves of the object id.
+    let class = ObjectClass::RP_3G1;
+    let file = dfs
+        .open_with(
+            "/lay/f",
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .create_parents(true)
+                .object_class(class.id())
+                .chunk_size(4096),
+        )
+        .unwrap();
+    let l = file.layout().unwrap();
+    assert_eq!(l.object_class, class);
+    assert_eq!(l.chunk_size, 4096);
+    // The mock writes type, redundancy and groups into the upper half, a
+    // constant into its low bits, and its own counter into the lower half.
+    assert_eq!(l.object_id.hi, (13 << 56) | (9 << 48) | (1 << 32) | 0x5eed);
+    assert!(l.object_id.lo > 1);
+    assert_eq!(l.object_id.class(), class);
+    assert_eq!(l.object_id.shards_per_group(), Some(3));
+    // The mock leaves the default classes of a file unwritten.
+    assert_eq!((l.dir_default_class, l.file_default_class), (None, None));
+    assert_eq!(dfs.layout("/lay/f").unwrap(), l);
+    let d = dfs.layout("/lay").unwrap();
+    assert_eq!(d.object_class, ObjectClass::S1);
+    assert_eq!(d.dir_default_class, Some(ObjectClass::S1));
+    assert_eq!(
+        d.file_default_class,
+        Some(ObjectClass::from_id((1 << 24) | 16))
+    );
+    assert_eq!(d.chunk_size, 1 << 20);
+    assert_eq!(d.object_id.hi, (1 << 48) | (1 << 32) | 0x5eed);
+    assert_ne!(d.object_id.lo, l.object_id.lo);
+    // A library that does not write the id: it is read with dfs_obj2id.
+    ctl.obj_info_without_id(true);
+    let ids = ctl.calls("dfs_obj2id");
+    assert_eq!(file.layout().unwrap(), l);
+    assert_eq!(ctl.calls("dfs_obj2id"), ids + 1);
+    ctl.obj_info_without_id(false);
+    let _: ObjectId = l.object_id;
+    file.write_all_at(&[7u8; 1234], 0).unwrap();
+    file.close().unwrap();
+
+    // dirent and stat pairs of one batch.
+    dfs.write("/lay/second", &[1u8; 99]).unwrap();
+    dfs.create_dir("/lay/third").unwrap();
+    let mut batch: Vec<(String, u64, bool)> = dfs
+        .read_dir_plus("/lay")
+        .unwrap()
+        .map(|e| {
+            let (entry, md) = e.unwrap();
+            (
+                String::from_utf8(entry.name_bytes().to_vec()).unwrap(),
+                md.len(),
+                md.is_dir(),
+            )
+        })
+        .collect();
+    batch.sort();
+    assert_eq!(
+        batch,
+        [
+            ("f".to_string(), 1234, false),
+            ("second".to_string(), 99, false),
+            ("third".to_string(), 0, true),
+        ]
+    );
+
+    // The arguments of dfs_move, in the order of the prototype.
+    dfs.rename("/lay/second", "/lay/third/renamed").unwrap();
+    assert_eq!(ctl.last_move(), "/lay|second|/lay/third|renamed|1");
+    dfs.close(T).unwrap();
+    assert_eq!(ctl.live_objects(), 0);
 }
 
 /// Moves reach `dfs_move` once, with the handles and names of the two
@@ -2033,6 +2132,11 @@ fn main() {
         Case {
             name: "mount_modes_through_the_library",
             run: mount_modes_through_the_library,
+            env: &[("DFS_USE_DTX", None)],
+        },
+        Case {
+            name: "structures_cross_the_library_as_c_lays_them_out",
+            run: structures_cross_the_library_as_c_lays_them_out,
             env: &[("DFS_USE_DTX", None)],
         },
         case(

@@ -935,6 +935,11 @@ fn mount_consistency_on_a_relaxed_container() {
             "DFS_USE_DTX={value:?} {request}"
         );
     }
+    // The container itself was created relaxed, whatever a mount asks for.
+    assert_eq!(
+        balanced.attributes().unwrap().consistency,
+        Consistency::Relaxed
+    );
     relaxed.close(T).unwrap();
     balanced.close(T).unwrap();
     // The answers stay after the unmount.
@@ -1155,6 +1160,39 @@ fn read_dir_plus_matches_metadata() {
     finish(dfs, &base);
 }
 
+/// Layouts by handle and by path.
+fn layout_and_write_with() {
+    let (_e, dfs, base) = setup();
+    let path = format!("{base}/plain");
+    dfs.write(&path, &pattern(10_000, 3)).unwrap();
+    let f = dfs.open(&path).unwrap();
+    let by_handle = f.layout().unwrap();
+    let by_path = dfs.layout(&path).unwrap();
+    println!("layout of a file with the defaults of the container: {by_path:?}");
+    assert_eq!(by_handle, by_path);
+    assert!(!by_path.object_id.is_nil());
+    assert_eq!(by_path.object_id.class(), by_path.object_class);
+    assert!(by_path.chunk_size > 0);
+    let geometry = by_path
+        .object_id
+        .geometry()
+        .expect("a class of DAOS 2.6 or 2.8");
+    println!("geometry: {geometry:?}");
+    assert_eq!(geometry.groups, by_path.object_id.groups());
+    assert!(geometry.groups >= 1 && geometry.shards_per_group >= 1);
+    f.close().unwrap();
+    let dir = dfs.layout(&base).unwrap();
+    let root = dfs.layout("/").unwrap();
+    println!("layout of the case directory: {dir:?}\nlayout of the root: {root:?}");
+    assert_ne!(dir.object_id, root.object_id);
+    assert!(dir.file_default_class.is_some() && root.dir_default_class.is_some());
+    let attributes = dfs.attributes().unwrap();
+    println!("attributes: {attributes:?}");
+    assert_eq!(attributes.consistency, Consistency::Relaxed);
+    assert_eq!(attributes.chunk_size, dir.chunk_size);
+    finish(dfs, &base);
+}
+
 /// Build a small local tree with symbolic links and copy it to
 /// `<base>/tree` of the test container with `daos filesystem copy`, which
 /// stores each link value as it is. Returns the path of the copy.
@@ -1291,6 +1329,57 @@ fn links_types_and_layout() {
     dtx.rename(&at("dir/f"), &at("data/f")).unwrap();
     assert_eq!(types_in("data"), named(&[("f", FileType::File)]));
     dtx.close(T).unwrap();
+
+    // Layout through links. The crate resolves the path itself, so a link
+    // with an absolute value works below the root directory too.
+    let file = dfs.layout(&at("data/f")).unwrap();
+    println!("layout of the file: {file:?}");
+    assert!(!file.object_id.is_nil());
+    assert_eq!(file.object_id.class(), file.object_class);
+    assert_eq!(
+        (file.dir_default_class, file.file_default_class),
+        (None, None)
+    );
+    for through in ["sub/abs", "sub/rel", "sub/absdir/f", "sub/reldir/f"] {
+        assert_eq!(dfs.layout(&at(through)).unwrap(), file, "{through}");
+    }
+    let dir = dfs.layout(&at("data")).unwrap();
+    println!("layout of the directory: {dir:?}");
+    assert!(dir.dir_default_class.is_some() && dir.file_default_class.is_some());
+    for through in ["sub/absdir", "sub/reldir"] {
+        assert_eq!(dfs.layout(&at(through)).unwrap(), dir, "{through}");
+    }
+    let dangling = dfs.layout(&at("sub/dangling")).unwrap_err();
+    assert!(
+        matches!(
+            dangling,
+            Error::Dfs {
+                op: "layout",
+                errno: libc::ENOENT,
+                ..
+            }
+        ),
+        "{dangling}"
+    );
+    // The calls that hand the last name to libdfs see the link itself.
+    assert_eq!(
+        dfs.metadata(&at("sub/abs")).unwrap().file_type(),
+        FileType::Symlink
+    );
+    assert_eq!(
+        dfs.metadata(&at("sub/dangling")).unwrap().file_type(),
+        FileType::Symlink
+    );
+    // The native lookup follows a relative link in a subdirectory and
+    // refuses an absolute one there.
+    assert_eq!(dfs.read(&at("sub/reldir/f")).unwrap(), b"payload");
+    let through_abs = dfs.metadata(&at("sub/absdir/f")).unwrap_err();
+    println!("metadata below an absolute link in a subdirectory: {through_abs}");
+    assert_eq!(through_abs.raw_os_error(), Some(libc::EINVAL));
+    let listing = dfs.read_dir(&at("sub/absdir")).map(|_| ()).unwrap_err();
+    println!("listing of an absolute link in a subdirectory: {listing}");
+    assert_eq!(listing.raw_os_error(), Some(libc::EINVAL));
+    assert_eq!(sorted_names(&dfs, &at("sub/reldir")), ["f"]);
     finish(dfs, &base);
 }
 
@@ -1436,6 +1525,7 @@ fn main() {
             run: mount_consistency_on_a_relaxed_container,
             env: &[("DFS_USE_DTX", None)],
         },
+        case("layout_and_write_with", layout_and_write_with),
         case(
             "read_dir_plus_matches_metadata",
             read_dir_plus_matches_metadata,

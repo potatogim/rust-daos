@@ -112,6 +112,16 @@ minor-version change and are listed here.
   directory `ENOTDIR` or `ENOTEMPTY`, a directory into itself `EINVAL`
   (compared by object id), a symbolic link `Unsupported`. A replace and
   every directory move need `effective_consistency() == Dtx`.
+- `Dfs::layout(path)` and `File::layout()` return a `Layout` (object id,
+  object class, chunk size, and for a directory its default classes for new
+  entries) from `dfs_obj_get_info`. `Dfs::layout` follows symbolic links
+  itself, also absolute ones below the root directory, which `dfs_lookup`
+  refuses. `Dfs::attributes()` returns `DfsAttributes` from `dfs_query`:
+  chunk size, classes, the creation mode and the hints of the container.
+- Class geometry without the library: `ObjectClass::redundancy()` returns a
+  `ClassRedundancy` (`None`, `Replicated { copies }`, `ErasureCode { data,
+  parity }`), `ObjectId::geometry()` a `Geometry` with the group count
+  stored in the id, and `ObjectId::shards_per_group()` its projection.
 - `Dfs::read_dir_plus(path)` returns a `ReadDirPlus`, an iterator of
   `(DirEntry, Metadata)` over `dfs_readdirplus` in batches of 128. A failure
   inside a batch is returned once and ends the iterator.
@@ -167,6 +177,9 @@ minor-version change and are listed here.
   `rename_dir` over an empty directory) can be removed or moved only through
   a mount with DTX; a mount without it gets `ENOENT` although the entry
   exists.
+- Calls that leave their path to libdfs return `EINVAL` when the path uses
+  a symbolic link with an absolute value that is located in a subdirectory
+  (see "Paths and symbolic links" in the README).
 - `read_dir_plus` returns `Unsupported` for a directory whose own object
   class is an erasure-code class.
 - The MR cache state describes the request this process saw before its own

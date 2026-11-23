@@ -90,6 +90,15 @@ offsetof dfs_attr_t da_mode 32
 offsetof dfs_attr_t da_dir_oclass_id 36
 offsetof dfs_attr_t da_file_oclass_id 40
 offsetof dfs_attr_t da_hints 44
+sizeof dfs_obj_info_t 40
+offsetof dfs_obj_info_t doi_oclass_id 0
+offsetof dfs_obj_info_t doi_chunk_size 8
+offsetof dfs_obj_info_t doi_dir_oclass_id 16
+offsetof dfs_obj_info_t doi_file_oclass_id 20
+offsetof dfs_obj_info_t doi_oid 24
+sizeof dirent 280
+offsetof dirent d_name 19
+sizeof dirent.d_name 256
 sizeof daos_recx_t 16
 offsetof daos_recx_t rx_idx 0
 offsetof daos_recx_t rx_nr 8
@@ -172,6 +181,7 @@ const OR_RS_2P1 32
 const MAX_NUM_GROUPS 65535
 const DAOS_TF_RDONLY 1
 const DAOS_TF_ZERO_COPY 2
+const DFS_BALANCED 4
 const DAOS_OT_MULTI_HASHED 0
 const DAOS_OT_DKEY_UINT64 2
 const DAOS_OT_AKEY_UINT64 3
@@ -211,6 +221,31 @@ const DAOS_OCH_SHD_REG 64
 const DAOS_OCH_SHD_HI 128
 const DAOS_OCH_SHD_EXT 256
 const DAOS_OCH_SHD_MAX 512
+const OR_RP_1 1
+const OR_RP_2 8
+const OR_RP_3 9
+const OR_RP_4 10
+const OR_RP_5 11
+const OR_RP_6 12
+const OR_RP_8 13
+const OR_RP_12 14
+const OR_RP_16 15
+const OR_RP_24 16
+const OR_RP_32 17
+const OR_RP_48 18
+const OR_RP_64 19
+const OR_RP_128 20
+const OR_RS_2P1 32
+const OR_RS_2P2 33
+const OR_RS_4P1 34
+const OR_RS_4P2 35
+const OR_RS_8P1 36
+const OR_RS_8P2 37
+const OR_RS_16P1 38
+const OR_RS_16P2 39
+const OR_RS_4P3 40
+const OR_RS_8P3 41
+const OR_RS_16P3 42
 oid 576742231880521336 8 16777217 1
 oid 946600344979037936 13 570490879 65535
 oid 290763719661584384 4 150994960 16

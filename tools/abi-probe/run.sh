@@ -32,7 +32,16 @@ probe_dir() {
 	if [ ! -f "$inc/daos_version.h" ] && [ -f "$inc/daos_version.h.in" ]; then
 		sed 's/@[A-Za-z_]*@/0/g' "$inc/daos_version.h.in" >"$gen/daos_version.h"
 	fi
-	"$cc" -std=gnu11 -Wall -Werror -I"$gen" -I"$inc" -o "$work/probe-$label" "$here/probe.c"
+	# Facts that only newer headers have (see probe.c).
+	have=""
+	if grep -q 'doi_oid' "$inc/daos_fs.h"; then
+		have="$have -DHAVE_DOI_OID"
+	fi
+	if grep -q 'OR_RS_4P3' "$inc/daos_obj_class.h"; then
+		have="$have -DHAVE_RS_P3"
+	fi
+	# shellcheck disable=SC2086
+	"$cc" -std=gnu11 -Wall -Werror $have -I"$gen" -I"$inc" -o "$work/probe-$label" "$here/probe.c"
 	"$work/probe-$label" >"$root/abi/layout-$label.txt"
 	echo "wrote abi/layout-$label.txt ($(wc -l <"$root/abi/layout-$label.txt") lines)"
 }

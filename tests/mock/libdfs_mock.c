@@ -93,6 +93,13 @@ int mock_cont_dfs_attr_load(daos_handle_t coh, void *attr, size_t len);
 
 #define DFS_BALANCED 4
 
+/* Classes and chunk size of entries made without them: S1, S16, 1 MiB. */
+#define MOCK_DIR_CLASS  ((1u << 24) | 1)
+#define MOCK_FILE_CLASS ((1u << 24) | 16)
+#define MOCK_CHUNK      (1u << 20)
+/* Upper half of the object id this mock reports for an entry. */
+#define MOCK_OID_HI(e)  (((uint64_t)(S_ISDIR((e)->mode) ? 0 : 13) << 56) | ((uint64_t)((e)->cid >> 24) << 48) | ((uint64_t)((e)->cid & 0xffff) << 32) | 0x5eed)
+
 /* dfs_attr_t (daos_fs.h); da_props points to a daos_prop_t. */
 typedef struct {
 	uint64_t da_id;
@@ -143,6 +150,8 @@ struct entry {
 	mode_t   mode;
 	char    *data;
 	size_t   size;
+	uint32_t cid;   /* object class the entry was made with */
+	uint64_t chunk; /* chunk size of a file */
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -432,8 +441,6 @@ dfs_open(dfs_t *dfs, dfs_obj_t *parent, const char *name, mode_t mode, int flags
 	char        path[4096];
 	int         rc;
 
-	(void)cid;
-	(void)chunk_size;
 	(void)value;
 	ENTER("dfs_open");
 	EVENT();
@@ -458,10 +465,13 @@ dfs_open(dfs_t *dfs, dfs_obj_t *parent, const char *name, mode_t mode, int flags
 		else if (flags & O_TRUNC)
 			e->size = 0;
 	} else if (rc == 0) {
-		if (flags & O_CREAT)
-			e = add(path, mode);
-		else
+		if (flags & O_CREAT) {
+			e        = add(path, mode);
+			e->cid   = cid ? cid : MOCK_FILE_CLASS;
+			e->chunk = chunk_size ? chunk_size : MOCK_CHUNK;
+		} else {
 			rc = ENOENT;
+		}
 	}
 	if (rc == 0) {
 		dfs_obj_t *o = calloc(1, sizeof(*o));
@@ -645,7 +655,6 @@ dfs_mkdir(dfs_t *dfs, dfs_obj_t *parent, const char *name, mode_t mode, uint32_t
 	char        path[4096];
 	int         rc;
 
-	(void)cid;
 	ENTER("dfs_mkdir");
 	EVENT();
 	if (!dfs)
@@ -659,7 +668,7 @@ dfs_mkdir(dfs_t *dfs, dfs_obj_t *parent, const char *name, mode_t mode, uint32_t
 	if (rc == 0 && find(path))
 		rc = EEXIST;
 	if (rc == 0)
-		add(path, S_IFDIR | mode);
+		add(path, S_IFDIR | mode)->cid = cid ? cid : MOCK_DIR_CLASS;
 	pthread_mutex_unlock(&lock);
 	return rc;
 }
@@ -800,11 +809,71 @@ int
 dfs_obj2id(dfs_obj_t *obj, daos_obj_id_t *oid)
 {
 	ENTER("dfs_obj2id");
+	int rc;
+
 	if (!obj || !oid)
 		return EINVAL;
-	oid->lo = obj->oid;
-	oid->hi = 0;
-	return 0;
+	pthread_mutex_lock(&lock);
+	struct entry *e = obj_entry(obj, &rc);
+	if (e) {
+		oid->lo = e->oid;
+		oid->hi = MOCK_OID_HI(e);
+	}
+	pthread_mutex_unlock(&lock);
+	return rc;
+}
+
+/* dfs_obj_info_t (daos_fs.h). */
+typedef struct {
+	uint32_t      doi_oclass_id;
+	uint64_t      doi_chunk_size;
+	uint32_t      doi_dir_oclass_id;
+	uint32_t      doi_file_oclass_id;
+	daos_obj_id_t doi_oid;
+} dfs_obj_info_t;
+
+/* When set, dfs_obj_get_info leaves doi_oid alone, as DAOS before 2.6.4. */
+static int info_without_id;
+
+void
+mock_obj_info_without_id(int on)
+{
+	pthread_mutex_lock(&lock);
+	info_without_id = on;
+	pthread_mutex_unlock(&lock);
+}
+
+/*
+ * As libdfs: the two default classes are written for a directory only, and
+ * nothing else of the structure is touched for a file.
+ */
+int
+dfs_obj_get_info(dfs_t *dfs, dfs_obj_t *obj, dfs_obj_info_t *info)
+{
+	int rc;
+
+	(void)dfs;
+	ENTER("dfs_obj_get_info");
+	if (!obj || !info)
+		return EINVAL;
+	pthread_mutex_lock(&lock);
+	struct entry *e = obj_entry(obj, &rc);
+	if (e) {
+		if (!info_without_id) {
+			info->doi_oid.lo = e->oid;
+			info->doi_oid.hi = MOCK_OID_HI(e);
+		}
+		info->doi_oclass_id = e->cid;
+		if (S_ISDIR(e->mode)) {
+			info->doi_dir_oclass_id  = MOCK_DIR_CLASS;
+			info->doi_file_oclass_id = MOCK_FILE_CLASS;
+			info->doi_chunk_size     = MOCK_CHUNK;
+		} else {
+			info->doi_chunk_size = e->chunk;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return rc;
 }
 
 /* This table has no symbolic links. */

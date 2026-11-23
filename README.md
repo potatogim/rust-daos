@@ -142,6 +142,7 @@ cargo run --example kv -- tank objects
 | `Dfs::create_dir`, `create_dir_all`, `read_dir`, `read_dir_plus` | Directories. |
 | `Dfs::remove_file`, `remove_dir`, `remove_dir_all`, `remove_all` | Removal. |
 | `Dfs::rename`, `rename_dir` | Move a file or a directory inside the mount (see "Moving entries"). |
+| `Dfs::layout`, `File::layout`, `ObjectId::geometry`, `Dfs::attributes` | Object id, class and chunk size of an entry; attributes of the container (see "Layout"). |
 | `Dfs::close(timeout)` | Release every handle of the mount and unmount. |
 | `Dfs::container_handle`, `pool_handle` | The connection a mount uses, for the object API. |
 | `Pool::connect`, `query`, `list_containers`, `create_container`, `destroy_container` | Pools and container management. |
@@ -219,6 +220,56 @@ with three engines, 300 entries took 68 ms this way and 108 ms with one
 past it, so the iterator returns the error once and ends; list again to
 retry. A directory whose own object class is an erasure-code class is
 refused with `Unsupported` (see "Known limitations").
+
+### Paths and symbolic links
+
+The crate creates no symbolic links, but a container may hold some. Most
+calls hand their path to libdfs: `dfs_lookup` resolves the directory of the
+path (for calls on a directory, the whole path) and follows links there.
+That lookup returns `EINVAL` when it follows a link with an absolute value
+that is located in a subdirectory: only a link in the root directory may be
+absolute. So a call fails with `EINVAL` when such a link is used as a
+directory inside its path, and `read_dir` and `read_dir_plus` fail when
+their path ends in one. Relative values work everywhere.
+
+`metadata`, `open` and the remove calls give the last component to a libdfs
+function that does not follow it, so a link there is seen as a link
+(`metadata(link)` is `FileType::Symlink`, also for a dangling one).
+`Dfs::layout`, `rename` and `rename_dir` resolve their paths in the crate,
+one component at a time, and follow links of both kinds in any directory;
+`layout` follows the last component as well.
+
+### Layout
+
+`Dfs::layout(path)` and `File::layout()` return a `Layout`: the object id of
+the entry, the object class of that object, the chunk size, and for a
+directory the classes that new directories and new files in it get by
+default (`None` for a file). The class is the one recorded in the object id,
+with the real group count, so a file of class `SX` reports the number of
+groups it got. `ObjectId::geometry()` decodes the id without the library:
+redundancy (`ClassRedundancy::None`, `Replicated { copies }` or
+`ErasureCode { data, parity }`), groups, and shards per group.
+`ObjectClass::redundancy()` does the same for a class id.
+
+```rust,no_run
+fn describe(dfs: &daos::Dfs) -> Result<(), daos::Error> {
+    let layout = dfs.layout("/data/model.bin")?;
+    if let Some(g) = layout.object_id.geometry() {
+        println!(
+            "{:?}: {} groups of {} shards, chunks of {} bytes",
+            g.redundancy, g.groups, g.shards_per_group, layout.chunk_size
+        );
+    }
+    Ok(())
+}
+```
+
+`Dfs::attributes()` returns the attributes of the container as the loaded
+library reports them (`dfs_query`): default chunk size and object classes,
+the consistency mode it was created with, and its creation hints. DAOS 2.6
+returns `ObjectClass::UNKNOWN` for a class that was not set; 2.8 fills an
+unset directory or file class with the class the container would choose,
+without regard to the hints. What an entry really got is in its `layout()`.
 
 ### Moving entries
 

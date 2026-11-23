@@ -47,11 +47,22 @@ pub(super) struct MemContHandle {
     pub(super) evicted: bool,
 }
 
-/// What a POSIX container was created with (`dfs_attr_t`).
+/// What a POSIX container was created with (`dfs_attr_t`); 0 and empty
+/// mean "not set".
 #[derive(Clone, Default)]
-pub(super) struct PosixAttr {
+pub(crate) struct PosixAttr {
     /// `da_mode`: `DFS_RELAXED` (0) or `DFS_BALANCED`.
-    pub(super) mode: u32,
+    pub(crate) mode: u32,
+    /// `da_chunk_size`.
+    pub(crate) chunk_size: u64,
+    /// `da_oclass_id`.
+    pub(crate) oclass: u32,
+    /// `da_dir_oclass_id`.
+    pub(crate) dir_oclass: u32,
+    /// `da_file_oclass_id`.
+    pub(crate) file_oclass: u32,
+    /// `da_hints`, without the terminator.
+    pub(crate) hints: Vec<u8>,
 }
 
 pub(super) struct MemContainer {
@@ -191,19 +202,16 @@ impl Daos {
         self.lock().props.len()
     }
 
-    /// A POSIX container labelled `label` that was created in the balanced
-    /// mode.
+    /// A POSIX container labelled `label` that was created with `attr`.
     #[cfg(all(test, feature = "mock"))]
-    pub(super) fn add_balanced(&self, label: &str) {
+    pub(super) fn add_posix(&self, label: &str, attr: PosixAttr) {
         let mut d = self.lock();
         let uuid = d.new_uuid();
         d.containers.push(MemContainer {
             uuid,
             label: Some(label.to_string()),
             posix: true,
-            attr: PosixAttr {
-                mode: sys::DFS_BALANCED as u32,
-            },
+            attr,
             props: vec![(
                 sys::DAOS_PROP_CO_LAYOUT_TYPE,
                 sys::DAOS_PROP_CO_LAYOUT_POSIX,

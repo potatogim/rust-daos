@@ -360,6 +360,10 @@ fn balanced_container_mounts() {
         .mount_dfs_with(&MountOptions::new().consistency(Consistency::Balanced))
         .unwrap();
     assert_eq!(explicit.effective_consistency(), EffectiveConsistency::Dtx);
+    assert_eq!(
+        auto.attributes().unwrap().consistency,
+        Consistency::Balanced
+    );
     let err = c
         .mount_dfs_with(&MountOptions::new().consistency(Consistency::Relaxed))
         .unwrap_err();

@@ -18,6 +18,7 @@
 
 mod dir;
 mod file;
+mod layout;
 mod metadata;
 mod rename;
 mod walk;
@@ -25,6 +26,7 @@ mod writer;
 
 pub use dir::{DirEntry, ReadDir, ReadDirPlus};
 pub use file::{File, OpenOptions};
+pub use layout::{DfsAttributes, Layout};
 pub use metadata::{FileType, Metadata};
 pub use writer::Writer;
 

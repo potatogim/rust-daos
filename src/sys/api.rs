@@ -40,8 +40,8 @@ use super::{
     d_rank_t, d_sg_list_t, daos_anchor_t, daos_array_iod_t, daos_array_stbuf_t, daos_cont_info_t,
     daos_epoch_range_t, daos_epoch_t, daos_handle_t, daos_iod_t, daos_key_desc_t, daos_key_t,
     daos_obj_id_t, daos_oclass_hints_t, daos_otype_t, daos_pool_cont_info, daos_pool_info_t,
-    daos_prop_t, daos_recx_t, daos_target_info_t, dfs_attr_t, dfs_filler_cb_t, dfs_obj_t, dfs_t,
-    dirent, mode_t, stat_t, uuid_t,
+    daos_prop_t, daos_recx_t, daos_target_info_t, dfs_attr_t, dfs_filler_cb_t, dfs_obj_info_t,
+    dfs_obj_t, dfs_t, dirent, mode_t, stat_t, uuid_t,
 };
 
 /// Symbol groups of the dlopen backend.
@@ -730,5 +730,6 @@ raw_api! {
             dirs: *mut dirent,
             stbufs: *mut stat_t,
         ) -> c_int;
+        dfs_obj_get_info(dfs: *mut dfs_t, obj: *mut dfs_obj_t, info: *mut dfs_obj_info_t) -> c_int;
     }
 }

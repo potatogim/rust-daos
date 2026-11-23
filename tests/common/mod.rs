@@ -836,6 +836,14 @@ impl MockCtl {
         unsafe { f(1) }
     }
 
+    /// Make `dfs_obj_get_info` leave the object id of its structure
+    /// unwritten, as a library older than DAOS 2.6.4 does.
+    pub fn obj_info_without_id(&self, on: bool) {
+        let f: unsafe extern "C" fn(libc::c_int) = self.sym("mock_obj_info_without_id");
+        // SAFETY: plain integer argument.
+        unsafe { f(libc::c_int::from(on)) }
+    }
+
     /// The arguments of the last `dfs_move` the mock saw:
     /// `<parent path>|<name>|<new parent path>|<new name>|<oid is NULL>`.
     pub fn last_move(&self) -> String {

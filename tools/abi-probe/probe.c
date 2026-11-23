@@ -13,6 +13,7 @@
 //   const <name> <value>
 //   der <name> <value>
 
+#include <dirent.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -37,6 +38,11 @@
  * DAOS_PROP_CO_REDUN_FAULT), and fields that changed name at the same offset
  * (daos_target_info_t ta_type/ta_padding, daos_rebuild_status bytes 16 to
  * 19): their neighbours and the struct size are probed instead.
+ *
+ * Two facts exist only in newer headers; run.sh defines the macro when the
+ * header has them, and the Rust test knows which file lacks which lines:
+ * HAVE_DOI_OID (dfs_obj_info_t.doi_oid, from DAOS 2.6.4) and HAVE_RS_P3
+ * (the redundancy values OR_RS_4P3, OR_RS_8P3 and OR_RS_16P3).
  */
 
 #define SIZEOF(t) printf("sizeof %s %zu\n", #t, sizeof(t))
@@ -151,6 +157,20 @@ main(void)
 	OFFSETOF_AS(dfs_attr_t, "dfs_attr_t", da_dir_oclass_id);
 	OFFSETOF_AS(dfs_attr_t, "dfs_attr_t", da_file_oclass_id);
 	OFFSETOF_AS(dfs_attr_t, "dfs_attr_t", da_hints);
+#ifdef HAVE_DOI_OID
+	SIZEOF_AS(dfs_obj_info_t, "dfs_obj_info_t");
+#endif
+	OFFSETOF_AS(dfs_obj_info_t, "dfs_obj_info_t", doi_oclass_id);
+	OFFSETOF_AS(dfs_obj_info_t, "dfs_obj_info_t", doi_chunk_size);
+	OFFSETOF_AS(dfs_obj_info_t, "dfs_obj_info_t", doi_dir_oclass_id);
+	OFFSETOF_AS(dfs_obj_info_t, "dfs_obj_info_t", doi_file_oclass_id);
+#ifdef HAVE_DOI_OID
+	OFFSETOF_AS(dfs_obj_info_t, "dfs_obj_info_t", doi_oid);
+#endif
+	/* What dfs_readdirplus writes of a struct dirent: the name. */
+	SIZEOF_AS(struct dirent, "dirent");
+	OFFSETOF_AS(struct dirent, "dirent", d_name);
+	printf("sizeof dirent.d_name %zu\n", sizeof(((struct dirent *)0)->d_name));
 	SIZEOF_AS(daos_recx_t, "daos_recx_t");
 	OFFSETOF_AS(daos_recx_t, "daos_recx_t", rx_idx);
 	OFFSETOF_AS(daos_recx_t, "daos_recx_t", rx_nr);
@@ -233,6 +253,7 @@ main(void)
 	CONST(MAX_NUM_GROUPS);
 	CONST(DAOS_TF_RDONLY);
 	CONST(DAOS_TF_ZERO_COPY);
+	CONST(DFS_BALANCED);
 
 	/* Object types and the compiled-in class ids (crate::obj). */
 	OBJ_TYPE(DAOS_OT_MULTI_HASHED);
@@ -274,6 +295,34 @@ main(void)
 	CONST(DAOS_OCH_SHD_HI);
 	CONST(DAOS_OCH_SHD_EXT);
 	CONST(DAOS_OCH_SHD_MAX);
+	/* The redundancy values an object id carries (crate::obj). */
+	CONST(OR_RP_1);
+	CONST(OR_RP_2);
+	CONST(OR_RP_3);
+	CONST(OR_RP_4);
+	CONST(OR_RP_5);
+	CONST(OR_RP_6);
+	CONST(OR_RP_8);
+	CONST(OR_RP_12);
+	CONST(OR_RP_16);
+	CONST(OR_RP_24);
+	CONST(OR_RP_32);
+	CONST(OR_RP_48);
+	CONST(OR_RP_64);
+	CONST(OR_RP_128);
+	CONST(OR_RS_2P1);
+	CONST(OR_RS_2P2);
+	CONST(OR_RS_4P1);
+	CONST(OR_RS_4P2);
+	CONST(OR_RS_8P1);
+	CONST(OR_RS_8P2);
+	CONST(OR_RS_16P1);
+	CONST(OR_RS_16P2);
+#ifdef HAVE_RS_P3
+	CONST(OR_RS_4P3);
+	CONST(OR_RS_8P3);
+	CONST(OR_RS_16P3);
+#endif
 	/*
 	 * Object id vectors: the upper 32 bits of oid.hi built with the public
 	 * OID_FMT_* shifts, decoded with the public inline functions (and the

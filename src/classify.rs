@@ -106,7 +106,8 @@ pub enum ErrorScope {
     /// A container call (`daos_cont_*`, `dfs_cont_create*`) or the object ID
     /// generation of a container (`daos_obj_generate_oid`).
     Container,
-    /// Mounting or unmounting DFS (`dfs_mount`, `dfs_umount`).
+    /// Mounting or unmounting DFS (`dfs_mount`, `dfs_umount`), and asking
+    /// a mount for its attributes (`dfs_query`).
     Mount,
     /// Any other DFS call: files and directories.
     Entry,
@@ -130,7 +131,7 @@ pub(crate) fn op_scope(op: &str) -> ErrorScope {
         ErrorScope::Container
     } else if op.starts_with("daos_pool_") {
         ErrorScope::Pool
-    } else if op == "dfs_connect" || op == "dfs_mount" || op == "dfs_umount" {
+    } else if op == "dfs_connect" || op == "dfs_mount" || op == "dfs_umount" || op == "dfs_query" {
         ErrorScope::Mount
     } else if op.starts_with("dfs_") {
         ErrorScope::Entry
@@ -881,8 +882,10 @@ mod tests {
         ("dfs_move", ErrorScope::Entry),
         ("dfs_mount", ErrorScope::Mount),
         ("dfs_obj2id", ErrorScope::Entry),
+        ("dfs_obj_get_info", ErrorScope::Entry),
         ("dfs_open", ErrorScope::Entry),
         ("dfs_ostat", ErrorScope::Entry),
+        ("dfs_query", ErrorScope::Mount),
         ("dfs_read", ErrorScope::Entry),
         ("dfs_readdirplus", ErrorScope::Entry),
         ("dfs_release", ErrorScope::Entry),
@@ -903,7 +906,6 @@ mod tests {
         "daos_cont_open2",
         "daos_pool_connect2",
         "daos_server",
-        "dfs_query",
     ];
 
     #[test]

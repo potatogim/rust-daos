@@ -24,6 +24,7 @@ daos_fs.h: int dfs_obj2id(dfs_obj_t *obj, daos_obj_id_t *oid);
 daos_fs.h: int dfs_get_symlink_value(dfs_obj_t *obj, char *buf, daos_size_t *size);
 daos_fs.h: int dfs_move(dfs_t *dfs, dfs_obj_t *parent, const char *name, dfs_obj_t *new_parent, const char *new_name, daos_obj_id_t *oid);
 daos_fs.h: int dfs_readdirplus(dfs_t *dfs, dfs_obj_t *obj, daos_anchor_t *anchor, uint32_t *nr, struct dirent *dirs, struct stat *stbufs);
+daos_fs.h: int dfs_obj_get_info(dfs_t *dfs, dfs_obj_t *obj, dfs_obj_info_t *info);
 daos_pool.h: int daos_pool_connect(const char *pool, const char *sys, unsigned int flags, daos_handle_t *poh, daos_pool_info_t *info, daos_event_t *ev);
 daos_pool.h: int daos_pool_disconnect(daos_handle_t poh, daos_event_t *ev);
 daos_pool.h: int daos_pool_query(daos_handle_t poh, d_rank_list_t **ranks, daos_pool_info_t *info, daos_prop_t *pool_prop, daos_event_t *ev);
