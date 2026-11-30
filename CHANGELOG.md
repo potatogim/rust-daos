@@ -9,6 +9,9 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 ### Added
+- `Stats::io` (`IoStats`, `IoCounts`): calls, errors, bytes requested and
+  bytes of successful calls for file reads, file writes, array reads and
+  array writes.
 - Conditional punch: `Cond::PUNCH`, `Object::punch_dkey_with` and
   `Object::punch_akeys_with`. A punch takes `Cond::NONE` or `Cond::PUNCH`;
   a key that does not exist under `Cond::PUNCH` is the `DER_NONEXIST` of the

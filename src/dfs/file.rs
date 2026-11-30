@@ -253,10 +253,13 @@ impl File {
                 std::ptr::null_mut(),
             )
         };
+        let read = (got as usize).min(buf.len());
+        let gauge = &self.mount.gauges.file_read;
+        gauge.count(buf.len(), (rc == 0).then_some(read));
         if rc != 0 {
             return Err(Error::dfs("dfs_read", rc, self.path.as_str()));
         }
-        Ok((got as usize).min(buf.len()))
+        Ok(read)
     }
 
     /// As [`File::read_at`], but a short read is [`Error::ShortRead`].
@@ -295,6 +298,8 @@ impl File {
             op.backend()
                 .dfs_write(op.dfs(), self.obj.0, &mut sgl, offset, std::ptr::null_mut())
         };
+        let gauge = &self.mount.gauges.file_write;
+        gauge.count(buf.len(), (rc == 0).then_some(buf.len()));
         if rc != 0 {
             return Err(Error::dfs("dfs_write", rc, self.path.as_str()));
         }

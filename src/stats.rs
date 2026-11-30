@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Jihyeon Gim
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! [`stats`]: counters of open handles, retirements, probes and the helper
-//! thread, read without a lock.
+//! [`stats`]: counters of open handles, retirements, probes, data calls and
+//! the helper thread, read without a lock.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -34,6 +34,8 @@ pub struct Stats {
     /// once, also when two threads conclude the same; one that the caller
     /// retired before the probe is not counted.
     pub probes_gone: u64,
+    /// Read and write calls of files and arrays.
+    pub io: IoStats,
     /// How long the job that the helper thread runs has run; `None` when it
     /// runs none, when there is no helper thread, and in a fork child.
     pub helper_busy: Option<Duration>,
@@ -51,6 +53,43 @@ pub struct OpenCounts {
     pub containers: usize,
     /// DFS mounts.
     pub mounts: usize,
+}
+
+/// Counts of one kind of data call ([`IoStats`]).
+///
+/// These are calls of this crate into the library, not RPCs: one call can
+/// make several RPCs or none.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IoCounts {
+    /// Native calls made. A request that makes no call (an empty buffer,
+    /// no cells, or one refused by a check of the crate) counts nothing.
+    pub calls: u64,
+    /// Native calls that returned an error.
+    pub errors: u64,
+    /// Bytes of the buffers of all calls.
+    pub bytes_requested: u64,
+    /// Bytes of the calls that succeeded: for a file read the bytes the
+    /// library reported, for a file write and for array reads and writes
+    /// the bytes of the buffer. A failed call adds nothing: the crate does
+    /// not know how many bytes a failed call moved.
+    pub bytes_ok: u64,
+}
+
+/// Counts of the read and write calls of files and arrays
+/// ([`Stats::io`]): `dfs_read`, `dfs_write`, `daos_array_read` and
+/// `daos_array_write`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IoStats {
+    /// `File` reads.
+    pub file_read: IoCounts,
+    /// `File` writes.
+    pub file_write: IoCounts,
+    /// `Array` reads.
+    pub array_read: IoCounts,
+    /// `Array` writes.
+    pub array_write: IoCounts,
 }
 
 /// The counters of the loaded library. Reads the published runtime and
@@ -81,6 +120,12 @@ pub(crate) fn stats_of(registry: &Registry, stamp: Stamp) -> Stats {
         },
         probes: g.probes.load(Ordering::SeqCst),
         probes_gone: g.probes_gone.load(Ordering::SeqCst),
+        io: IoStats {
+            file_read: g.file_read.load(),
+            file_write: g.file_write.load(),
+            array_read: g.array_read.load(),
+            array_write: g.array_write.load(),
+        },
         ..Stats::default()
     };
     if let Some(h) = registry.helper_if_made() {
@@ -104,6 +149,43 @@ pub(crate) struct Gauges {
     pub(crate) retired_mounts: AtomicUsize,
     pub(crate) probes: AtomicU64,
     pub(crate) probes_gone: AtomicU64,
+    pub(crate) file_read: IoGauge,
+    pub(crate) file_write: IoGauge,
+    pub(crate) array_read: IoGauge,
+    pub(crate) array_write: IoGauge,
+}
+
+/// The counters behind one [`IoCounts`].
+#[derive(Default)]
+pub(crate) struct IoGauge {
+    calls: AtomicU64,
+    errors: AtomicU64,
+    bytes_requested: AtomicU64,
+    bytes_ok: AtomicU64,
+}
+
+impl IoGauge {
+    /// Count one native call that was made with a buffer of `requested`
+    /// bytes: `ok` is the number of bytes of a call that succeeded, `None`
+    /// for one that failed. Called after the call returned.
+    pub(crate) fn count(&self, requested: usize, ok: Option<usize>) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.bytes_requested
+            .fetch_add(requested as u64, Ordering::Relaxed);
+        match ok {
+            Some(bytes) => self.bytes_ok.fetch_add(bytes as u64, Ordering::Relaxed),
+            None => self.errors.fetch_add(1, Ordering::Relaxed),
+        };
+    }
+
+    fn load(&self) -> IoCounts {
+        IoCounts {
+            calls: self.calls.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            bytes_requested: self.bytes_requested.load(Ordering::Relaxed),
+            bytes_ok: self.bytes_ok.load(Ordering::Relaxed),
+        }
+    }
 }
 
 impl Gauges {
@@ -233,6 +315,62 @@ mod tests {
         assert_eq!(fresh.probe().unwrap(), Health::PoolHandleGone);
         let s = m.stats();
         assert_eq!((s.probes, s.probes_gone), (4, 2));
+    }
+
+    #[test]
+    fn io_counters_follow_native_results() {
+        use crate::array::ArrayRange;
+        use crate::obj::{ClassHints, ObjectClass, ObjectType};
+        let counts = |calls, errors, bytes_requested, bytes_ok| IoCounts {
+            calls,
+            errors,
+            bytes_requested,
+            bytes_ok,
+        };
+        let m = backend();
+        let dfs = Dfs::connect_mock(m.clone()).unwrap();
+        let f = dfs.create("/f").unwrap();
+        f.write_all_at(b"0123456789", 0).unwrap();
+        let mut buf = [0u8; 16];
+        // Four bytes are left at offset 6.
+        assert_eq!(f.read_at(&mut buf, 6).unwrap(), 4);
+        m.fail_next("dfs_read", libc::EIO);
+        assert!(f.read_at(&mut buf, 0).is_err());
+        // Requests that make no call.
+        assert_eq!(f.read_at(&mut [], 0).unwrap(), 0);
+        f.write_all_at(&[], 0).unwrap();
+        let io = m.stats().io;
+        assert_eq!(io.file_write, counts(1, 0, 10, 10));
+        assert_eq!(io.file_read, counts(2, 1, 32, 4));
+        assert_eq!((io.array_read, io.array_write), Default::default());
+
+        let c = dfs.container_handle().unwrap();
+        let oid = c
+            .oid_allocator()
+            .next(ObjectType::Array, ObjectClass::S1, ClassHints::default())
+            .unwrap();
+        let a = c.array_create(oid, 4, 64).unwrap();
+        a.write_at(None, 0, &[7u8; 12]).unwrap();
+        let mut cells = [0u8; 12];
+        a.read_at(None, 0, &mut cells).unwrap();
+        m.fail_next("daos_array_read", -2001);
+        assert!(a.read_at(None, 0, &mut cells).is_err());
+        // Refused by a check of the crate: no call, nothing counted.
+        assert!(a.read_at(None, 0, &mut [0u8; 5]).is_err());
+        assert!(a.write_at(None, 0, &[0u8; 5]).is_err());
+        a.write_ranges(None, &[ArrayRange::new(3, 0)], &[]).unwrap();
+        let io = m.stats().io;
+        assert_eq!(io.array_write, counts(1, 0, 12, 12));
+        assert_eq!(io.array_read, counts(2, 1, 24, 12));
+        assert_eq!(io.file_write, counts(1, 0, 10, 10));
+        assert_eq!(io.file_read, counts(2, 1, 32, 4));
+
+        // Another backend counts for itself.
+        let other = backend();
+        let d2 = Dfs::connect_mock(other.clone()).unwrap();
+        d2.create("/g").unwrap().write_all_at(b"abc", 0).unwrap();
+        assert_eq!(other.stats().io.file_write, counts(1, 0, 3, 3));
+        assert_eq!(m.stats().io.file_write, counts(1, 0, 10, 10));
     }
 
     #[test]

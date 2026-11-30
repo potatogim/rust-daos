@@ -329,6 +329,8 @@ impl Array {
             )
         };
         tx::note(tx, rc);
+        let gauge = &inner.cont.gauges.array_write;
+        gauge.count(data.len(), (rc == 0).then_some(data.len()));
         ok(&inner.cont, "daos_array_write", rc)
     }
 
@@ -393,6 +395,8 @@ impl Array {
             )
         };
         tx::note(tx, rc);
+        let gauge = &inner.cont.gauges.array_read;
+        gauge.count(buf.len(), (rc == 0).then_some(buf.len()));
         ok(&inner.cont, "daos_array_read", rc)?;
         Ok(ArrayRead {
             // Only byte arrays have counters; others are never read.

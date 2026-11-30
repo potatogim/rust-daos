@@ -765,6 +765,14 @@ panics of its closes). The fields are separate atomic reads, not one
 snapshot. `probes_gone` counts the connections a probe retired: each
 at most once, and none that the caller retired before the probe.
 
+`stats().io` counts the read and write calls of files and arrays
+(`file_read`, `file_write`, `array_read`, `array_write`): calls made, calls
+that failed, bytes of the buffers, and bytes of the calls that succeeded. For
+a file read the successful bytes are what the library reported, for the
+other three the bytes of the buffer. A failed call adds no bytes, and a
+request that makes no call counts nothing. These are calls of the crate into
+the library, not RPCs.
+
 The closes run on one helper thread per backend ("daos-helper"), started at
 the first call. When it cannot be started, the call returns at once with
 `first_error` set to `Error::Unsupported { what: "the helper thread" }`,
