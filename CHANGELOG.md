@@ -229,6 +229,11 @@ minor-version change and are listed here.
 ### Tests
 - The JavaScript actions of the workflows run on Node 24, and all actions
   are pinned by commit.
+- `balanced_container_mounts` puts the UUID that `daos container create`
+  printed under its cleanup before it checks the exit status, so a create
+  that reports success and then fails leaves no container behind;
+  `container_left_by_a_failed_create_is_removed` checks that with a wrapper
+  around the tool.
 - `real_daos_obj` destroys each of its containers by the UUID recorded at
   its creation. `RUST_DAOS_NAMED_FIXTURES=1` keeps the suite to those
   containers in a pool that others use: nothing is removed by label prefix,

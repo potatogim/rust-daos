@@ -316,6 +316,149 @@ fn container_lifecycle() {
     assert_eq!(e.scope(), daos::ErrorScope::Container, "{e}");
 }
 
+/// Take over the container that one `daos container create` call made under
+/// `label`, from the output of that call.
+///
+/// The tool prints the UUID as soon as the container exists and can still
+/// fail afterwards. So the UUID it printed is put under a [`TestCont`]
+/// before anything is checked: whatever fails later, the container is
+/// destroyed by that UUID. A failed exit status is accepted in one case:
+/// some releases report a failed query of the new container. A failed open
+/// of it is not accepted.
+fn adopt_created_container(pool: &Pool, label: &str, out: &std::process::Output) -> TestCont {
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let made = text
+        .split("Successfully created container ")
+        .nth(1)
+        .and_then(|rest| rest.get(..36))
+        .and_then(Uuid::parse);
+    let Some(uuid) = made else {
+        assert!(
+            out.status.success(),
+            "the tool did not create {label}: {:?}\n{text}",
+            out.status
+        );
+        return TestCont::adopt(pool, label, None);
+    };
+    let tc = TestCont {
+        pool: pool.clone(),
+        label: label.to_string(),
+        uuid,
+    };
+    if !out.status.success() {
+        println!("daos container create: {:?}\n{text}", out.status);
+        assert!(
+            text.contains("failed to query new container")
+                && !text.contains("failed to open new container"),
+            "the tool failed after it created {label}"
+        );
+    }
+    let listed = pool
+        .list_containers()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.label == label)
+        .map(|c| c.uuid);
+    assert_eq!(listed, Some(uuid), "{label} is not listed with that UUID");
+    tc
+}
+
+/// Hidden: create a balanced container through the tool and take it over.
+/// The parent case puts a wrapper in place of the tool.
+fn helper_balanced_create_fails() {
+    let (e, pool) = setup();
+    let label = std::env::var("RUST_DAOS_FIXTURE_LABEL").expect("RUST_DAOS_FIXTURE_LABEL");
+    let out = daos_tool(&[
+        "container",
+        "create",
+        &e.pool,
+        &label,
+        "--type",
+        "POSIX",
+        "--mode",
+        "balanced",
+    ]);
+    let _tc = adopt_created_container(&pool, &label, &out);
+}
+
+/// A create that reports success and then fails leaves no container behind,
+/// whether the failure is one the suite accepts or not.
+fn container_left_by_a_failed_create_is_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_e, pool) = setup();
+    // Skips (or fails, when a real system is required) without the tool.
+    let _ = daos_tool(&["version"]);
+    let real = std::env::var("RUST_DAOS_TOOL").unwrap_or_else(|_| "daos".into());
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe
+        .parent()
+        .unwrap()
+        .join(format!("failed-create-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wrapper = dir.join("daos-wrapper.sh");
+    // Runs the real tool, keeps the UUID it printed, then reports the
+    // success line and one error line of its own, and fails.
+    std::fs::write(
+        &wrapper,
+        concat!(
+            "#!/bin/sh\n",
+            "out=$(\"$RUST_DAOS_REAL_TOOL\" \"$@\" 2>&1)\n",
+            "uuid=${out#*Successfully created container }\n",
+            "if [ \"$uuid\" = \"$out\" ]; then printf '%s\\n' \"$out\"; exit 3; fi\n",
+            "uuid=$(printf '%s' \"$uuid\" | head -c 36)\n",
+            "printf '%s\\n' \"$uuid\" > \"$RUST_DAOS_CREATED_UUID\"\n",
+            "printf 'Successfully created container %s\\n%s\\n' \"$uuid\" \"$RUST_DAOS_FAIL_LINE\"\n",
+            "exit 1\n",
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut failures = Vec::new();
+    for (suffix, line, must_pass) in [
+        ("-open", "ERROR: daos: failed to open new container", false),
+        ("-query", "ERROR: daos: failed to query new container", true),
+    ] {
+        let label = TestCont::label_for(suffix);
+        let uuid_file = dir.join(format!("uuid{suffix}"));
+        let passed = run_helper(
+            "balanced_create_fails",
+            &[
+                ("RUST_DAOS_TOOL", wrapper.to_str().unwrap()),
+                ("RUST_DAOS_REAL_TOOL", &real),
+                ("RUST_DAOS_CREATED_UUID", uuid_file.to_str().unwrap()),
+                ("RUST_DAOS_FAIL_LINE", line),
+                ("RUST_DAOS_FIXTURE_LABEL", &label),
+            ],
+        );
+        println!("{line}: helper passed = {passed}");
+        if passed != must_pass {
+            failures.push(format!("{line}: helper passed = {passed}"));
+        }
+        let listed = pool.list_containers().unwrap();
+        let Some(uuid) = std::fs::read_to_string(&uuid_file)
+            .ok()
+            .and_then(|t| Uuid::parse(t.trim()))
+        else {
+            // Nothing is removed by label: only report what is there.
+            let found: Vec<_> = listed.iter().filter(|c| c.label == label).collect();
+            failures.push(format!("{line}: no UUID was recorded; listed: {found:?}"));
+            continue;
+        };
+        if listed.iter().any(|c| c.uuid == uuid) {
+            let removed = pool.destroy_container(&uuid.to_string(), true);
+            failures.push(format!(
+                "{line}: container {uuid} was left behind (removed now: {removed:?})"
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// A container created in the balanced mode mounts with the default
 /// request and runs with DTX; a relaxed request is refused by libdfs.
 fn balanced_container_mounts() {
@@ -331,27 +474,7 @@ fn balanced_container_mounts() {
         "--mode",
         "balanced",
     ]);
-    // A failed exit status is accepted in one case: some releases report a
-    // failed query after they created the container. The container is
-    // then known by the UUID the tool printed for it.
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let made = text
-        .split("Successfully created container ")
-        .nth(1)
-        .and_then(|rest| rest.get(..36))
-        .and_then(Uuid::parse);
-    if !out.status.success() {
-        println!("daos container create: {:?}\n{text}", out.status);
-        assert!(
-            made.is_some() && text.contains("failed to query new container"),
-            "the tool did not create {label}"
-        );
-    }
-    let tc = TestCont::adopt(&pool, &label, made);
+    let tc = adopt_created_container(&pool, &label, &out);
     let c = tc.open();
     let auto = c.mount_dfs().unwrap();
     assert_eq!(auto.requested_consistency(), Consistency::Auto);
@@ -1550,6 +1673,11 @@ fn main() {
             run: balanced_container_mounts,
             env: &[("DFS_USE_DTX", None)],
         },
+        case("helper_balanced_create_fails", helper_balanced_create_fails),
+        case(
+            "container_left_by_a_failed_create_is_removed",
+            container_left_by_a_failed_create_is_removed,
+        ),
         case(
             "posix_container_mount_and_objects",
             posix_container_mount_and_objects,
