@@ -368,7 +368,8 @@ impl DaosInner {
             Ok(v) => v,
             Err(rc) => return rc,
         };
-        if nr == 0 || iods.is_null() || sgls.is_null() {
+        // libdaos refuses the punch condition on an update.
+        if nr == 0 || iods.is_null() || sgls.is_null() || flags & sys::DAOS_COND_PUNCH != 0 {
             return -DER_INVAL;
         }
         // SAFETY: the caller's descriptors.
@@ -472,7 +473,8 @@ impl DaosInner {
             Ok(v) => v,
             Err(rc) => return rc,
         };
-        if nr == 0 || iods.is_null() {
+        // libdaos refuses the punch condition on a fetch.
+        if nr == 0 || iods.is_null() || flags & sys::DAOS_COND_PUNCH != 0 {
             return -DER_INVAL;
         }
         // SAFETY: the caller's descriptors.
@@ -561,6 +563,7 @@ impl DaosInner {
         dkeys: Option<&[d_iov_t]>,
         dkey_for_akeys: Option<*mut d_iov_t>,
         akeys: Option<&[d_iov_t]>,
+        flags: u64,
     ) -> c_int {
         let (cont, oid) = match self.data_call(oh, th, true) {
             Ok(v) => v,
@@ -587,6 +590,23 @@ impl DaosInner {
             match unsafe { key_bytes(k, aint) } {
                 Ok(b) => ak.push(b),
                 Err(rc) => return rc,
+            }
+        }
+        // A conditional punch needs every key to exist. As in libdaos the
+        // check reads committed data, never the writes staged in the same
+        // transaction; a missing key changes nothing.
+        if flags & sys::DAOS_COND_PUNCH != 0 {
+            let committed = self.committed_view(th, cont, oid);
+            let has_dkey = |d: &Vec<u8>| committed.is_some_and(|o| o.dkeys.contains_key(d));
+            let missing = match &parent {
+                None => !dk.iter().all(has_dkey),
+                Some(p) => {
+                    let akeys = committed.and_then(|o| o.dkeys.get(p));
+                    !ak.iter().all(|a| akeys.is_some_and(|m| m.contains_key(a)))
+                }
+            };
+            if missing {
+                return -DER_NONEXIST;
             }
         }
         let o = self.write_view(th, cont, oid);

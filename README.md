@@ -557,6 +557,17 @@ Things to know:
   types and on `KvUint64` the servers do not look at the akey of such a
   query (`Array::size` answers for arrays). A query in a transaction does
   not see the writes of that transaction.
+- `punch_dkey_with` and `punch_akeys_with` punch with a condition:
+  `Cond::NONE`, or `Cond::PUNCH` (punch only if the key exists; a missing
+  key is the `DER_NONEXIST` of the library, `is_not_found()`). Any other
+  condition is `Error::InvalidArgument`, because libdaos would ignore it. In
+  a transaction the existence is read from committed data: a key first
+  written in the same transaction is not found.
+- `punch_dkeys` makes one call of the library per dkey (libdaos punches one
+  dkey per call), after it checked every key of the list. It is not atomic
+  outside a transaction: when a call fails, the keys before it stay
+  punched. Inside a transaction the punches before the failure are part of
+  the transaction, so drop or abort it when all or nothing is wanted.
 - `query_key`, `max_dkey_u64`, `max_recx` and `query_recx` pass a query to
   the library only where its answer can be relied on; any other query is
   `Error::Unsupported` and makes no call:
@@ -937,7 +948,7 @@ have their own registry.
 - Not offered: event queues and asynchronous calls, container attributes,
   ACLs, pool properties, renaming containers (`set_label`), named snapshots,
   extent maps (`daos_iom_t`), handle sharing between processes, management
-  calls (pool create and destroy), conditional punch (`DAOS_COND_PUNCH`).
+  calls (pool create and destroy).
 - The MR cache state reflects the environment before this crate's
   `daos_init`. When another component initialised libdaos earlier, or the
   servers supply `CRT_MRC_ENABLE`, the state, and the strict option that

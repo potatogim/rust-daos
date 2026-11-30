@@ -1344,6 +1344,88 @@ fn library_update_fn() -> RawUpdateFn {
     }
 }
 
+/// Conditional punch, and the punch of several dkeys.
+fn conditional_punch() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let o = c
+        .object(
+            oid(&c, ObjectType::MultiHashed, ObjectClass::S1),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    let get =
+        |tx: Option<&daos::tx::Tx<'_>>, d: &[u8], a: &[u8]| o.get_single_vec(tx, d, a).unwrap();
+    let has = |d: &[u8], a: &[u8]| get(None, d, a).is_some();
+    let not_found = |r: &Result<(), Error>| matches!(r, Err(e) if e.is_not_found() && e.class() == daos::ErrorClass::NotFound);
+    for a in [&b"a"[..], b"b", b"present"] {
+        o.put_single(None, b"d", a, b"v").unwrap();
+    }
+    o.put_single(None, b"gone", b"a", b"v").unwrap();
+    // A key that is not there.
+    let r = o.punch_dkey_with(None, Cond::PUNCH, b"never");
+    println!("conditional punch of a missing dkey: {r:?}");
+    assert!(not_found(&r), "{r:?}");
+    let r = o.punch_akeys_with(None, Cond::PUNCH, b"d", &[b"never"]);
+    println!("conditional punch of a missing akey: {r:?}");
+    assert!(not_found(&r), "{r:?}");
+    // Keys that are there.
+    o.punch_dkey_with(None, Cond::PUNCH, b"gone").unwrap();
+    assert!(!has(b"gone", b"a"));
+    o.punch_akeys_with(None, Cond::PUNCH, b"d", &[b"a", b"b"])
+        .unwrap();
+    assert!(!has(b"d", b"a") && !has(b"d", b"b"));
+    // One akey of the list is missing: the request fails as a whole.
+    let r = o.punch_akeys_with(None, Cond::PUNCH, b"d", &[b"present", b"missing"]);
+    let still = has(b"d", b"present");
+    println!("conditional punch of [present, missing]: {r:?}; present is still there: {still}");
+    assert!(not_found(&r), "{r:?}");
+    assert!(still, "an akey before the missing one was punched");
+    // Several dkeys in one call of the crate.
+    for k in [&b"k1"[..], b"k2"] {
+        o.put_single(None, k, b"a", b"v").unwrap();
+    }
+    o.punch_dkeys(None, &[b"k1", b"k2"]).unwrap();
+    assert!(!has(b"k1", b"a") && !has(b"k2", b"a"));
+
+    // In a transaction, on keys committed before it.
+    o.put_single(None, b"d1", b"a", b"one").unwrap();
+    o.put_single(None, b"k", b"a1", b"one").unwrap();
+    o.put_single(None, b"k", b"keep", b"one").unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    o.punch_dkey_with(Some(&tx), Cond::PUNCH, b"d1").unwrap();
+    o.punch_akeys_with(Some(&tx), Cond::PUNCH, b"k", &[b"a1"])
+        .unwrap();
+    // The transaction does not read its own punch back, nor does anybody
+    // else see it before the commit.
+    let inside = (get(Some(&tx), b"d1", b"a"), get(Some(&tx), b"k", b"a1"));
+    let outside = (get(None, b"d1", b"a"), get(None, b"k", b"a1"));
+    println!("after the punch, in the transaction: {inside:?}, outside: {outside:?}");
+    assert_eq!(inside, (Some(b"one".to_vec()), Some(b"one".to_vec())));
+    assert_eq!(outside, (Some(b"one".to_vec()), Some(b"one".to_vec())));
+    let r = o.punch_dkey_with(Some(&tx), Cond::PUNCH, b"never");
+    println!("conditional punch of a missing dkey in a transaction: {r:?}");
+    assert!(not_found(&r), "{r:?}");
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert!(!has(b"d1", b"a") && !has(b"k", b"a1") && has(b"k", b"keep"));
+    // A key first written in the same transaction is not found.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    o.put_single(Some(&tx), b"d2", b"a", b"two").unwrap();
+    let r = o.punch_dkey_with(Some(&tx), Cond::PUNCH, b"d2");
+    println!("conditional punch of a dkey written in the same transaction: {r:?}");
+    assert!(not_found(&r), "{r:?}");
+    o.put_single(Some(&tx), b"k", b"a2", b"two").unwrap();
+    let r = o.punch_akeys_with(Some(&tx), Cond::PUNCH, b"k", &[b"a2"]);
+    println!("conditional punch of an akey written in the same transaction: {r:?}");
+    assert!(not_found(&r), "{r:?}");
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(get(None, b"d2", b"a"), Some(b"two".to_vec()));
+    assert_eq!(get(None, b"k", b"a2"), Some(b"two".to_vec()));
+}
+
 /// Array calls with many ranges in one call, with and without empty
 /// entries in the list.
 fn multi_range_array_calls() {
@@ -2403,6 +2485,7 @@ fn main() {
         ),
         case("kv_and_arrays", kv_and_arrays),
         case("multi_range_array_calls", multi_range_array_calls),
+        case("conditional_punch", conditional_punch),
         case("transactions", transactions),
         case("threads_and_close", threads_and_close),
         case("container_close_with_dfs_io", container_close_with_dfs_io),

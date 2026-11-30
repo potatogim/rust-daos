@@ -9,6 +9,10 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 ### Added
+- Conditional punch: `Cond::PUNCH`, `Object::punch_dkey_with` and
+  `Object::punch_akeys_with`. A punch takes `Cond::NONE` or `Cond::PUNCH`;
+  a key that does not exist under `Cond::PUNCH` is the `DER_NONEXIST` of the
+  library.
 - `Object::query_recx`: the largest or smallest record extent of an akey
   that may be a byte akey, under an integer dkey that is found or given.
   Offered for the object types `DkeyUint64` and `MultiUint64`; which queries
@@ -209,6 +213,12 @@ minor-version change and are listed here.
   length seen on the backend are not what a real system returns for
   extents written one by one. In a
   transaction it answers from committed data, as DAOS does.
+- `Object::punch_dkeys` with several keys makes one call of the library per
+  key, after it checked every key. libdaos punches one dkey per call, so the
+  call failed with `DER_INVAL` on a real library before. It is not atomic
+  outside a transaction.
+- The in-memory backend refuses several dkeys in one native punch and the
+  punch condition on an update or a fetch, as the library does.
 - `Array::write_ranges`, `read_ranges` and `punch` hand the caller's range
   list to the library as it is when no entry is empty, and copy it only to
   drop empty entries.

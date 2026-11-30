@@ -984,6 +984,282 @@ fn record_extent_and_transactions() {
     tx.close().unwrap();
 }
 
+fn not_found<T: std::fmt::Debug>(r: &Result<T, Error>) -> bool {
+    matches!(r, Err(e) if e.is_not_found() && e.class() == daos::ErrorClass::NotFound)
+}
+
+fn has(o: &daos::obj::Object, dkey: &[u8], akey: &[u8]) -> bool {
+    o.get_single_vec(None, dkey, akey).unwrap().is_some()
+}
+
+#[test]
+fn conditional_punch_of_a_dkey() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    for d in [&b"d1"[..], b"d2"] {
+        o.put_single(None, d, b"a", b"v").unwrap();
+    }
+    o.punch_dkey_with(None, Cond::PUNCH, b"d1").unwrap();
+    assert!(!has(&o, b"d1", b"a") && has(&o, b"d2", b"a"));
+    // A dkey that is not there: the error of the library, nothing changed.
+    let r = o.punch_dkey_with(None, Cond::PUNCH, b"d1");
+    assert!(not_found(&r), "{r:?}");
+    let r = o.punch_dkey_with(None, Cond::PUNCH, b"never");
+    assert!(not_found(&r), "{r:?}");
+    assert!(has(&o, b"d2", b"a"));
+    // Without the condition a missing dkey is fine.
+    o.punch_dkey_with(None, Cond::NONE, b"never").unwrap();
+    o.punch_dkey_with(None, Cond::NONE, b"d2").unwrap();
+    assert!(!has(&o, b"d2", b"a"));
+}
+
+#[test]
+fn conditional_punch_of_akeys() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    for a in [&b"a"[..], b"b", b"c", b"present"] {
+        o.put_single(None, b"d", a, b"v").unwrap();
+    }
+    // One akey of the list is missing: nothing is punched.
+    let r = o.punch_akeys_with(None, Cond::PUNCH, b"d", &[b"present", b"missing"]);
+    assert!(not_found(&r), "{r:?}");
+    assert!(has(&o, b"d", b"present"));
+    o.punch_akeys_with(None, Cond::PUNCH, b"d", &[b"a", b"b"])
+        .unwrap();
+    assert!(!has(&o, b"d", b"a") && !has(&o, b"d", b"b"));
+    assert!(has(&o, b"d", b"c"));
+    // An empty list makes no call.
+    let n = mem.calls("daos_obj_punch_akeys");
+    o.punch_akeys_with(None, Cond::PUNCH, b"d", &[]).unwrap();
+    assert_eq!(mem.calls("daos_obj_punch_akeys"), n);
+    // A dkey that is not there.
+    let r = o.punch_akeys_with(None, Cond::PUNCH, b"none", &[b"a"]);
+    assert!(not_found(&r), "{r:?}");
+    o.punch_akeys_with(None, Cond::NONE, b"none", &[b"a"])
+        .unwrap();
+}
+
+#[test]
+fn conditional_punch_in_a_transaction() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    o.put_single(None, b"d1", b"a1", b"v").unwrap();
+    o.put_single(None, b"k", b"a1", b"v").unwrap();
+    o.put_single(None, b"k", b"keep", b"v").unwrap();
+    // A key that was committed before: punched with the transaction.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    o.punch_dkey_with(Some(&tx), Cond::PUNCH, b"d1").unwrap();
+    o.punch_akeys_with(Some(&tx), Cond::PUNCH, b"k", &[b"a1"])
+        .unwrap();
+    assert!(has(&o, b"d1", b"a1") && has(&o, b"k", b"a1"));
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert!(!has(&o, b"d1", b"a1") && !has(&o, b"k", b"a1"));
+    assert!(has(&o, b"k", b"keep"));
+    // A key first written in the same transaction is not found: the check
+    // reads committed data. The transaction stays open.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    o.put_single(Some(&tx), b"d2", b"a", b"v").unwrap();
+    let r = o.punch_dkey_with(Some(&tx), Cond::PUNCH, b"d2");
+    assert!(not_found(&r), "{r:?}");
+    o.put_single(Some(&tx), b"k", b"a2", b"v").unwrap();
+    let r = o.punch_akeys_with(Some(&tx), Cond::PUNCH, b"k", &[b"a2"]);
+    assert!(not_found(&r), "{r:?}");
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert!(has(&o, b"d2", b"a") && has(&o, b"k", b"a2"));
+}
+
+#[test]
+fn punch_conditions_are_checked_first() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    o.put_single(None, b"d", b"a", b"v").unwrap();
+    let calls = || {
+        (
+            mem.calls("daos_obj_punch_dkeys"),
+            mem.calls("daos_obj_punch_akeys"),
+        )
+    };
+    let before = calls();
+    for cond in [Cond::DKEY_INSERT, Cond::PUNCH | Cond::AKEY_FETCH] {
+        assert!(matches!(
+            o.punch_dkey_with(None, cond, b"d"),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            o.punch_akeys_with(None, cond, b"d", &[b"a"]),
+            Err(Error::InvalidArgument(_))
+        ));
+        // Also for a list without keys.
+        assert!(matches!(
+            o.punch_akeys_with(None, cond, b"d", &[]),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    assert_eq!(calls(), before);
+    assert!(has(&o, b"d", b"a"));
+    // The transaction and the handle are looked at before the condition.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    tx.commit().unwrap();
+    let bad = Cond::DKEY_INSERT;
+    assert!(matches!(
+        o.punch_dkey_with(Some(&tx), bad, b"d"),
+        Err(Error::InvalidArgument(m)) if m.contains("transaction")
+    ));
+    assert!(matches!(
+        o.punch_akeys_with(Some(&tx), bad, b"d", &[b"a"]),
+        Err(Error::InvalidArgument(m)) if m.contains("transaction")
+    ));
+    tx.close().unwrap();
+    let other = cont(&mem, "closing");
+    let gone = other
+        .object(oid(&other, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    other.close(T).unwrap();
+    assert!(matches!(
+        gone.punch_dkey_with(None, bad, b"d"),
+        Err(Error::Closed)
+    ));
+    assert!(matches!(
+        gone.punch_akeys_with(None, bad, b"d", &[b"a"]),
+        Err(Error::Closed)
+    ));
+    assert_eq!(calls(), before);
+}
+
+#[test]
+fn punch_bit_on_update_and_fetch_is_refused_by_the_library() {
+    const DER_INVAL: i32 = 1003;
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    o.put_single(None, b"d", b"a", b"v").unwrap();
+    let r = o
+        .update(b"d")
+        .single(b"a", b"w")
+        .cond(Cond::PUNCH)
+        .execute();
+    assert!(
+        matches!(&r, Err(Error::Daos { code, .. }) if code.value() == DER_INVAL),
+        "{r:?}"
+    );
+    let mut buf = [0u8; 4];
+    let r = o
+        .fetch(b"d")
+        .single(b"a", &mut buf)
+        .cond(Cond::PUNCH)
+        .execute();
+    assert!(
+        matches!(&r, Err(Error::Daos { code, .. }) if code.value() == DER_INVAL),
+        "{r:?}"
+    );
+    assert_eq!(
+        o.get_single_vec(None, b"d", b"a").unwrap().as_deref(),
+        Some(&b"v"[..])
+    );
+}
+
+#[test]
+fn several_dkeys_are_punched_one_call_each() {
+    const DER_IO: i32 = -2001;
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let keys: [&[u8]; 3] = [b"k1", b"k2", b"k3"];
+    let fill = || {
+        for k in keys {
+            o.put_single(None, k, b"a", b"v").unwrap();
+        }
+    };
+    fill();
+    let n = mem.calls("daos_obj_punch_dkeys");
+    o.punch_dkeys(None, &keys).unwrap();
+    assert_eq!(mem.calls("daos_obj_punch_dkeys"), n + 3);
+    assert!(keys.iter().all(|k| !has(&o, k, b"a")));
+    // The second call fails: the first key is gone, the others stay.
+    fill();
+    mem.fail_nth("daos_obj_punch_dkeys", 1, DER_IO, 1);
+    let r = o.punch_dkeys(None, &keys);
+    assert!(
+        matches!(&r, Err(Error::Daos { code, .. }) if code.value() == -DER_IO),
+        "{r:?}"
+    );
+    assert!(!has(&o, b"k1", b"a") && has(&o, b"k2", b"a") && has(&o, b"k3", b"a"));
+    // Every key is checked before the first call.
+    let i = c
+        .object(oid(&c, ObjectType::DkeyUint64), OpenMode::ReadWrite)
+        .unwrap();
+    i.put_single(None, &u64_key(1), b"a", b"v").unwrap();
+    let n = mem.calls("daos_obj_punch_dkeys");
+    let valid = u64_key(1);
+    let r = i.punch_dkeys(None, &[&valid, b"12345"]);
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    assert_eq!(mem.calls("daos_obj_punch_dkeys"), n);
+    assert!(has(&i, &valid, b"a"));
+}
+
+#[test]
+fn failed_punch_of_several_dkeys_in_a_transaction() {
+    const DER_IO: i32 = -2001;
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let keys: [&[u8]; 3] = [b"k1", b"k2", b"k3"];
+    let fill = || {
+        for k in keys {
+            o.put_single(None, k, b"a", b"v").unwrap();
+        }
+    };
+    let left = || keys.map(|k| has(&o, k, b"a"));
+    // The transaction is dropped after the error: nothing was punched.
+    fill();
+    let tx = c.tx(TxMode::ReadWrite).unwrap();
+    mem.fail_nth("daos_obj_punch_dkeys", 1, DER_IO, 1);
+    let r = o.punch_dkeys(Some(&tx), &keys);
+    assert!(
+        matches!(&r, Err(Error::Daos { code, .. }) if code.value() == -DER_IO),
+        "{r:?}"
+    );
+    assert!(!tx.needs_restart() && !tx.is_committed());
+    drop(tx);
+    assert_eq!(left(), [true, true, true]);
+    // The transaction is committed after the error: the punch made before
+    // the failure is applied.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    mem.fail_nth("daos_obj_punch_dkeys", 1, DER_IO, 1);
+    assert!(o.punch_dkeys(Some(&tx), &keys).is_err());
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(left(), [false, true, true]);
+    // Without a failure: all with the commit, none before it.
+    fill();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    o.punch_dkeys(Some(&tx), &keys).unwrap();
+    assert_eq!(left(), [true, true, true]);
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(left(), [false, false, false]);
+}
+
 #[test]
 fn enumeration_batches_growth_and_limits() {
     let mem = backend();

@@ -1237,6 +1237,7 @@ typedef struct {
 #define OO_RW         4u
 #define TF_RDONLY     1u
 #define TF_ZERO_COPY  2u
+#define COND_PUNCH    1u
 #define COND_DKEY_INS 2u
 #define COND_DKEY_UPD 4u
 #define COND_DKEY_GET 8u
@@ -1512,24 +1513,56 @@ r_drop(struct rec *r)
 }
 
 /* Remove committed records matching the filter (or mark them dead in a tx). */
+static int
+r_match(const struct rec *r, int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl,
+	const uint8_t *a, size_t al)
+{
+	if (!r->used || r->cont != cont || r->lo != lo || r->hi != hi)
+		return 0;
+	if (d && (r->dlen != dl || memcmp(r->dkey, d, dl)))
+		return 0;
+	if (a && (r->alen != al || memcmp(r->akey, a, al)))
+		return 0;
+	return 1;
+}
+
+/*
+ * Punch what matches. Two passes: first every matching record that this
+ * transaction (or, without one, anybody) holds is dropped; then, in a
+ * transaction, one delete marker of the transaction is added for every
+ * committed record that matches. In one pass a marker written into a free
+ * slot ahead of the cursor would be met by the same loop and dropped again.
+ */
 static void
 r_punch(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const uint8_t *a, size_t al,
 	uint64_t tx)
 {
 	for (int i = 0; i < MAX_RECS; i++) {
 		struct rec *r = &recs[i];
-		if (!r->used || r->cont != cont || r->lo != lo || r->hi != hi)
-			continue;
-		if (d && (r->dlen != dl || memcmp(r->dkey, d, dl)))
-			continue;
-		if (a && (r->alen != al || memcmp(r->akey, a, al)))
-			continue;
-		if (tx && r->tx == 0)
-			r_put(cont, lo, hi, r->dkey, r->dlen, r->akey, r->alen, r->single, r->idx,
-			      r->rsize, NULL, 0, tx, 1);
-		else if (r->tx == tx)
+		if (r_match(r, cont, lo, hi, d, dl, a, al) && r->tx == tx)
 			r_drop(r);
 	}
+	if (!tx)
+		return;
+	for (int i = 0; i < MAX_RECS; i++) {
+		struct rec *r = &recs[i];
+		if (r_match(r, cont, lo, hi, d, dl, a, al) && r->tx == 0)
+			r_put(cont, lo, hi, r->dkey, r->dlen, r->akey, r->alen, r->single, r->idx,
+			      r->rsize, NULL, 0, tx, 1);
+	}
+}
+
+/* Is there a committed record under dkey (and akey, when given)? */
+static int
+r_committed(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const uint8_t *a,
+	    size_t al)
+{
+	for (int i = 0; i < MAX_RECS; i++) {
+		const struct rec *r = &recs[i];
+		if (r_match(r, cont, lo, hi, d, dl, a, al) && r->tx == 0 && !r->dead)
+			return 1;
+	}
+	return 0;
 }
 
 /* Check a data call: object handle, transaction, write permission. */
@@ -1774,7 +1807,8 @@ daos_obj_update(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dke
 		daos_iod_t *iods, d_sg_list_t *sgls, void *ev)
 {
 	MOCK_ENTER("daos_obj_update");
-	if (ev)
+	/* libdaos refuses the punch condition on an update. */
+	if (ev || (flags & COND_PUNCH))
 		return -DER_INVAL;
 	LOCKED(update_locked(oh, th, flags, dkey, nr, iods, sgls));
 }
@@ -1847,14 +1881,15 @@ daos_obj_fetch(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey
 	       daos_iod_t *iods, d_sg_list_t *sgls, void *ioms, void *ev)
 {
 	MOCK_ENTER("daos_obj_fetch");
-	if (ev || ioms)
+	/* libdaos refuses the punch condition on a fetch. */
+	if (ev || ioms || (flags & COND_PUNCH))
 		return -DER_INVAL;
 	LOCKED(fetch_locked(oh, th, flags, dkey, nr, iods, sgls));
 }
 
 static int
-punch_locked(daos_handle_t oh, daos_handle_t th, d_iov_t *dkeys, unsigned ndk, d_iov_t *dkey,
-	     d_iov_t *akeys, unsigned nak)
+punch_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkeys, unsigned ndk,
+	     d_iov_t *dkey, d_iov_t *akeys, unsigned nak)
 {
 	struct objh   *o;
 	const uint8_t *d, *a;
@@ -1867,17 +1902,45 @@ punch_locked(daos_handle_t oh, daos_handle_t th, d_iov_t *dkeys, unsigned ndk, d
 		r_punch(o->cont, o->lo, o->hi, NULL, 0, NULL, 0, th.cookie);
 		return 0;
 	}
-	for (unsigned i = 0; dkeys && i < ndk; i++) {
+	/* Every key is checked before anything is punched. */
+	for (unsigned i = 0; dkeys && i < ndk; i++)
 		if ((rc = key_of(&dkeys[i], dkey_int(o->hi), &d, &dl)))
 			return rc;
-		r_punch(o->cont, o->lo, o->hi, d, dl, NULL, 0, th.cookie);
-	}
 	if (dkey) {
 		if ((rc = key_of(dkey, dkey_int(o->hi), &d, &dl)))
 			return rc;
-		for (unsigned i = 0; i < nak; i++) {
+		for (unsigned i = 0; i < nak; i++)
 			if ((rc = key_of(&akeys[i], akey_int(o->hi), &a, &al)))
 				return rc;
+	}
+	/*
+	 * A conditional punch needs every key to exist. As in libdaos the check
+	 * reads committed data, never the records staged in the same
+	 * transaction; a missing key changes nothing.
+	 */
+	if (flags & COND_PUNCH) {
+		for (unsigned i = 0; dkeys && i < ndk; i++) {
+			key_of(&dkeys[i], dkey_int(o->hi), &d, &dl);
+			if (!r_committed(o->cont, o->lo, o->hi, d, dl, NULL, 0))
+				return -DER_NONEXIST;
+		}
+		if (dkey) {
+			key_of(dkey, dkey_int(o->hi), &d, &dl);
+			for (unsigned i = 0; i < nak; i++) {
+				key_of(&akeys[i], akey_int(o->hi), &a, &al);
+				if (!r_committed(o->cont, o->lo, o->hi, d, dl, a, al))
+					return -DER_NONEXIST;
+			}
+		}
+	}
+	for (unsigned i = 0; dkeys && i < ndk; i++) {
+		key_of(&dkeys[i], dkey_int(o->hi), &d, &dl);
+		r_punch(o->cont, o->lo, o->hi, d, dl, NULL, 0, th.cookie);
+	}
+	if (dkey) {
+		key_of(dkey, dkey_int(o->hi), &d, &dl);
+		for (unsigned i = 0; i < nak; i++) {
+			key_of(&akeys[i], akey_int(o->hi), &a, &al);
 			r_punch(o->cont, o->lo, o->hi, d, dl, a, al, th.cookie);
 		}
 	}
@@ -1891,29 +1954,28 @@ daos_obj_punch(daos_handle_t oh, daos_handle_t th, uint64_t flags, void *ev)
 	MOCK_ENTER("daos_obj_punch");
 	if (ev)
 		return -DER_INVAL;
-	LOCKED(punch_locked(oh, th, NULL, 0, NULL, NULL, 0));
+	LOCKED(punch_locked(oh, th, 0, NULL, 0, NULL, NULL, 0));
 }
 
 int
 daos_obj_punch_dkeys(daos_handle_t oh, daos_handle_t th, uint64_t flags, unsigned nr,
 		     d_iov_t *dkeys, void *ev)
 {
-	(void)flags;
 	MOCK_ENTER("daos_obj_punch_dkeys");
-	if (ev || !nr || !dkeys)
+	/* libdaos punches exactly one dkey per call. */
+	if (ev || nr != 1 || !dkeys)
 		return -DER_INVAL;
-	LOCKED(punch_locked(oh, th, dkeys, nr, NULL, NULL, 0));
+	LOCKED(punch_locked(oh, th, flags, dkeys, nr, NULL, NULL, 0));
 }
 
 int
 daos_obj_punch_akeys(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey,
 		     unsigned nr, d_iov_t *akeys, void *ev)
 {
-	(void)flags;
 	MOCK_ENTER("daos_obj_punch_akeys");
 	if (ev || !nr || !akeys || !dkey)
 		return -DER_INVAL;
-	LOCKED(punch_locked(oh, th, NULL, 0, dkey, akeys, nr));
+	LOCKED(punch_locked(oh, th, flags, NULL, 0, dkey, akeys, nr));
 }
 
 static int
@@ -2250,7 +2312,7 @@ daos_kv_destroy(daos_handle_t oh, daos_handle_t th, void *ev)
 	MOCK_ENTER("daos_kv_destroy");
 	if (ev)
 		return -DER_INVAL;
-	LOCKED(punch_locked(oh, th, NULL, 0, NULL, NULL, 0));
+	LOCKED(punch_locked(oh, th, 0, NULL, 0, NULL, NULL, 0));
 }
 
 static int

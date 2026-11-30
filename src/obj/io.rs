@@ -63,14 +63,19 @@ const _: () = {
     assert!(offset_of!(Recx, count) == offset_of!(daos_recx_t, rx_nr));
 };
 
-/// Conditional flags of an update or fetch (`DAOS_COND_*`). Combine with
-/// `|`.
+/// Conditional flags of an update, a fetch or a punch (`DAOS_COND_*`).
+/// Combine with `|`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct Cond(u64);
 
 impl Cond {
     /// No condition.
     pub const NONE: Cond = Cond(0);
+    /// Punch only if the key exists (`DER_NONEXIST` otherwise). For
+    /// [`Object::punch_dkey_with`](crate::obj::Object::punch_dkey_with) and
+    /// [`Object::punch_akeys_with`](crate::obj::Object::punch_akeys_with)
+    /// only: libdaos refuses it on an update and on a fetch.
+    pub const PUNCH: Cond = Cond(sys::DAOS_COND_PUNCH);
     /// Insert the dkey; fail with `DER_EXIST` if it exists.
     pub const DKEY_INSERT: Cond = Cond(sys::DAOS_COND_DKEY_INSERT);
     /// Update the dkey only if it exists (`DER_NONEXIST` otherwise).

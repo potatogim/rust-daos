@@ -2014,6 +2014,111 @@ fn record_extent_of_a_byte_akey_through_the_library() {
     );
 }
 
+/// Conditional punch and the punch of several dkeys through the library.
+fn conditional_punch_through_the_library() {
+    use daos::obj::Cond;
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let pool = Pool::connect("pool").unwrap();
+    pool.create_container(&ContainerCreate::new().label("p"))
+        .unwrap();
+    let c = pool.open_container("p").unwrap();
+    let object = || {
+        c.object(new_oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+            .unwrap()
+    };
+    let has =
+        |o: &daos::obj::Object, d: &[u8], a: &[u8]| o.get_single_vec(None, d, a).unwrap().is_some();
+    let not_found = |r: &Result<(), Error>| matches!(r, Err(e) if e.is_not_found());
+    let o = object();
+    for a in [&b"a"[..], b"b", b"c", b"present"] {
+        o.put_single(None, b"d", a, b"v").unwrap();
+    }
+    let r = o.punch_akeys_with(None, Cond::PUNCH, b"d", &[b"present", b"missing"]);
+    assert!(not_found(&r), "{r:?}");
+    assert!(has(&o, b"d", b"present"));
+    o.punch_akeys_with(None, Cond::PUNCH, b"d", &[b"a", b"b"])
+        .unwrap();
+    assert!(!has(&o, b"d", b"a") && !has(&o, b"d", b"b") && has(&o, b"d", b"c"));
+    let n = ctl.calls("daos_obj_punch_akeys");
+    o.punch_akeys_with(None, Cond::PUNCH, b"d", &[]).unwrap();
+    assert_eq!(ctl.calls("daos_obj_punch_akeys"), n);
+    let r = o.punch_dkey_with(None, Cond::PUNCH, b"never");
+    assert!(not_found(&r), "{r:?}");
+    o.punch_dkey_with(None, Cond::PUNCH, b"d").unwrap();
+    assert!(!has(&o, b"d", b"c"));
+    // Three dkeys: one call of the library for each.
+    let keys: [&[u8]; 3] = [b"k1", b"k2", b"k3"];
+    for k in keys {
+        o.put_single(None, k, b"a", b"v").unwrap();
+    }
+    let before = ctl.trace();
+    o.punch_dkeys(None, &keys).unwrap();
+    assert_eq!(
+        &ctl.trace()[before.len()..],
+        "daos_obj_punch_dkeys\n".repeat(3)
+    );
+    assert!(keys.iter().all(|k| !has(&o, k, b"a")));
+
+    // In a transaction, for a dkey and for an akey that were committed
+    // before, with a neighbour that must stay. The key is the only record
+    // of its object, or it has records written before and after it.
+    for crowd in [false, true] {
+        for commit in [true, false] {
+            for akey_level in [false, true] {
+                let o = object();
+                if crowd {
+                    for i in 0..8u8 {
+                        o.put_single(None, &[b'x', i], b"a", b"v").unwrap();
+                    }
+                }
+                o.put_single(None, b"key", b"a", b"v").unwrap();
+                o.put_single(None, b"key", b"keep", b"v").unwrap();
+                o.put_single(None, b"other", b"a", b"v").unwrap();
+                if crowd {
+                    for i in 0..8u8 {
+                        o.put_single(None, &[b'y', i], b"a", b"v").unwrap();
+                    }
+                }
+                let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+                if akey_level {
+                    o.punch_akeys_with(Some(&tx), Cond::PUNCH, b"key", &[b"a"])
+                        .unwrap();
+                } else {
+                    o.punch_dkey_with(Some(&tx), Cond::PUNCH, b"key").unwrap();
+                }
+                // Nothing is seen outside before the transaction ends.
+                assert!(has(&o, b"key", b"a"));
+                if commit {
+                    tx.commit().unwrap();
+                } else {
+                    tx.abort().unwrap();
+                }
+                tx.close().unwrap();
+                let what = format!("crowd {crowd} commit {commit} akey {akey_level}");
+                assert_eq!(has(&o, b"key", b"a"), !commit, "{what}");
+                assert_eq!(has(&o, b"key", b"keep"), !commit || akey_level, "{what}");
+                assert!(has(&o, b"other", b"a"), "{what}");
+                if crowd {
+                    assert!(
+                        has(&o, &[b'x', 3], b"a") && has(&o, &[b'y', 3], b"a"),
+                        "{what}"
+                    );
+                }
+            }
+        }
+    }
+    // A key first written in the same transaction is not found.
+    let o = object();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    o.put_single(Some(&tx), b"new", b"a", b"v").unwrap();
+    let r = o.punch_dkey_with(Some(&tx), Cond::PUNCH, b"new");
+    assert!(not_found(&r), "{r:?}");
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert!(has(&o, b"new", b"a"));
+}
+
 fn libdaos_lazy_missing_group() {
     init_mock(MockVariant::NoKv);
     let c = Container::open("pool", "c").unwrap();
@@ -2335,6 +2440,10 @@ fn main() {
         case(
             "record_extent_of_a_byte_akey_through_the_library",
             record_extent_of_a_byte_akey_through_the_library,
+        ),
+        case(
+            "conditional_punch_through_the_library",
+            conditional_punch_through_the_library,
         ),
         case(
             "nothing_found_through_the_library",

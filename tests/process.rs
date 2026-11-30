@@ -134,6 +134,9 @@ fn fork_refuses_libdaos_handles() {
             "daos_pool_disconnect",
             "daos_obj_fetch",
             "daos_tx_open",
+            "daos_obj_punch_dkeys",
+            "daos_obj_punch_akeys",
+            "daos_obj_query_key",
         ];
         let before: Vec<u64> = ops.iter().map(|o| m.calls(o)).collect();
         let mut ok = not_initialized();
@@ -149,6 +152,14 @@ fn fork_refuses_libdaos_handles() {
         ok &= is_forked(a.punch(None, &[]));
         ok &= is_forked(o.punch_dkeys(None, &[]));
         ok &= is_forked(o.punch_akeys(None, b"d", &[]));
+        ok &= is_forked(o.punch_dkey_with(None, daos::obj::Cond::PUNCH, b"d"));
+        ok &= is_forked(o.punch_akeys_with(None, daos::obj::Cond::PUNCH, b"d", &[b"a"]));
+        ok &= is_forked(o.query_recx(
+            None,
+            daos::obj::Extreme::Max,
+            daos::obj::KeyLevel::Given(1),
+            b"a",
+        ));
         ok &= is_forked(c.close(Duration::from_secs(1)));
         ok &= is_forked(pool.close(Duration::from_secs(1)));
         ok &= is_forked(daos::Pool::connect_mock(m.clone(), &PoolOptions::new("p")));

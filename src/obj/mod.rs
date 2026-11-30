@@ -479,6 +479,15 @@ impl Object {
 
     /// Punch dkeys (`daos_obj_punch_dkeys`). An empty list makes no call
     /// (after the fork, handle and transaction checks).
+    ///
+    /// libdaos punches one dkey per call, so this makes one call per key,
+    /// in the order of the list, after every key of the list was checked
+    /// (an invalid key is [`Error::InvalidArgument`] and nothing was
+    /// punched). The first call that fails ends the loop and its error is
+    /// returned. Without a transaction the keys before it are punched and
+    /// stay punched. Inside a transaction the punches before it are part
+    /// of the transaction and a commit would apply them: a caller that
+    /// wants all or nothing drops or aborts the transaction on that error.
     pub fn punch_dkeys(&self, tx: Option<&Tx<'_>>, dkeys: &[&[u8]]) -> Result<()> {
         let (th, _pass) = self.begin(tx, true)?;
         if dkeys.is_empty() {
@@ -489,18 +498,53 @@ impl Object {
             .iter()
             .map(|k| Key::new(k, int))
             .collect::<Result<_>>()?;
-        let mut iovs: Vec<daos_key_t> = keys.iter().map(Key::iov).collect();
+        for key in &keys {
+            self.punch_one_dkey(tx, th, Cond::NONE, key)?;
+        }
+        Ok(())
+    }
+
+    /// Punch one dkey, with a condition (`daos_obj_punch_dkeys`).
+    ///
+    /// `cond` is [`Cond::NONE`] or [`Cond::PUNCH`]; any other condition is
+    /// [`Error::InvalidArgument`] before any call, because libdaos would
+    /// silently ignore it. With [`Cond::PUNCH`] a dkey that does not exist
+    /// is the error of the library (`DER_NONEXIST`,
+    /// [`Error::is_not_found`]) and nothing is punched.
+    ///
+    /// Inside a transaction the existence is read from committed data: a
+    /// dkey that was committed before is punched with the transaction (a
+    /// read in the same transaction still shows it, and it is gone after
+    /// the commit), while a dkey first written in the same transaction is
+    /// not found.
+    pub fn punch_dkey_with(&self, tx: Option<&Tx<'_>>, cond: Cond, dkey: &[u8]) -> Result<()> {
+        let (th, _pass) = self.begin(tx, true)?;
+        punch_condition(cond)?;
+        let key = Key::new(dkey, self.key_types().0)?;
+        self.punch_one_dkey(tx, th, cond, &key)
+    }
+
+    /// One `daos_obj_punch_dkeys` call for one key. The caller holds the
+    /// gate.
+    fn punch_one_dkey(
+        &self,
+        tx: Option<&Tx<'_>>,
+        th: daos_handle_t,
+        cond: Cond,
+        key: &Key<'_>,
+    ) -> Result<()> {
+        let mut iov = key.iov();
         let inner = &self.inner;
-        // SAFETY: live handle (gate held by `_pass`); `iovs` point into
-        // `keys` (aligned integers or the caller's bytes), alive for the
-        // call; ev NULL.
+        // SAFETY: live handle (the caller holds the gate); `iov` points
+        // into `key` (an aligned integer or the caller's bytes), alive for
+        // the call; ev NULL.
         let rc = unsafe {
             inner.cont.backend.daos_obj_punch_dkeys(
                 inner.oh,
                 th,
-                0,
-                iovs.len() as u32,
-                iovs.as_mut_ptr(),
+                cond.bits(),
+                1,
+                &mut iov,
                 std::ptr::null_mut(),
             )
         };
@@ -511,7 +555,31 @@ impl Object {
     /// Punch akeys of `dkey` (`daos_obj_punch_akeys`). An empty list makes
     /// no call (after the fork, handle and transaction checks).
     pub fn punch_akeys(&self, tx: Option<&Tx<'_>>, dkey: &[u8], akeys: &[&[u8]]) -> Result<()> {
+        self.punch_akeys_with(tx, Cond::NONE, dkey, akeys)
+    }
+
+    /// Punch akeys of `dkey`, with a condition (`daos_obj_punch_akeys`).
+    /// An empty list makes no call (after the fork, handle and transaction
+    /// checks and the check of `cond`).
+    ///
+    /// `cond` is [`Cond::NONE`] or [`Cond::PUNCH`]; any other condition is
+    /// [`Error::InvalidArgument`] before any call. With [`Cond::PUNCH`] an
+    /// akey that does not exist is the error of the library
+    /// (`DER_NONEXIST`, [`Error::is_not_found`]); the list is one request,
+    /// and the servers stop at the first akey that is missing without
+    /// punching the ones before it.
+    ///
+    /// Inside a transaction the existence is read from committed data, as
+    /// for [`Object::punch_dkey_with`].
+    pub fn punch_akeys_with(
+        &self,
+        tx: Option<&Tx<'_>>,
+        cond: Cond,
+        dkey: &[u8],
+        akeys: &[&[u8]],
+    ) -> Result<()> {
         let (th, _pass) = self.begin(tx, true)?;
+        punch_condition(cond)?;
         if akeys.is_empty() {
             return Ok(());
         }
@@ -524,12 +592,14 @@ impl Object {
         let mut iovs: Vec<daos_key_t> = keys.iter().map(Key::iov).collect();
         let mut div = d.iov();
         let inner = &self.inner;
-        // SAFETY: as in punch_dkeys.
+        // SAFETY: live handle (gate held by `_pass`); `div` and `iovs`
+        // point into `d` and `keys` (aligned integers or the caller's
+        // bytes), alive for the call; ev NULL.
         let rc = unsafe {
             inner.cont.backend.daos_obj_punch_akeys(
                 inner.oh,
                 th,
-                0,
+                cond.bits(),
                 &mut div,
                 iovs.len() as u32,
                 iovs.as_mut_ptr(),
@@ -819,6 +889,18 @@ impl Object {
     /// Close the handle when this is the last clone, reporting errors.
     pub fn close(self) -> Result<()> {
         ObjInner::close(self.inner)
+    }
+}
+
+/// The conditions a punch takes: none, or [`Cond::PUNCH`]. libdaos ignores
+/// every other condition bit on a punch, so it is refused here.
+fn punch_condition(cond: Cond) -> Result<()> {
+    if cond == Cond::NONE || cond == Cond::PUNCH {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(
+            "a punch takes Cond::NONE or Cond::PUNCH",
+        ))
     }
 }
 

@@ -1931,14 +1931,14 @@ unsafe impl Raw for MemDfs {
             return rc;
         }
         // SAFETY: no pointers.
-        unsafe { self.daos.lock().obj_punch(oh, th, None, None, None) }
+        unsafe { self.daos.lock().obj_punch(oh, th, None, None, None, 0) }
     }
 
     unsafe fn daos_obj_punch_dkeys(
         &self,
         oh: daos_handle_t,
         th: daos_handle_t,
-        _flags: u64,
+        flags: u64,
         nr: u32,
         dkeys: *mut d_iov_t,
         _ev: *mut c_void,
@@ -1946,13 +1946,16 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter_tx("daos_obj_punch_dkeys", th) {
             return rc;
         }
-        if dkeys.is_null() || nr == 0 {
+        // libdaos punches exactly one dkey per call.
+        if dkeys.is_null() || nr != 1 {
             return -daos::DER_INVAL;
         }
         // SAFETY: nr keys from the caller.
         unsafe {
             let k = std::slice::from_raw_parts(dkeys, nr as usize);
-            self.daos.lock().obj_punch(oh, th, Some(k), None, None)
+            self.daos
+                .lock()
+                .obj_punch(oh, th, Some(k), None, None, flags)
         }
     }
 
@@ -1960,7 +1963,7 @@ unsafe impl Raw for MemDfs {
         &self,
         oh: daos_handle_t,
         th: daos_handle_t,
-        _flags: u64,
+        flags: u64,
         dkey: *mut d_iov_t,
         nr: u32,
         akeys: *mut d_iov_t,
@@ -1977,7 +1980,7 @@ unsafe impl Raw for MemDfs {
             let k = std::slice::from_raw_parts(akeys, nr as usize);
             self.daos
                 .lock()
-                .obj_punch(oh, th, None, Some(dkey), Some(k))
+                .obj_punch(oh, th, None, Some(dkey), Some(k), flags)
         }
     }
 
