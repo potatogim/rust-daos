@@ -28,8 +28,11 @@ pub struct Stats {
     /// Probe rounds led (a container probe that also probes its pool leads
     /// two); threads that joined a running round are not counted.
     pub probes: u64,
-    /// Probe rounds whose own query found the handle gone and that retired
-    /// their own level.
+    /// Connections retired by a probe: a probe that finds the handle of its
+    /// own level gone retires that connection, and is counted when it is
+    /// the one that set the retired flag. A connection is counted at most
+    /// once, also when two threads conclude the same; one that the caller
+    /// retired before the probe is not counted.
     pub probes_gone: u64,
     /// How long the job that the helper thread runs has run; `None` when it
     /// runs none, when there is no helper thread, and in a fork child.

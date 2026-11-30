@@ -319,43 +319,103 @@ pub enum Health {
     PoolHandleGone,
 }
 
-/// One probe of one connection. Every thread that joined it gets its
-/// result; it is completed exactly once.
-struct Round {
-    result: Mutex<Option<Result<Health>>>,
-    done: Condvar,
-    /// A container round: the generation of the pool whose handle this
-    /// round asked about as well, and what was found. Set before the
-    /// result.
-    pool: Mutex<Option<(u64, Result<Health>)>>,
+/// What the container query of a container round answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContAnswer {
+    /// It returned 0.
+    Known,
+    /// It returned `-DER_NO_HDL`.
+    HandleGone,
+}
+
+/// Where a round stands.
+enum Phase {
+    /// The leader has not decided how the pool is asked.
+    Asking,
+    /// A container round whose leader is asking the pool itself: the
+    /// generation of that pool and what the container query answered.
+    PoolPending(u64, ContAnswer),
+    /// Finished. Never left again.
+    Done(Result<Health>),
+}
+
+struct RoundState {
+    phase: Phase,
     /// A container round: what a request that joined had found about the
     /// pool (its generation and the result) before it joined. The leader
     /// uses it in place of a pool query of its own.
-    offered: Mutex<Option<(u64, Result<Health>)>>,
+    offered: Option<(u64, Result<Health>)>,
+    /// A container round: the generation of the pool whose handle this
+    /// round asked about as well, and what was found.
+    pool: Option<(u64, Result<Health>)>,
+}
+
+/// One probe of one connection. It is completed exactly once, by the thread
+/// that leads it. A thread that joined it gets its result, except a thread
+/// that already holds a result for the pool the leader is asking: that one
+/// concludes from what it holds and does not wait for the pool query.
+struct Round {
+    state: Mutex<RoundState>,
+    done: Condvar,
+}
+
+/// How a thread left [`run_round`].
+enum Outcome {
+    /// The result of the round.
+    Finished(Result<Health>),
+    /// The thread joined while the leader was asking the pool and holds a
+    /// result for that pool itself: the answer of the container query and
+    /// that result.
+    Concluded(ContAnswer, Result<Health>),
 }
 
 impl Round {
     fn new() -> Round {
         Round {
-            result: Mutex::new(None),
+            state: Mutex::new(RoundState {
+                phase: Phase::Asking,
+                offered: None,
+                pool: None,
+            }),
             done: Condvar::new(),
-            pool: Mutex::new(None),
-            offered: Mutex::new(None),
         }
     }
 
-    /// Wait until this round has a result, and return a copy of it.
+    fn state(&self) -> std::sync::MutexGuard<'_, RoundState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until this round is finished, and return a copy of its result.
     fn wait(&self) -> Result<Health> {
-        let g = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.state();
         let g = self
             .done
-            .wait_while(g, |r| r.is_none())
+            .wait_while(g, |s| !matches!(s.phase, Phase::Done(_)))
             .unwrap_or_else(|e| e.into_inner());
         drop(g);
         #[cfg(all(test, feature = "mock"))]
         crate::gate::testing::run("ProbeWaiterWoke", 0, &());
-        let g = self.result.lock().unwrap_or_else(|e| e.into_inner());
-        g.clone().expect("a round keeps its result")
+        match &self.state().phase {
+            Phase::Done(r) => r.clone(),
+            _ => unreachable!("a finished round stays finished"),
+        }
+    }
+
+    /// What the round found about the pool, if it asked.
+    fn pool(&self) -> Option<(u64, Result<Health>)> {
+        self.state().pool.clone()
+    }
+}
+
+/// The result of a container probe from the answer of its container query
+/// and what is known about the pool, and whether the container has to be
+/// retired.
+fn conclude(answer: ContAnswer, pool: Result<Health>) -> (Result<Health>, bool) {
+    match (answer, pool) {
+        (ContAnswer::Known, found) => (found, false),
+        (ContAnswer::HandleGone, Err(e)) => (Err(e), false),
+        (ContAnswer::HandleGone, Ok(Health::PoolHandleGone)) => (Ok(Health::PoolHandleGone), false),
+        (ContAnswer::HandleGone, Ok(_)) => (Ok(Health::ContainerHandleGone), true),
     }
 }
 
@@ -376,8 +436,9 @@ impl Drop for ProbeSlot {
 }
 
 /// Completes the round of the thread that leads it when dropped, also on
-/// an unwind: takes the round out of the slot (when it is still there) and
-/// stores the result, `Busy` with all counts 0 when none was set.
+/// an unwind: stores the result (`Busy` with all counts 0 when none was
+/// set), takes the round out of the slot (when it is still there) and wakes
+/// the threads that wait for it. Nothing else finishes a round.
 struct Leading<'a> {
     slot: &'a ProbeSlot,
     round: Arc<Round>,
@@ -386,6 +447,8 @@ struct Leading<'a> {
 
 impl Drop for Leading<'_> {
     fn drop(&mut self) {
+        let result = self.result.take().unwrap_or(Err(Error::busy(0, 0)));
+        self.round.state().phase = Phase::Done(result);
         {
             let mut running = self.slot.running.lock().unwrap_or_else(|e| e.into_inner());
             if running
@@ -395,14 +458,18 @@ impl Drop for Leading<'_> {
                 *running = None;
             }
         }
-        let result = self.result.take().unwrap_or(Err(Error::busy(0, 0)));
-        *self.round.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
         self.round.done.notify_all();
     }
 }
 
-/// Lead a new round of `slot` with `lead`, or join the round that runs and
-/// return its result, with the round; a thread that joins leaves `offer`
+/// Lead a new round of `slot` with `lead`, or join the round that runs.
+/// Returns how the thread left, the round, and whether it led it.
+///
+/// A thread that joins looks at the round once. A finished round gives its
+/// result. While the leader is asking the pool of generation `g`, a thread
+/// whose `offer` is for `g` leaves at once with the answer of the container
+/// query and its own offer. In every other case it waits for the round;
+/// before the leader has decided how to ask the pool it leaves its `offer`
 /// with the round first. No lock is held while `lead` runs. A round led is
 /// counted in `gauges`.
 fn run_round(
@@ -410,7 +477,7 @@ fn run_round(
     gauges: &Gauges,
     offer: Option<(u64, Result<Health>)>,
     lead: impl FnOnce(&Round) -> Result<Health>,
-) -> (Result<Health>, Arc<Round>) {
+) -> (Outcome, Arc<Round>, bool) {
     let (round, leader) = {
         let mut running = slot.running.lock().unwrap_or_else(|e| e.into_inner());
         match running.as_ref() {
@@ -423,13 +490,26 @@ fn run_round(
         }
     };
     if !leader {
-        if let Some(offer) = offer {
-            let mut offered = round.offered.lock().unwrap_or_else(|e| e.into_inner());
-            offered.get_or_insert(offer);
-        }
+        #[cfg(all(test, feature = "mock"))]
+        crate::gate::testing::run("ProbeRoundHeld", 0, &());
+        let early = {
+            let mut state = round.state();
+            match (&state.phase, offer) {
+                (Phase::Done(r), _) => Some(Outcome::Finished(r.clone())),
+                (Phase::PoolPending(g, answer), Some((generation, found))) if *g == generation => {
+                    Some(Outcome::Concluded(*answer, found))
+                }
+                (Phase::Asking, Some(offer)) => {
+                    state.offered.get_or_insert(offer);
+                    None
+                }
+                _ => None,
+            }
+        };
         #[cfg(all(test, feature = "mock"))]
         crate::gate::testing::run("ProbeJoined", 0, &());
-        return (round.wait(), round);
+        let outcome = early.unwrap_or_else(|| Outcome::Finished(round.wait()));
+        return (outcome, round, false);
     }
     gauges.probes.fetch_add(1, Ordering::SeqCst);
     let mut leading = Leading {
@@ -442,7 +522,7 @@ fn run_round(
     let r = lead(&round);
     leading.result = Some(r.clone());
     drop(leading);
-    (r, round)
+    (Outcome::Finished(r), round, true)
 }
 
 /// A connection the registry may probe before it shares a value, upgraded
@@ -745,7 +825,7 @@ impl PoolConn {
     pub(crate) fn probe(this: &Arc<PoolConn>) -> Result<Health> {
         // Before any lock: this may be a fork child.
         this.stamp.check_cold()?;
-        let (result, _) = run_round(&this.slot, &this.gauges, None, |_| {
+        let (outcome, _, _) = run_round(&this.slot, &this.gauges, None, |_| {
             require(this.backend.as_ref(), Group::PoolCont)?;
             let (rc, seq) = {
                 let _pass = this.enter()?;
@@ -771,24 +851,35 @@ impl PoolConn {
                     Ok(Health::Ok)
                 }
                 rc if Error::daos("daos_pool_query", rc).is_no_handle() => {
-                    PoolConn::retire(this);
-                    this.gauges.probes_gone.fetch_add(1, Ordering::SeqCst);
+                    if PoolConn::retire_first(this) {
+                        this.gauges.probes_gone.fetch_add(1, Ordering::SeqCst);
+                    }
                     Ok(Health::PoolHandleGone)
                 }
                 rc => Err(Error::daos_at("daos_pool_query", rc, &this.name)),
             }
         });
-        result
+        match outcome {
+            Outcome::Finished(result) => result,
+            // Nothing is offered to a pool round.
+            Outcome::Concluded(_, found) => found,
+        }
     }
 
     /// Stop sharing this connection: set its own retired flag and remove
     /// the registry entry that points at this very connection. Nothing is
     /// closed. In a process that cannot be shown to own it, nothing is done.
     pub(crate) fn retire(this: &Arc<PoolConn>) {
+        PoolConn::retire_first(this);
+    }
+
+    /// [`PoolConn::retire`]; true when this call set the retired flag.
+    fn retire_first(this: &Arc<PoolConn>) -> bool {
         if this.stamp.check_cold().is_err() {
-            return;
+            return false;
         }
-        if this.native.retire() {
+        let first = this.native.retire();
+        if first {
             Gauges::up(&this.gauges.retired_pools);
         }
         let registry = this.backend.registry();
@@ -796,6 +887,7 @@ impl PoolConn {
         inner
             .pools
             .retain(|_, w| !std::ptr::eq(w.as_ptr(), Arc::as_ptr(this)));
+        first
     }
 
     /// Explicit close: wait up to `timeout` until no operation runs and no
@@ -1334,8 +1426,10 @@ impl ContConn {
     /// [`ContConn::probe`] for a request. A pool that the request has
     /// probed is not asked again: what the request found stands for the
     /// pool query, also for the round of another thread that this one
-    /// joins. What the round found about the pool is kept on the request,
-    /// for the thread that led it and for one that joined it.
+    /// joins, and also when that thread is already asking the pool (this
+    /// one then concludes from what it found and does not wait). What the
+    /// round found about the pool is kept on the request, for the thread
+    /// that led it and for one that waited for it.
     fn probe_for(this: &Arc<ContConn>, req: Option<&Request>) -> Result<Health> {
         // Before any lock: this may be a fork child.
         this.stamp.check_cold()?;
@@ -1343,14 +1437,39 @@ impl ContConn {
             let generation = this.native.parent.as_ref()?.generation;
             q.probed(generation).map(|found| (generation, found))
         });
-        let (result, round) = run_round(&this.slot, &this.gauges, offer, |round| {
+        #[cfg(all(test, feature = "mock"))]
+        if offer.is_some() {
+            crate::gate::testing::run("ProbeOffering", 0, &());
+        }
+        let (outcome, round, led) = run_round(&this.slot, &this.gauges, offer, |round| {
             ContConn::lead_probe(this, req, round)
         });
-        if let Some(req) = req {
-            let pool = round.pool.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some((generation, found)) = pool {
-                req.keep(generation, found);
+        let result = match outcome {
+            Outcome::Finished(result) => {
+                if let (Some(req), Some((generation, found))) = (req, round.pool()) {
+                    req.keep(generation, found);
+                }
+                result
             }
+            Outcome::Concluded(answer, found) => ContConn::settle(this, answer, found),
+        };
+        #[cfg(all(test, feature = "mock"))]
+        if !led {
+            crate::gate::testing::run("ProbeJoinerResult", 0, &result);
+        }
+        #[cfg(not(all(test, feature = "mock")))]
+        let _ = led;
+        result
+    }
+
+    /// The result of a probe of this container from the answer of its
+    /// container query and what is known about the pool. A container whose
+    /// handle is gone while the pool is fine is retired here; the probe
+    /// that set its retired flag is the one that is counted.
+    fn settle(this: &Arc<ContConn>, answer: ContAnswer, pool: Result<Health>) -> Result<Health> {
+        let (result, retire) = conclude(answer, pool);
+        if retire && ContConn::retire_first(this) {
+            this.gauges.probes_gone.fetch_add(1, Ordering::SeqCst);
         }
         result
     }
@@ -1376,19 +1495,32 @@ impl ContConn {
             (rc, seq)
         };
         let pool = || this.made_on.upgrade();
-        let probe_pool = |p: &Arc<PoolConn>| {
+        // What is known about the pool: what the request found, else what a
+        // thread that joined left with the round, else a pool query of this
+        // thread. Whether an offer is there and the note that this thread
+        // asks the pool itself are one step under the lock of the round, so
+        // a thread that joins sees one of the two.
+        let probe_pool = |p: &Arc<PoolConn>, answer: ContAnswer| {
             let generation = p.native.generation;
-            let offered = || {
-                let offered = round.offered.lock().unwrap_or_else(|e| e.into_inner());
-                let found = offered.as_ref().filter(|(g, _)| *g == generation);
-                found.map(|(_, r)| r.clone())
+            let found = match req.and_then(|q| q.probed(generation)) {
+                Some(found) => found,
+                None => {
+                    let offered = {
+                        let mut state = round.state();
+                        let offered = state
+                            .offered
+                            .as_ref()
+                            .filter(|(g, _)| *g == generation)
+                            .map(|(_, r)| r.clone());
+                        if offered.is_none() {
+                            state.phase = Phase::PoolPending(generation, answer);
+                        }
+                        offered
+                    };
+                    offered.unwrap_or_else(|| PoolConn::probe(p))
+                }
             };
-            let found = req
-                .and_then(|q| q.probed(generation))
-                .or_else(offered)
-                .unwrap_or_else(|| PoolConn::probe(p));
-            *round.pool.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((generation, found.clone()));
+            round.state().pool = Some((generation, found.clone()));
             found
         };
         if rc == 0 {
@@ -1398,7 +1530,11 @@ impl ContConn {
                 if let Some(p) = pool() {
                     // Also an error of the pool query: the pool was asked
                     // about and is not known to be healthy.
-                    return probe_pool(&p);
+                    return ContConn::settle(
+                        this,
+                        ContAnswer::Known,
+                        probe_pool(&p, ContAnswer::Known),
+                    );
                 }
             }
             return Ok(Health::Ok);
@@ -1407,16 +1543,11 @@ impl ContConn {
         if !e.is_no_handle() {
             return Err(e);
         }
-        let pool_health = match pool() {
-            Some(p) => probe_pool(&p)?,
-            None => Health::Ok,
+        let found = match pool() {
+            Some(p) => probe_pool(&p, ContAnswer::HandleGone),
+            None => Ok(Health::Ok),
         };
-        if pool_health == Health::PoolHandleGone {
-            return Ok(Health::PoolHandleGone);
-        }
-        ContConn::retire(this);
-        this.gauges.probes_gone.fetch_add(1, Ordering::SeqCst);
-        Ok(Health::ContainerHandleGone)
+        ContConn::settle(this, ContAnswer::HandleGone, found)
     }
 
     /// Stop sharing this connection: set its own retired flag and remove
@@ -1424,10 +1555,16 @@ impl ContConn {
     /// closed; the mounts of it read retired through it. In a process that
     /// cannot be shown to own it, nothing is done.
     pub(crate) fn retire(this: &Arc<ContConn>) {
+        ContConn::retire_first(this);
+    }
+
+    /// [`ContConn::retire`]; true when this call set the retired flag.
+    fn retire_first(this: &Arc<ContConn>) -> bool {
         if this.stamp.check_cold().is_err() {
-            return;
+            return false;
         }
-        if this.native.retire() {
+        let first = this.native.retire();
+        if first {
             Gauges::up(&this.gauges.retired_conts);
         }
         let registry = this.backend.registry();
@@ -1435,6 +1572,7 @@ impl ContConn {
         inner
             .conts
             .retain(|_, w| !std::ptr::eq(w.as_ptr(), Arc::as_ptr(this)));
+        first
     }
 
     /// Record the first native transaction of this connection that was not
@@ -5302,6 +5440,231 @@ mod probe_tests {
             assert!(pool_suspect(&pool) && !cont.is_retired());
             mem.clear_faults();
         }
+    }
+
+    /// A container whose own record and whose pool's record are marked.
+    fn marked(mem: &Arc<MemDfs>) -> (Container, Pool) {
+        let cont = cont_of(mem, "c");
+        let pool = cont.pool().unwrap();
+        mem.fail_next("daos_cont_query", NO_HDL);
+        assert!(is_der(&cont.query(), NO_HDL));
+        mem.fail_next("daos_cont_open2", NO_HDL);
+        assert!(is_der(&pool.open_container("x"), NO_HDL));
+        assert!(suspect(&cont) && pool_suspect(&pool));
+        (cont, pool)
+    }
+
+    /// A thread that opens container `c` by name and stops where it is
+    /// about to hand what it found about the pool to a container probe.
+    /// With `hold` it stops a second time once it has the round it joins.
+    struct Joiner {
+        go: std::sync::mpsc::SyncSender<()>,
+        held: std::sync::mpsc::Receiver<()>,
+        result: std::sync::mpsc::Receiver<Result<Health>>,
+        generation: std::sync::mpsc::Receiver<Option<u64>>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    fn joiner(mem: &Arc<MemDfs>, hold: bool) -> Joiner {
+        let (at_tx, at_rx) = signal();
+        let (go_tx, go_rx) = std::sync::mpsc::sync_channel::<()>(2);
+        let (held_tx, held_rx) = signal();
+        let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+        let (generation_tx, generation_rx) = std::sync::mpsc::sync_channel(1);
+        let m = mem.clone();
+        let thread = std::thread::spawn(move || {
+            let go = std::rc::Rc::new(go_rx);
+            let first = std::rc::Rc::clone(&go);
+            testing::set("ProbeOffering", None, move |_| {
+                at_tx.send(()).unwrap();
+                wait(&first);
+            });
+            if hold {
+                testing::set("ProbeRoundHeld", None, move |_| {
+                    held_tx.send(()).unwrap();
+                    wait(&go);
+                });
+            }
+            testing::set("ProbeJoinerResult", None, move |r| {
+                let r = r.downcast_ref::<Result<Health>>().unwrap();
+                result_tx.send(r.clone()).unwrap();
+            });
+            let opened = Container::open_mock(m.clone(), &ContainerOptions::new("mock", "c"));
+            let _ = generation_tx.send(opened.ok().map(|c| c.generation()));
+        });
+        wait(&at_rx);
+        Joiner {
+            go: go_tx,
+            held: held_rx,
+            result: result_rx,
+            generation: generation_rx,
+            thread,
+        }
+    }
+
+    #[test]
+    fn late_joiner_with_a_pool_result_does_not_wait_for_the_pool_query() {
+        // The container query of the round ends with 0, then with
+        // `DER_NO_HDL`.
+        for rc in [0, NO_HDL] {
+            let mem = backend();
+            let (cont, pool) = marked(&mem);
+            let pq = mem.calls("daos_pool_query");
+            // The joiner's own pool query times out; it keeps that result.
+            mem.fail_next("daos_pool_query", TIMEDOUT);
+            let j = joiner(&mem, false);
+            assert_eq!(mem.calls("daos_pool_query"), pq + 1);
+            if rc != 0 {
+                mem.fail_next("daos_cont_query", rc);
+            }
+            let pause = mem.pause_next("daos_pool_query");
+            let leader = {
+                let c = cont.clone();
+                std::thread::spawn(move || c.probe())
+            };
+            assert!(pause.wait_entered(LIMIT));
+            j.go.send(()).unwrap();
+            // The leader is still inside its pool query.
+            let found = j.result.recv_timeout(LIMIT).expect("the joiner waited");
+            assert!(is_der(&found, TIMEDOUT), "{found:?}");
+            let generation = j.generation.recv_timeout(LIMIT).expect("the joiner waited");
+            assert_eq!(generation, Some(cont.generation()));
+            assert!(!cont.is_retired());
+            assert_eq!(mem.calls("daos_pool_query"), pq + 2);
+            pause.release();
+            let led = leader.join().unwrap();
+            if rc == 0 {
+                assert_eq!(led.unwrap(), Health::Ok);
+                assert!(!cont.is_retired());
+            } else {
+                assert_eq!(led.unwrap(), Health::ContainerHandleGone);
+                assert!(cont.is_retired());
+            }
+            assert!(!pool.is_retired());
+            j.thread.join().unwrap();
+            mem.clear_faults();
+        }
+    }
+
+    #[test]
+    fn late_joiner_that_found_the_pool_healthy_retires_the_container() {
+        let mem = backend();
+        let (cont, pool) = marked(&mem);
+        let before = mem.stats();
+        // The joiner's pool query returns 0.
+        let j = joiner(&mem, false);
+        assert!(!pool_suspect(&pool));
+        mem.fail_next("daos_cont_query", NO_HDL);
+        let pause = mem.pause_next("daos_pool_query");
+        let leader = {
+            let c = cont.clone();
+            std::thread::spawn(move || c.probe())
+        };
+        assert!(pause.wait_entered(LIMIT));
+        j.go.send(()).unwrap();
+        let found = j.result.recv_timeout(LIMIT).expect("the joiner waited");
+        assert_eq!(found.unwrap(), Health::ContainerHandleGone);
+        let generation = j.generation.recv_timeout(LIMIT).expect("the joiner waited");
+        assert!(generation.unwrap() > cont.generation());
+        assert!(cont.is_retired() && !pool.is_retired());
+        pause.release();
+        assert_eq!(leader.join().unwrap().unwrap(), Health::ContainerHandleGone);
+        let after = mem.stats();
+        assert_eq!(after.probes_gone, before.probes_gone + 1);
+        assert_eq!(after.retired.containers, before.retired.containers + 1);
+        assert_eq!(after.retired.pools, before.retired.pools);
+        j.thread.join().unwrap();
+    }
+
+    #[test]
+    fn joiner_that_holds_a_finished_round_takes_its_result() {
+        let mem = backend();
+        let (cont, pool) = marked(&mem);
+        let before = mem.stats();
+        // The joiner's pool query returns 0.
+        let j = joiner(&mem, true);
+        mem.fail_next("daos_cont_query", NO_HDL);
+        let pause = mem.pause_failing("daos_pool_query", NO_HDL);
+        let leader = {
+            let c = cont.clone();
+            std::thread::spawn(move || c.probe())
+        };
+        assert!(pause.wait_entered(LIMIT));
+        j.go.send(()).unwrap();
+        wait(&j.held);
+        pause.release();
+        assert_eq!(leader.join().unwrap().unwrap(), Health::PoolHandleGone);
+        assert!(pool.is_retired());
+        j.go.send(()).unwrap();
+        let found = j.result.recv_timeout(LIMIT).expect("no result");
+        assert_eq!(found.unwrap(), Health::PoolHandleGone);
+        let after = mem.stats();
+        assert_eq!(after.retired.containers, before.retired.containers);
+        assert_eq!(after.retired.pools, before.retired.pools + 1);
+        assert_eq!(after.probes_gone, before.probes_gone + 1);
+        j.thread.join().unwrap();
+    }
+
+    #[test]
+    fn round_is_done_after_an_unwind_in_the_pool_part() {
+        let mem = backend();
+        let (cont, pool) = marked(&mem);
+        let before = mem.stats();
+        let j = joiner(&mem, true);
+        mem.fail_next("daos_cont_query", NO_HDL);
+        let (parked_tx, parked_rx) = signal();
+        let (fall_tx, fall_rx) = signal();
+        let leader = {
+            let c = cont.clone();
+            std::thread::spawn(move || {
+                // The container round, then the pool round inside it.
+                testing::set("ProbeLeading", None, |_| {});
+                testing::set("ProbeLeading", None, move |_| {
+                    parked_tx.send(()).unwrap();
+                    wait(&fall_rx);
+                    panic!("the pool part of the probe unwinds");
+                });
+                c.probe()
+            })
+        };
+        wait(&parked_rx);
+        j.go.send(()).unwrap();
+        wait(&j.held);
+        fall_tx.send(()).unwrap();
+        assert!(leader.join().is_err());
+        j.go.send(()).unwrap();
+        let found = j.result.recv_timeout(LIMIT).expect("no result");
+        match found {
+            Err(Error::Busy {
+                in_flight: 0,
+                transactions: 0,
+                open_connections: 0,
+                async_in_flight: 0,
+            }) => {}
+            other => panic!("{other:?}"),
+        }
+        j.thread.join().unwrap();
+        assert!(!cont.is_retired() && !pool.is_retired());
+        let mid = mem.stats();
+        assert_eq!(mid.retired, before.retired);
+        assert_eq!(mid.probes_gone, before.probes_gone);
+        // The slots are free again: a probe leads a new round.
+        assert_eq!(cont.probe().unwrap(), Health::Ok);
+        assert!(mem.stats().probes > mid.probes);
+    }
+
+    #[test]
+    fn probe_of_a_hand_retired_pool_counts_nothing() {
+        let mem = backend();
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        let pool = dfs.pool_handle().unwrap();
+        let before = mem.stats();
+        pool.retire();
+        mem.evict_pool_handles();
+        assert_eq!(dfs.probe().unwrap(), Health::PoolHandleGone);
+        let after = mem.stats();
+        assert_eq!(after.probes_gone, before.probes_gone);
+        assert_eq!(after.retired.pools, before.retired.pools + 1);
     }
 
     #[test]

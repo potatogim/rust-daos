@@ -172,6 +172,15 @@ minor-version change and are listed here.
   rejects, such as `0` followed by a space, now produces it. The warning texts
   are unchanged.
 
+- A request that joins a container probe of another thread while that
+  thread is already asking the pool, and that holds a result for the same
+  pool itself, concludes from that result and no longer waits for a second
+  pool query.
+- `Stats::probes_gone` counts a connection once, and only when a probe set
+  its retired flag: two threads that conclude the same about one container
+  count one, and a probe of a connection the caller retired before counts
+  none.
+
 ### Unchanged on purpose
 - `is_not_found`, `is_already_exists`, `is_permission_denied`, `is_busy`,
   `is_tx_restart` and `is_no_handle` answer exactly as in 0.1 for every DER

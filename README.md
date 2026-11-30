@@ -711,7 +711,8 @@ includes the disconnect of its pool when it held the pool's last reference.
 `daos::stats()` reads counters without a lock: open handles and mounts,
 retirements, probe rounds, and the helper thread (how long its job runs,
 panics of its closes). The fields are separate atomic reads, not one
-snapshot.
+snapshot. `probes_gone` counts the connections a probe retired: each
+at most once, and none that the caller retired before the probe.
 
 The closes run on one helper thread per backend ("daos-helper"), started at
 the first call. When it cannot be started, the call returns at once with
