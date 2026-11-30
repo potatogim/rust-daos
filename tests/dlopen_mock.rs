@@ -948,6 +948,33 @@ fn structures_cross_the_library_as_c_lays_them_out() {
     assert_eq!(attributes.object_class, ObjectClass::RP_2G1);
     assert_eq!(attributes.consistency, Consistency::Relaxed);
     hinted.close(T).unwrap();
+    // daos_range_t: a list of three ranges that the library reads in place.
+    pool.create_container(&daos::cont::ContainerCreate::new().label("ranges"))
+        .unwrap();
+    let c = pool.open_container("ranges").unwrap();
+    let oid = c
+        .oid_allocator()
+        .next(
+            daos::obj::ObjectType::ArrayByte,
+            ObjectClass::S1,
+            daos::obj::ClassHints::default(),
+        )
+        .unwrap();
+    let a = c
+        .array_open_with_attr(oid, daos::obj::OpenMode::ReadWrite, 1, 64)
+        .unwrap();
+    let list = [
+        daos::array::ArrayRange::new(0, 2),
+        daos::array::ArrayRange::new(10, 3),
+        daos::array::ArrayRange::new(20, 1),
+    ];
+    a.write_ranges(None, &list, b"abcdef").unwrap();
+    let mut back = [0u8; 6];
+    a.read_ranges(None, &list, &mut back).unwrap();
+    assert_eq!(&back, b"abcdef");
+    let mut one = [0u8; 3];
+    a.read_at(None, 10, &mut one).unwrap();
+    assert_eq!(&one, b"cde");
 }
 
 /// The crate tells the library line from two functions and applies its

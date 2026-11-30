@@ -1344,6 +1344,44 @@ fn library_update_fn() -> RawUpdateFn {
     }
 }
 
+/// Array calls with many ranges in one call, with and without empty
+/// entries in the list.
+fn multi_range_array_calls() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let a = c
+        .array_open_with_attr(
+            oid(&c, ObjectType::ArrayByte, ObjectClass::S1),
+            OpenMode::ReadWrite,
+            1,
+            1 << 16,
+        )
+        .unwrap();
+    // 64 ranges of 5 cells, 100 cells apart.
+    let full: Vec<ArrayRange> = (0..64).map(|i| ArrayRange::new(i * 100, 5)).collect();
+    let data = pattern(64 * 5, 7);
+    a.write_ranges(None, &full, &data).unwrap();
+    let mut back = vec![0u8; data.len()];
+    a.read_ranges(None, &full, &mut back).unwrap();
+    assert!(back == data);
+    // The same with every fourth entry empty.
+    let holed: Vec<ArrayRange> = (0..64)
+        .map(|i| ArrayRange::new(10_000 + i * 100, if i % 4 == 3 { 0 } else { 5 }))
+        .collect();
+    let data = pattern(48 * 5, 9);
+    a.write_ranges(None, &holed, &data).unwrap();
+    let mut back = vec![0u8; data.len()];
+    a.read_ranges(None, &holed, &mut back).unwrap();
+    assert!(back == data);
+    let mut first = [0u8; 5];
+    a.read_at(None, 10_000, &mut first).unwrap();
+    assert_eq!(first[..], data[..5]);
+    let mut fifth = [0u8; 5];
+    a.read_at(None, 10_400, &mut fifth).unwrap();
+    assert_eq!(fifth[..], data[15..20]);
+}
+
 /// The library the crate has loaded, opened once more by the name or path
 /// it was loaded from (`RUST_DAOS_LIBDFS` or the default name). The
 /// handle is kept for the life of the process.
@@ -2364,6 +2402,7 @@ fn main() {
             multi_engine_key_query_merge_of_the_library,
         ),
         case("kv_and_arrays", kv_and_arrays),
+        case("multi_range_array_calls", multi_range_array_calls),
         case("transactions", transactions),
         case("threads_and_close", threads_and_close),
         case("container_close_with_dfs_io", container_close_with_dfs_io),

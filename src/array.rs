@@ -117,28 +117,43 @@ impl fmt::Debug for Array {
 }
 
 /// The ranges of one call after the zero-cell rule.
-enum Ranges {
+enum Ranges<'a> {
     /// Nothing requested.
     Empty,
     /// One non-empty range (no allocation).
     One(daos_range_t),
-    /// The list without zero-length entries.
-    Many(Vec<daos_range_t>),
+    /// The caller's list: no entry is empty.
+    Borrowed(&'a [ArrayRange]),
+    /// A copy without the empty entries.
+    Filtered(Vec<daos_range_t>),
 }
 
-impl Ranges {
+impl Ranges<'_> {
     /// `None` when nothing is requested; otherwise `arr_nr` and `arr_rgs`.
     fn iod_parts(&mut self) -> Option<(u64, *mut daos_range_t)> {
         match self {
             Ranges::Empty => None,
             Ranges::One(r) => Some((1, r as *mut daos_range_t)),
-            Ranges::Many(v) => Some((v.len() as u64, v.as_mut_ptr())),
+            // The caller's list is lent as `*mut` without a copy. Two
+            // facts carry that: `ArrayRange` has the layout of
+            // `daos_range_t` (asserted above), and libdaos only reads the
+            // list of an array call (`dc_array.c` of DAOS 2.6.4 to 2.8.1
+            // never writes through `arr_rgs`). A release that changed the
+            // list in place would write into memory lent for reading.
+            Ranges::Borrowed(list) => Some((
+                list.len() as u64,
+                list.as_ptr().cast::<daos_range_t>().cast_mut(),
+            )),
+            Ranges::Filtered(v) => Some((v.len() as u64, v.as_mut_ptr())),
         }
     }
 }
 
-/// Validate the ranges of one call and drop zero-length entries.
-fn effective_ranges(ranges: &[ArrayRange]) -> Result<Ranges> {
+/// Validate the ranges of one call and apply the zero-cell rule: the count
+/// limit, then every entry for overflow, then nothing to do when the list
+/// is empty or every entry is. The caller's list is used as it is when no
+/// entry is empty; it is copied only to drop empty entries.
+fn effective_ranges(ranges: &[ArrayRange]) -> Result<Ranges<'_>> {
     if ranges.len() > sys::DAOS_ARRAY_LIST_IO_LIMIT {
         return Err(Error::InvalidArgument("at most 16384 ranges per call"));
     }
@@ -159,7 +174,8 @@ fn effective_ranges(ranges: &[ArrayRange]) -> Result<Ranges> {
     Ok(match nonempty {
         0 => Ranges::Empty,
         1 => Ranges::One(raw(it.next().expect("counted above"))),
-        _ => Ranges::Many(it.map(raw).collect()),
+        n if n == ranges.len() => Ranges::Borrowed(ranges),
+        _ => Ranges::Filtered(it.map(raw).collect()),
     })
 }
 
@@ -297,9 +313,12 @@ impl Array {
             sg_iovs: &mut iov,
         };
         let inner = &self.inner;
-        // SAFETY: live handle (gate held by `_pass`); iod, ranges, iov and
-        // sgl are locals describing the caller's buffer, alive for the
-        // blocking call; arr_nr > 0; libdaos only reads the buffer; ev NULL.
+        // SAFETY: live handle (gate held by `_pass`); iod, iov and sgl are
+        // locals describing the caller's buffer, alive for the blocking
+        // call; the range list is a local or the caller's own list, which
+        // has the layout of `daos_range_t`, is only read by libdaos and is
+        // borrowed until the call returned; arr_nr > 0; libdaos only reads
+        // the buffer; ev NULL.
         let rc = unsafe {
             inner.cont.backend.daos_array_write(
                 inner.oh,
@@ -447,8 +466,9 @@ impl Array {
             arr_nr_read: 0,
         };
         let inner = &self.inner;
-        // SAFETY: live handle (gate held by `_pass`); iod and ranges are
-        // locals; arr_nr > 0; ev NULL.
+        // SAFETY: live handle (gate held by `_pass`); iod is a local; the
+        // range list as in write_checked (a local, or the caller's list
+        // lent for reading until the call returned); arr_nr > 0; ev NULL.
         let rc = unsafe {
             inner
                 .cont
@@ -646,25 +666,91 @@ mod tests {
             Ranges::One(r) => assert_eq!((r.rg_idx, r.rg_len), (1, 2)),
             _ => panic!("expected one range"),
         }
-        let mut r = effective_ranges(&[
+        let holed = [
             ArrayRange::new(5, 0),
             ArrayRange::new(1, 2),
             ArrayRange::new(9, 0),
             ArrayRange::new(7, 3),
-        ])
-        .unwrap();
+        ];
+        let mut r = effective_ranges(&holed).unwrap();
         match &r {
-            Ranges::Many(v) => assert_eq!(
+            Ranges::Filtered(v) => assert_eq!(
                 v.iter().map(|r| (r.rg_idx, r.rg_len)).collect::<Vec<_>>(),
                 [(1, 2), (7, 3)]
             ),
             _ => panic!("expected two ranges"),
         }
         assert_eq!(r.iod_parts().unwrap().0, 2);
+        // No empty entry: the caller's list itself.
+        let list = [ArrayRange::new(1, 2), ArrayRange::new(7, 3)];
+        let mut r = effective_ranges(&list).unwrap();
+        assert!(matches!(&r, Ranges::Borrowed(b) if std::ptr::eq(b.as_ptr(), list.as_ptr())));
+        let (nr, at) = r.iod_parts().unwrap();
+        assert_eq!(
+            (nr, at.cast_const().cast::<ArrayRange>()),
+            (2, list.as_ptr())
+        );
         assert!(effective_ranges(&[ArrayRange::new(u64::MAX, 2)]).is_err());
+        // The checks come first, also for a list that would be lent.
+        assert!(effective_ranges(&[ArrayRange::new(0, 1), ArrayRange::new(u64::MAX, 2)]).is_err());
         let many = vec![ArrayRange::new(0, 1); sys::DAOS_ARRAY_LIST_IO_LIMIT + 1];
         assert!(effective_ranges(&many).is_err());
         assert_eq!(total_bytes(&[ArrayRange::new(0, 3)], 4).unwrap(), 12);
         assert!(total_bytes(&[ArrayRange::new(0, u64::MAX)], 2).is_err());
+    }
+
+    #[cfg(feature = "mock")]
+    #[test]
+    fn multi_range_calls_pass_the_callers_list() {
+        use crate::cont::{Container, ContainerOptions};
+        use crate::mock::MemDfs;
+        use crate::obj::{ClassHints, ObjectClass, OpenMode};
+        use std::sync::Arc;
+
+        let mem = Arc::new(MemDfs::new());
+        let c = Container::open_mock(mem.clone(), &ContainerOptions::new("pool", "c")).unwrap();
+        let oid = c
+            .oid_allocator()
+            .next(
+                ObjectType::ArrayByte,
+                ObjectClass::S1,
+                ClassHints::default(),
+            )
+            .unwrap();
+        let a = c
+            .array_open_with_attr(oid, OpenMode::ReadWrite, 1, 64)
+            .unwrap();
+        // Three ranges, none empty: the backend sees the list itself.
+        let list = [
+            ArrayRange::new(0, 2),
+            ArrayRange::new(10, 3),
+            ArrayRange::new(20, 1),
+        ];
+        let at = list.as_ptr() as usize;
+        a.write_ranges(None, &list, b"abcdef").unwrap();
+        assert_eq!(mem.last_ranges(), (at, 3));
+        let mut back = [0u8; 6];
+        a.read_ranges(None, &list, &mut back).unwrap();
+        assert_eq!(mem.last_ranges(), (at, 3));
+        assert_eq!(&back, b"abcdef");
+        // With an empty entry the list is copied without it.
+        let holed = [
+            ArrayRange::new(0, 2),
+            ArrayRange::new(5, 0),
+            ArrayRange::new(10, 3),
+        ];
+        let mut back = [0u8; 5];
+        a.read_ranges(None, &holed, &mut back).unwrap();
+        let (seen, count) = mem.last_ranges();
+        assert!(seen != holed.as_ptr() as usize && count == 2);
+        assert_eq!(&back, b"abcde");
+        a.write_ranges(None, &holed, b"ABCDE").unwrap();
+        let (seen, count) = mem.last_ranges();
+        assert!(seen != holed.as_ptr() as usize && count == 2);
+        a.punch(None, &list).unwrap();
+        assert_eq!(mem.last_ranges(), (at, 3));
+        a.punch(None, &holed).unwrap();
+        let (seen, count) = mem.last_ranges();
+        assert!(seen != holed.as_ptr() as usize && count == 2);
     }
 }

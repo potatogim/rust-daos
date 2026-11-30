@@ -536,6 +536,9 @@ pub struct MemDfs {
     /// The flags of every `dfs_mount` call, in order.
     #[cfg(all(test, feature = "mock"))]
     mount_flags: Mutex<Vec<c_int>>,
+    /// The address and the count of the range list of the last array call.
+    #[cfg(all(test, feature = "mock"))]
+    last_ranges: Mutex<(usize, u64)>,
     /// Every `dfs_lookup_rel` call that reached the tree: the name, the
     /// flags, and whether the stat pointer was NULL.
     #[cfg(all(test, feature = "mock"))]
@@ -640,6 +643,8 @@ impl MemDfs {
             #[cfg(all(test, feature = "mock"))]
             mount_flags: Mutex::new(Vec::new()),
             #[cfg(all(test, feature = "mock"))]
+            last_ranges: Mutex::new((0, 0)),
+            #[cfg(all(test, feature = "mock"))]
             rel_lookups: Mutex::new(Vec::new()),
             #[cfg(all(test, feature = "mock"))]
             move_fault: Mutex::new(None),
@@ -675,6 +680,22 @@ impl MemDfs {
             Some(v) => vars.insert(name.to_string(), v.to_vec()),
             None => vars.remove(name),
         };
+    }
+
+    /// The address and the count of the range list of the last array call.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn last_ranges(&self) -> (usize, u64) {
+        *self.last_ranges.lock().unwrap()
+    }
+
+    /// Note the range list of an array call.
+    #[cfg(all(test, feature = "mock"))]
+    fn note_ranges(&self, iod: *mut daos_array_iod_t) {
+        if !iod.is_null() {
+            // SAFETY: the descriptor of the call.
+            let (at, nr) = unsafe { ((*iod).arr_rgs as usize, (*iod).arr_nr) };
+            *self.last_ranges.lock().unwrap() = (at, nr);
+        }
     }
 
     /// The flags of every `dfs_mount` call so far, in order.
@@ -2277,6 +2298,8 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter_tx("daos_array_read", th) {
             return rc;
         }
+        #[cfg(all(test, feature = "mock"))]
+        self.note_ranges(iod);
         // SAFETY: descriptors from the caller.
         unsafe { self.daos.lock().array_io(oh, th, iod, sgl, false) }
     }
@@ -2292,6 +2315,8 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter_tx("daos_array_write", th) {
             return rc;
         }
+        #[cfg(all(test, feature = "mock"))]
+        self.note_ranges(iod);
         // SAFETY: descriptors from the caller.
         unsafe { self.daos.lock().array_io(oh, th, iod, sgl, true) }
     }
@@ -2365,6 +2390,8 @@ unsafe impl Raw for MemDfs {
         if let Some(rc) = self.enter_tx("daos_array_punch", th) {
             return rc;
         }
+        #[cfg(all(test, feature = "mock"))]
+        self.note_ranges(iod);
         // SAFETY: descriptors from the caller.
         unsafe { self.daos.lock().array_punch(oh, th, iod) }
     }

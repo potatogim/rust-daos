@@ -209,6 +209,9 @@ minor-version change and are listed here.
   length seen on the backend are not what a real system returns for
   extents written one by one. In a
   transaction it answers from committed data, as DAOS does.
+- `Array::write_ranges`, `read_ranges` and `punch` hand the caller's range
+  list to the library as it is when no entry is empty, and copy it only to
+  drop empty entries.
 - A request that joins a container probe of another thread while that
   thread is already asking the pool, and that holds a result for the same
   pool itself, concludes from that result and no longer waits for a second
