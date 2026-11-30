@@ -749,6 +749,128 @@ fn last_drop_disconnects_and_releases() {
 }
 
 #[test]
+fn latency_delays_calls() {
+    let (mem, dfs) = mount();
+    let f = dfs.create("/f").unwrap();
+    f.write_all_at(b"0123456789", 0).unwrap();
+    mem.latency("dfs_read", Duration::from_millis(30));
+    let start = std::time::Instant::now();
+    let mut buf = [0u8; 4];
+    for _ in 0..3 {
+        f.read_at(&mut buf, 0).unwrap();
+    }
+    assert!(start.elapsed() >= Duration::from_millis(90));
+    mem.latency("dfs_read", Duration::ZERO);
+}
+
+#[test]
+fn capacity_refuses_writes_that_do_not_fit() {
+    use daos::ErrorClass;
+    let (mem, dfs) = mount();
+    let no_space = |r: Result<(), Error>| {
+        let e = r.unwrap_err();
+        assert_eq!(errno(&e), Some(libc::ENOSPC), "{e}");
+        assert_eq!(e.class(), ErrorClass::NoSpace, "{e}");
+    };
+    mem.capacity(Some(100));
+    let first = dfs.create("/first").unwrap();
+    first.write_all_at(&[1u8; 60], 0).unwrap();
+    // A second file that does not fit stays empty.
+    let second = dfs.create("/second").unwrap();
+    no_space(second.write_all_at(&[2u8; 50], 0));
+    assert_eq!(second.size().unwrap(), 0);
+    // An overwrite inside the size costs nothing; growth beyond the limit
+    // is refused and changes nothing.
+    first.write_all_at(&[3u8; 60], 0).unwrap();
+    no_space(first.set_len(101));
+    assert_eq!(first.size().unwrap(), 60);
+    first.set_len(100).unwrap();
+    first.set_len(60).unwrap();
+    // The bytes of a removed file come back at once, also while a handle
+    // is open on it.
+    dfs.remove_file("/first").unwrap();
+    second.write_all_at(&[2u8; 50], 0).unwrap();
+    drop(first);
+    // One figure for the backend: a mount of another container shows the
+    // same tree and is held to the same limit.
+    let other = Dfs::connect_mock_with(mem.clone(), &ConnectOptions::new("mock", "other")).unwrap();
+    let third = other.create("/third").unwrap();
+    no_space(third.write_all_at(&[4u8; 60], 0));
+    third.write_all_at(&[4u8; 50], 0).unwrap();
+    no_space(third.write_all_at(&[4u8; 1], 50));
+    drop(third);
+    // Destroying that container gives nothing back.
+    other.close(Duration::from_secs(5)).unwrap();
+    drop(other);
+    let pool =
+        daos::Pool::connect_mock(mem.clone(), &daos::pool::PoolOptions::new("mock")).unwrap();
+    pool.destroy_container("other", true).unwrap();
+    no_space(second.write_all_at(&[2u8; 51], 0));
+    second.write_all_at(&[5u8; 50], 0).unwrap();
+    // A limit below what is stored refuses growth and nothing else.
+    mem.capacity(Some(10));
+    second.write_all_at(&[6u8; 50], 0).unwrap();
+    no_space(second.write_all_at(&[6u8; 1], 50));
+    second.set_len(20).unwrap();
+    mem.capacity(None);
+    second.write_all_at(&[7u8; 500], 0).unwrap();
+}
+
+#[test]
+fn byte_counters_of_the_backend() {
+    use daos::cont::ContainerOptions;
+    use daos::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
+    let (mem, dfs) = mount();
+    assert_eq!((mem.bytes_read(), mem.bytes_written()), (0, 0));
+    let f = dfs.create("/f").unwrap();
+    f.write_all_at(&[1u8; 10], 0).unwrap();
+    let mut buf = [0u8; 16];
+    // A read at the end of the file counts what it returned.
+    assert_eq!(f.read_at(&mut buf, 6).unwrap(), 4);
+    assert_eq!((mem.bytes_read(), mem.bytes_written()), (4, 10));
+    let c =
+        daos::Container::open_mock(mem.clone(), &ContainerOptions::new("mock", "objs")).unwrap();
+    let ids = c.oid_allocator();
+    let new = |t| ids.next(t, ObjectClass::S1, ClassHints::default()).unwrap();
+    let a = c.array_create(new(ObjectType::Array), 4, 64).unwrap();
+    a.write_at(None, 0, &[2u8; 12]).unwrap();
+    let mut cells = [0u8; 12];
+    a.read_at(None, 0, &mut cells).unwrap();
+    assert_eq!((mem.bytes_read(), mem.bytes_written()), (16, 22));
+    let o = c
+        .object(new(ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    o.put_single(None, b"d", b"a", &[3u8; 7]).unwrap();
+    o.write_records(None, b"d", b"r", 2, 0, &[4u8; 6]).unwrap();
+    assert_eq!(
+        o.get_single_vec(None, b"d", b"a").unwrap().unwrap().len(),
+        7
+    );
+    let mut recs = [0u8; 6];
+    o.read_records(None, b"d", b"r", 2, 0, &mut recs).unwrap();
+    assert_eq!(mem.bytes_written(), 22 + 13);
+    let kv = c
+        .kv(new(ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    kv.put(None, "k", &[5u8; 9]).unwrap();
+    assert_eq!(kv.get(None, "k").unwrap().unwrap().len(), 9);
+    assert_eq!(mem.bytes_written(), 22 + 13 + 9);
+    // A size probe copies nothing: what was returned, once.
+    assert_eq!(mem.bytes_read(), 16 + 13 + 9);
+    // A fetch that fails at its second akey has copied the first value.
+    let (mut first, mut second) = ([0u8; 7], [0u8; 7]);
+    let r = o
+        .fetch(b"d")
+        .single(b"a", &mut first)
+        .single(b"missing", &mut second)
+        .cond(daos::obj::Cond::AKEY_FETCH)
+        .execute();
+    assert!(matches!(&r, Err(e) if e.is_not_found()), "{r:?}");
+    assert_eq!(first, [3u8; 7]);
+    assert_eq!(mem.bytes_read(), 16 + 13 + 9 + 7);
+}
+
+#[test]
 fn read_only_mount_rejects_writes() {
     let mem = Arc::new(MemDfs::new());
     let rw = Dfs::connect_mock_with(mem.clone(), &ConnectOptions::new("rw", "c")).unwrap();

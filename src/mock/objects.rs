@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_char, c_int, CStr};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::daos::{DaosInner, DER_EXIST, DER_INVAL, DER_NONEXIST, DER_NO_HDL, DER_NO_PERM};
 use crate::sys::{
@@ -111,6 +112,10 @@ pub(super) struct Objects {
     pub(super) handles: HashMap<u64, ObjHandle>,
     pub(super) txs: HashMap<u64, TxHandle>,
     pub(super) epoch: u64,
+    /// Bytes copied into callers' buffers and stored from them by the
+    /// object, key-value and array calls.
+    pub(super) bytes_read: AtomicU64,
+    pub(super) bytes_written: AtomicU64,
     /// Remaining forced KEY2BIG results of list calls, and the size to
     /// report (`None`: the buffer's own capacity, an exact fit).
     pub(super) key2big: (u32, Option<u64>),
@@ -415,6 +420,10 @@ impl DaosInner {
                 _ => return -DER_INVAL,
             }
         }
+        let stored: usize = puts.iter().map(|p| p.2.len()).sum();
+        self.objs
+            .bytes_written
+            .fetch_add(stored as u64, Ordering::Relaxed);
         let o = self.write_view(th, cont, oid);
         let akeys = o.dkeys.entry(d).or_default();
         for (a, recs, data) in puts {
@@ -477,6 +486,11 @@ impl DaosInner {
             return -DER_NONEXIST;
         }
         let mut rc = 0;
+        // Bytes are counted as they are copied: a later key of the same
+        // call can still fail it.
+        let count = |n: usize| {
+            self.objs.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+        };
         for i in 0..nr as usize {
             // SAFETY: nr iods (and sgls when not NULL) from the caller.
             let iod = unsafe { &mut *iods.add(i) };
@@ -499,7 +513,10 @@ impl DaosInner {
                         // SAFETY: sgl i from the caller.
                         let sgl = unsafe { &mut *sgls.add(i) };
                         match unsafe { sgl_capacity(sgl) } {
-                            Ok(cap) if cap >= value.len() => unsafe { sgl_write(sgl, value) },
+                            Ok(cap) if cap >= value.len() => {
+                                count(value.len());
+                                unsafe { sgl_write(sgl, value) }
+                            }
                             Ok(_) => rc = -DER_REC2BIG,
                             Err(e) => return e,
                         }
@@ -530,6 +547,7 @@ impl DaosInner {
                         for k in 0..r.rx_nr {
                             if let Some(rec) = m.get(&(r.rx_idx + k)) {
                                 // Absent records leave the buffer untouched.
+                                count(rec.len());
                                 unsafe { sgl_write_at(sgl, off, rec) };
                             }
                             off += size as usize;
@@ -905,6 +923,9 @@ impl DaosInner {
         if flags & sys::DAOS_COND_KEY_INSERT != 0 && exists {
             return -DER_EXIST;
         }
+        self.objs
+            .bytes_written
+            .fetch_add(v.len() as u64, Ordering::Relaxed);
         let o = self.write_view(th, cont, oid);
         o.dkeys
             .entry(k)
@@ -950,6 +971,9 @@ impl DaosInner {
             }
             std::ptr::copy_nonoverlapping(v.as_ptr(), buf, v.len());
         }
+        self.objs
+            .bytes_read
+            .fetch_add(v.len() as u64, Ordering::Relaxed);
         0
     }
 
@@ -1057,6 +1081,10 @@ impl DaosInner {
                 Ok(h) => h.chunk.max(1),
                 Err(rc) => return rc,
             };
+            let cells: u64 = rgs.iter().map(|r| r.rg_len).sum();
+            self.objs
+                .bytes_written
+                .fetch_add(cells * cell, Ordering::Relaxed);
             let o = self.write_view(th, cont, oid);
             let mut off = 0usize;
             for r in rgs {
@@ -1081,13 +1109,20 @@ impl DaosInner {
             o.size
         };
         let (mut read, mut short) = (0u64, 0u64);
+        let mut copied = 0u64;
         let mut off = 0usize;
         for r in rgs {
             for k in 0..r.rg_len {
                 let idx = r.rg_idx + k;
                 match o.cells.get(&idx) {
-                    Some(c) => unsafe { sgl_write_at(sgl, off, c) },
-                    None if byte && idx < size => unsafe { sgl_write_at(sgl, off, &vec![0u8; cs]) },
+                    Some(c) => {
+                        copied += c.len() as u64;
+                        unsafe { sgl_write_at(sgl, off, c) }
+                    }
+                    None if byte && idx < size => {
+                        copied += cell;
+                        unsafe { sgl_write_at(sgl, off, &vec![0u8; cs]) }
+                    }
                     None => {}
                 }
                 if idx < size {
@@ -1098,6 +1133,7 @@ impl DaosInner {
                 off += cs;
             }
         }
+        self.objs.bytes_read.fetch_add(copied, Ordering::Relaxed);
         if byte {
             iod.arr_nr_read = read;
             iod.arr_nr_short_read = short;

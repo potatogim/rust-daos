@@ -1035,6 +1035,21 @@ transaction, and the size of an array changes at the commit. The size of
 an array ends with its last cell, as libdaos reads it, and `set_size`
 shrinks only the chunks a read lists.
 
+Controls of the backend for such tests, besides fault injection
+(`fail_next`, `fail_nth`) and pauses (`pause_next`):
+
+- `latency(op, delay)`: every later call of the named function sleeps that
+  long.
+- `capacity(Some(bytes))`: a limit on the bytes of file data. It is one
+  figure for the backend, because every mount of a `MemDfs` shows the same
+  tree whatever container it names. A write or a resize that would grow the
+  data beyond it stores nothing and fails with `ENOSPC`. Object, key-value
+  and array data are not counted; inject `DER_NOSPACE` for those calls with
+  `fail_next(op, -1007)`.
+- `bytes_read()` and `bytes_written()`: the bytes the backend copied into
+  and stored from callers' buffers, for file, array, object and key-value
+  calls.
+
 Against a real DAOS system (each case in its own subprocess, working below
 `/daos-crate-test` in the container, removed at the end):
 

@@ -207,3 +207,87 @@ fn find_passes_over_dkeys_without_the_akey() {
         }
     );
 }
+
+#[test]
+fn latency_is_applied_per_function() {
+    use std::time::Duration;
+    let mem = Arc::new(MemDfs::new());
+    let dfs = crate::Dfs::connect_mock(mem.clone()).unwrap();
+    let f = dfs.create("/f").unwrap();
+    f.write_all_at(b"0123456789", 0).unwrap();
+    let delay = Duration::from_millis(30);
+    mem.latency("dfs_read", delay);
+    let mut buf = [0u8; 4];
+    for _ in 0..3 {
+        f.read_at(&mut buf, 0).unwrap();
+    }
+    f.write_all_at(b"x", 0).unwrap();
+    assert_eq!(mem.sleeps(), vec![("dfs_read".to_string(), delay); 3]);
+    mem.latency("dfs_read", Duration::ZERO);
+    f.read_at(&mut buf, 0).unwrap();
+    assert_eq!(mem.sleeps().len(), 3);
+}
+
+#[test]
+fn capacity_usage_matches_the_tree() {
+    use crate::{ConnectOptions, Consistency, Dfs};
+    let mem = Arc::new(MemDfs::new());
+    let options = ConnectOptions::new("mock", "mock").consistency(Consistency::Balanced);
+    let dfs = Dfs::connect_mock_with(mem.clone(), &options).unwrap();
+    // The running count must equal a count made from the tree.
+    let usage = || {
+        let (running, counted) = mem.usage();
+        assert_eq!(running, counted);
+        running
+    };
+    assert_eq!(usage(), 0);
+    let a = dfs.create("/a").unwrap();
+    a.write_all_at(&[1u8; 100], 0).unwrap();
+    assert_eq!(usage(), 100);
+    // An overwrite inside the file, then one that extends it.
+    a.write_all_at(&[2u8; 50], 10).unwrap();
+    assert_eq!(usage(), 100);
+    a.write_all_at(&[3u8; 50], 80).unwrap();
+    assert_eq!(usage(), 130);
+    a.set_len(200).unwrap();
+    assert_eq!(usage(), 200);
+    a.set_len(60).unwrap();
+    assert_eq!(usage(), 60);
+    dfs.write("/b", &[4u8; 40]).unwrap();
+    assert_eq!(usage(), 100);
+    // A move over a file gives the bytes of the replaced one back.
+    dfs.rename("/b", "/a").unwrap();
+    assert_eq!(usage(), 40);
+    // Removal with a handle still open: the bytes come back at once.
+    let b = dfs.open("/a").unwrap();
+    dfs.remove_file("/a").unwrap();
+    assert_eq!(usage(), 0);
+    drop(a);
+    // What is written through the handle afterwards is counted, until the
+    // last handle is closed.
+    let w = dfs
+        .open_with("/c", crate::OpenOptions::new().write(true).create(true))
+        .unwrap();
+    w.write_all_at(&[5u8; 30], 0).unwrap();
+    dfs.remove_file("/c").unwrap();
+    assert_eq!(usage(), 0);
+    w.write_all_at(&[6u8; 25], 0).unwrap();
+    assert_eq!(usage(), 25);
+    drop(w);
+    drop(b);
+    assert_eq!(usage(), 0);
+    // A move that fails after its destination was emptied is undone, and
+    // the count with it.
+    dfs.write("/src", &[7u8; 10]).unwrap();
+    dfs.write("/dst", &[8u8; 70]).unwrap();
+    assert_eq!(usage(), 80);
+    mem.fail_move_after("remove");
+    assert!(dfs.rename("/src", "/dst").is_err());
+    assert_eq!(usage(), 80);
+    assert_eq!(dfs.read("/dst").unwrap(), [8u8; 70]);
+    mem.fail_move_after("insert");
+    assert!(dfs.rename("/src", "/dst").is_err());
+    assert_eq!(usage(), 80);
+    dfs.rename("/src", "/dst").unwrap();
+    assert_eq!(usage(), 10);
+}

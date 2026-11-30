@@ -50,7 +50,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -252,6 +252,11 @@ const MAX_LINK_DEPTH: u32 = 40;
 struct State {
     nodes: HashMap<u64, Node>,
     next_oid: u64,
+    /// Bytes of file data in the tree: the sum of the lengths of the data
+    /// of all objects, kept up where a length changes.
+    used: u64,
+    /// The most bytes of file data the tree may hold ([`MemDfs::capacity`]).
+    limit: Option<u64>,
 }
 
 /// What a lookup ends on: the object, and the directory and name it was
@@ -337,6 +342,8 @@ impl State {
         let Some(n) = self.nodes.get_mut(&oid) else {
             return;
         };
+        // The bytes come back now, also while handles are open on it.
+        self.used -= n.data.len() as u64;
         n.data = Vec::new();
         emptied.push(oid);
         let below: Vec<u64> = std::mem::take(&mut n.children).into_values().collect();
@@ -344,6 +351,19 @@ impl State {
             self.count_name(Some(c), -1);
             self.punch(c, emptied);
         }
+    }
+
+    /// Whether the data of an object may go from `old` to `new` bytes:
+    /// growth must fit under the limit. A change that does not grow always
+    /// may.
+    fn fits(&self, old: usize, new: usize) -> bool {
+        let grow = new.saturating_sub(old) as u64;
+        grow == 0 || self.limit.map_or(true, |l| self.used + grow <= l)
+    }
+
+    /// The data of an object went from `old` to `new` bytes.
+    fn resized(&mut self, old: usize, new: usize) {
+        self.used = self.used - old as u64 + new as u64;
     }
 
     /// True when a directory entry names object `oid`.
@@ -501,6 +521,14 @@ pub struct MemDfs {
     dfs_ready: AtomicBool,
     init_lock: Mutex<()>,
     calls: Mutex<HashMap<String, u64>>,
+    /// Delay of every call of a function ([`MemDfs::latency`]).
+    latency: Mutex<HashMap<String, Duration>>,
+    /// The sleeps made for `latency`: function and duration.
+    #[cfg(all(test, feature = "mock"))]
+    sleeps: Mutex<Vec<(String, Duration)>>,
+    /// Bytes of file data copied to and taken from callers' buffers.
+    bytes_read: AtomicU64,
+    bytes_written: AtomicU64,
     faults: Mutex<Vec<Fault>>,
     pauses: Mutex<HashMap<String, PauseCell>>,
     objects: AtomicUsize,
@@ -612,11 +640,18 @@ impl MemDfs {
             state: Mutex::new(State {
                 nodes,
                 next_oid: ROOT + 1,
+                used: 0,
+                limit: None,
             }),
             daos_ready: AtomicBool::new(false),
             dfs_ready: AtomicBool::new(false),
             init_lock: Mutex::new(()),
             calls: Mutex::new(HashMap::new()),
+            latency: Mutex::new(HashMap::new()),
+            #[cfg(all(test, feature = "mock"))]
+            sleeps: Mutex::new(Vec::new()),
+            bytes_read: AtomicU64::new(0),
+            bytes_written: AtomicU64::new(0),
             faults: Mutex::new(Vec::new()),
             pauses: Mutex::new(HashMap::new()),
             objects: AtomicUsize::new(0),
@@ -904,6 +939,71 @@ impl MemDfs {
         self.calls.lock().unwrap().get(op).copied().unwrap_or(0)
     }
 
+    /// Make every later call of `op` sleep for `delay` (real time), after
+    /// the call was counted and before a pause or an injected result is
+    /// looked at. `Duration::ZERO` removes the delay. `op` is the exported
+    /// C name, as for [`MemDfs::fail_next`].
+    pub fn latency(&self, op: &str, delay: Duration) {
+        let mut latency = self.latency.lock().unwrap();
+        if delay.is_zero() {
+            latency.remove(op);
+        } else {
+            latency.insert(op.to_string(), delay);
+        }
+    }
+
+    /// Limit the bytes of file data this backend holds; `None` removes the
+    /// limit.
+    ///
+    /// The limit is one figure for the backend: every mount of it shows
+    /// the same tree, whatever container it names. A `dfs_write` or a
+    /// `dfs_punch` that would grow the data beyond the limit stores
+    /// nothing and returns `ENOSPC`. Overwrites inside the current size
+    /// cost nothing, and a limit below what is stored refuses every growth
+    /// and nothing else. The bytes of a file come back when its name is
+    /// removed or replaced, also while handles are open on it; destroying
+    /// a container gives nothing back.
+    ///
+    /// Object, key-value and array data are not counted. For `DER_NOSPACE`
+    /// from those calls use [`MemDfs::fail_next`] with `-1007`.
+    pub fn capacity(&self, bytes: Option<u64>) {
+        self.state.lock().unwrap().limit = bytes;
+    }
+
+    /// Bytes this backend copied into callers' buffers so far: by
+    /// `dfs_read`, `daos_array_read`, `daos_obj_fetch` and `daos_kv_get`.
+    /// Counted when copied, also for a call that fails afterwards.
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read.load(Ordering::Relaxed)
+            + self.daos.lock().objs.bytes_read.load(Ordering::Relaxed)
+    }
+
+    /// Bytes this backend stored from callers' buffers so far: by
+    /// `dfs_write`, `daos_array_write`, `daos_obj_update` and
+    /// `daos_kv_put`. Counted when stored, also for a call that fails
+    /// afterwards.
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written.load(Ordering::Relaxed)
+            + self.daos.lock().objs.bytes_written.load(Ordering::Relaxed)
+    }
+
+    /// The running count of file data bytes, and the same figure counted
+    /// again from the tree.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn usage(&self) -> (u64, u64) {
+        let st = self.state.lock().unwrap();
+        (
+            st.used,
+            st.nodes.values().map(|n| n.data.len() as u64).sum(),
+        )
+    }
+
+    /// The sleeps made for [`MemDfs::latency`] so far.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn sleeps(&self) -> Vec<(String, Duration)> {
+        self.sleeps.lock().unwrap().clone()
+    }
+
     /// Make the next call of `op` return `rc` (an errno for `dfs_*`, a
     /// negative DER code for `daos_*`). `op` is the exported C name, for
     /// example `"daos_pool_connect2"` or `"dfs_mount"`.
@@ -1131,6 +1231,12 @@ impl MemDfs {
             .unwrap()
             .entry(op.to_string())
             .or_insert(0) += 1;
+        let delay = self.latency.lock().unwrap().get(op).copied();
+        if let Some(delay) = delay {
+            #[cfg(all(test, feature = "mock"))]
+            self.sleeps.lock().unwrap().push((op.to_string(), delay));
+            std::thread::sleep(delay);
+        }
         let pause = self.pauses.lock().unwrap().remove(op);
         #[cfg(all(test, feature = "mock"))]
         let pause = pause.or_else(|| {
@@ -1282,6 +1388,8 @@ impl MemDfs {
                 continue;
             }
             if let Some(node) = st.nodes.remove(&oid) {
+                // What was written through a handle after the name went.
+                st.used -= node.data.len() as u64;
                 for c in node.children.into_values() {
                     st.count_name(Some(c), -1);
                     candidates.push(c);
@@ -2681,7 +2789,9 @@ unsafe impl Raw for MemDfs {
                         if ro {
                             return libc::EPERM;
                         }
+                        let old = e.data.len();
                         e.data.clear();
+                        st.resized(old, 0);
                     }
                     oid
                 }
@@ -2782,6 +2892,7 @@ unsafe impl Raw for MemDfs {
             pos += n;
             total += n as u64;
         }
+        self.bytes_read.fetch_add(total, Ordering::Relaxed);
         // SAFETY: out-pointer from the caller.
         unsafe { *read_size = total };
         0
@@ -2812,32 +2923,49 @@ unsafe impl Raw for MemDfs {
         if o.flags & libc::O_ACCMODE == libc::O_RDONLY {
             return libc::EPERM;
         }
+        let oid = o.oid;
         // SAFETY: sgl from the caller describes sg_nr iovs.
         let sgl = unsafe { &*sgl };
-        let mut pos = match usize::try_from(off) {
+        let start = match usize::try_from(off) {
             Ok(p) if p <= MAX_FILE_SIZE => p,
             _ => return libc::EFBIG,
         };
+        // The whole request is checked before a byte is stored.
+        let mut end = start;
         for i in 0..sgl.sg_nr as usize {
             // SAFETY: i < sg_nr.
             let iov = unsafe { &*sgl.sg_iovs.add(i) };
             if iov.iov_len > iov.iov_buf_len {
                 return libc::EINVAL;
             }
-            // SAFETY: iov_buf has iov_len readable bytes.
-            let src = unsafe { std::slice::from_raw_parts(iov.iov_buf as *const u8, iov.iov_len) };
-            let end = match pos.checked_add(src.len()) {
+            end = match end.checked_add(iov.iov_len) {
                 Some(end) if end <= MAX_FILE_SIZE => end,
                 _ => return libc::EFBIG,
             };
-            if e.data.len() < end {
-                e.data.resize(end, 0);
-            }
-            e.data[pos..end].copy_from_slice(src);
-            pos += src.len();
         }
-        e.mtime = now_secs();
-        0
+        let old = e.data.len();
+        let new = old.max(end);
+        let mut pos = start;
+        if st.fits(old, new) {
+            let e = st.nodes.get_mut(&oid).expect("looked up above");
+            e.data.resize(new, 0);
+            for i in 0..sgl.sg_nr as usize {
+                // SAFETY: i < sg_nr; iov_buf has iov_len readable bytes.
+                let src = unsafe {
+                    let iov = &*sgl.sg_iovs.add(i);
+                    std::slice::from_raw_parts(iov.iov_buf as *const u8, iov.iov_len)
+                };
+                e.data[pos..pos + src.len()].copy_from_slice(src);
+                pos += src.len();
+            }
+            e.mtime = now_secs();
+            st.resized(old, new);
+            self.bytes_written
+                .fetch_add((pos - start) as u64, Ordering::Relaxed);
+            0
+        } else {
+            libc::ENOSPC
+        }
     }
 
     unsafe fn dfs_get_size(&self, dfs: *mut dfs_t, obj: *mut dfs_obj_t, size: *mut u64) -> c_int {
@@ -3280,10 +3408,11 @@ unsafe impl Raw for MemDfs {
             // no check for a move of an entry onto itself, and none that a
             // directory stays outside itself. With DTX a failure undoes
             // the steps before it; without, they stay.
-            let before = use_dtx.then(|| st.nodes.clone());
+            let before = use_dtx.then(|| (st.nodes.clone(), st.used));
             let failed = |st: &mut State| {
-                if let Some(nodes) = &before {
+                if let Some((nodes, used)) = &before {
                     st.nodes = nodes.clone();
+                    st.used = *used;
                 }
                 libc::EIO
             };
@@ -3569,27 +3698,40 @@ unsafe impl Raw for MemDfs {
             if len == 0 && start < size {
                 return libc::EIO;
             }
+            let oid = o.oid;
             // The three cases of libdfs, with a correct truncation.
-            if len == sys::DFS_MAX_FSIZE {
+            let new = if len == sys::DFS_MAX_FSIZE {
                 // To the end of the file: the size becomes the offset.
                 if start > MAX_FILE_SIZE {
                     return libc::EFBIG;
                 }
-                e.data.resize(start, 0);
+                start
             } else if size <= start {
                 // Nothing behind the end.
+                size
             } else {
                 match offset
                     .checked_add(len)
                     .and_then(|hi| usize::try_from(hi).ok())
                 {
                     // A hole inside the file.
-                    Some(hi) if hi < size => e.data[start..hi].fill(0),
+                    Some(hi) if hi < size => {
+                        e.data[start..hi].fill(0);
+                        size
+                    }
                     // The range covers the end: truncate to the offset.
-                    _ => e.data.truncate(start),
+                    _ => start,
                 }
+            };
+            // A file that grows must fit; nothing is changed when it does
+            // not.
+            if !st.fits(size, new) {
+                return libc::ENOSPC;
             }
+            let e = st.nodes.get_mut(&oid).expect("looked up above");
+            e.data.resize(new, 0);
             e.mtime = now_secs();
+            st.resized(size, new);
             0
         };
         Some(run())
