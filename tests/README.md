@@ -245,17 +245,30 @@ RUST_DAOS_MANUAL=1 DAOS_POOL=<pool> DAOS_CONT=<cont> \
     cargo test --test real_daos -- manual_evicted_pool_handles --exact
 ```
 
-`manual_evicted_pool_handles` needs `dmg` (`RUST_DAOS_DMG`, default `dmg`).
-The runner queries `DAOS_POOL` first, then creates a pool of 1 GB with
-`dmg pool create`, stops when the new UUID is that of `DAOS_POOL`, gives the
-new UUID to the case in `RUST_DAOS_MANUAL_POOL`, and destroys that UUID
-after the case ended, failed or was killed at its time limit; it prints the
-result of the destroy. No other pool is evicted or destroyed. The case keeps
-a pool view, a container view, a DFS mount and a key-value object of the new
-pool, runs `dmg pool evict` on it, and checks and prints: an object call
-fails with `DER_NO_HDL`, `probe()` reports `PoolHandleGone`, a new connect
-works; then, children first, the results of the first explicit
-`Container::close` and `Pool::close` on the kept views.
+`manual_evicted_pool_handles` needs a DAOS system of its own, on which a
+temporary pool can be created, its handles evicted and the pool destroyed.
+It is never run against a system that others use. It needs `dmg`
+(`RUST_DAOS_DMG`, default `dmg`). The runner queries `DAOS_POOL` first, then
+creates a pool with `dmg pool create`, stops when the new UUID is that of
+`DAOS_POOL`, gives the new UUID to the case in `RUST_DAOS_MANUAL_POOL`, and
+destroys that UUID after the case ended, failed or was killed at its time
+limit. A pool that cannot be destroyed fails the case. No other pool is
+evicted or destroyed.
+
+The size arguments of the create come from `RUST_DAOS_MANUAL_POOL_ARGS`
+(split at white space; default `--size=1G`). DAOS 2.8 refuses a pool whose
+data tier is smaller than 1 GiB per target, so a system with a data tier
+needs explicit sizes there, for example
+`RUST_DAOS_MANUAL_POOL_ARGS="--scm-size=200M --nvme-size=2G"`.
+
+The case keeps a pool view, a container view, a DFS mount and a key-value
+object of the new pool, runs `dmg pool evict` on it, and checks: an object
+call fails with `DER_NO_HDL`; `probe()` reports `PoolHandleGone` and the
+three views read retired; a new connect has a higher generation, answers a
+query and reads the file written before the eviction; children first, the
+first explicit `Container::close` and `Pool::close` on the kept views
+succeed; one pool was counted as retired and nothing is counted as open at
+the end. The probe counters and the open counts in between are printed.
 
 The `enumeration` case inserts 2,000 keys per class on 8 threads sharing one
 object and times each listing pass; `RUST_DAOS_ENUM_KEYS=20000` gives the

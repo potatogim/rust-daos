@@ -229,6 +229,10 @@ minor-version change and are listed here.
 ### Tests
 - The JavaScript actions of the workflows run on Node 24, and all actions
   are pinned by commit.
+- `manual_evicted_pool_handles` takes the size arguments of its pool from
+  `RUST_DAOS_MANUAL_POOL_ARGS`, checks the retired and open counts and that
+  a file written before the eviction is read through the new connection,
+  and fails when its pool cannot be destroyed.
 - `balanced_container_mounts` puts the UUID that `daos container create`
   printed under its cleanup before it checks the exit status, so a create
   that reports success and then fails leaves no container behind;

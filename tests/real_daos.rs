@@ -693,14 +693,15 @@ fn shutdown_is_terminal_on_real_daos() {
 }
 
 /// Run by hand only (see tests/README.md): the runner makes a pool with
-/// `dmg` and destroys it afterwards; this case evicts its handles and
-/// prints what the crate and DAOS answer.
+/// `dmg` and destroys it afterwards; this case evicts its handles, checks
+/// what the crate answers and what it counts, and prints the rest.
 fn manual_evicted_pool_handles() {
     use daos::cont::{ContainerCreate, Layout};
     use daos::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
     let uuid = std::env::var("RUST_DAOS_MANUAL_POOL").expect("RUST_DAOS_MANUAL_POOL");
     // SAFETY: called first in a single-threaded test subprocess.
     unsafe { daos::init(&InitOptions::default()) }.expect("daos::init");
+    let retired_before = daos::stats().retired.pools;
     let pool = daos::Pool::connect(&uuid).expect("pool connect");
     pool.create_container(&ContainerCreate::new().label("manual").layout(Layout::Posix))
         .expect("container create");
@@ -733,7 +734,13 @@ fn manual_evicted_pool_handles() {
     );
     assert!(fresh.generation() > cont.generation());
     fresh.query().expect("query on the new connection");
+    // What was written before the eviction is read through the new one.
+    let again = fresh.mount_dfs().expect("mount on the new connection");
+    assert_eq!(again.read("/m").unwrap(), b"1");
+    again.close(T).expect("close of the new mount");
+    drop(again);
     fresh.close(T).expect("close of the new connection");
+    drop(fresh);
     // Children first.
     println!("object close: {:?}", kv.close());
     drop(dfs);
@@ -745,6 +752,16 @@ fn manual_evicted_pool_handles() {
     println!("first Pool::close: {rp:?}");
     println!("open after Pool::close: {:?}", daos::stats().open);
     assert!(rc.is_ok() && rp.is_ok(), "{rc:?} {rp:?}");
+    drop((cont, pool));
+    let s = daos::stats();
+    println!("probes {} gone {}", s.probes, s.probes_gone);
+    assert_eq!(s.retired.pools, retired_before + 1, "{:?}", s.retired);
+    assert_eq!(
+        (s.open.pools, s.open.containers, s.open.mounts),
+        (0, 0, 0),
+        "{:?}",
+        s.open
+    );
 }
 
 /// On real DAOS, a last close must not re-initialise the library: thread A does I/O and stays alive parked on a

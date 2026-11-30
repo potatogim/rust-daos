@@ -195,9 +195,22 @@ pub fn run_main(cases: &[Case], prepare: impl FnOnce() -> Vec<(String, String)>)
         let t0 = Instant::now();
         let (status, out, err) = run_with_timeout(cmd, timeout);
         let secs = t0.elapsed().as_secs_f64();
+        // A manual case whose pool could not be destroyed has failed,
+        // whatever the case itself returned.
+        let mut status = status;
+        let mut err = err;
         if let Some(p) = manual {
             let uuid = p.uuid.clone();
-            println!("manual pool {uuid}: {}", p.destroy());
+            match p.destroy() {
+                Ok(()) => println!("manual pool {uuid}: destroyed"),
+                Err(e) => {
+                    println!("manual pool {uuid}: destroy failed: {e}");
+                    err.push_str(&format!("\nmanual pool {uuid} was not destroyed: {e}\n"));
+                    if matches!(status, Some(0) | Some(SKIP)) {
+                        status = None;
+                    }
+                }
+            }
         }
         match status {
             Some(0) => {
@@ -301,7 +314,14 @@ impl ManualPool {
         let kept = json_uuid(&dmg_json(&["pool", "query", &keep])?)
             .ok_or_else(|| format!("no UUID in the reply for {keep}"))?;
         let label = format!("rust-daos-manual-{}", std::process::id());
-        let reply = dmg_json(&["pool", "create", "--size=1G", &label])?;
+        // The size arguments; a DAOS release or a small system may need
+        // other ones than the default.
+        let sizes =
+            std::env::var("RUST_DAOS_MANUAL_POOL_ARGS").unwrap_or_else(|_| "--size=1G".into());
+        let mut args = vec!["pool", "create"];
+        args.extend(sizes.split_whitespace());
+        args.push(&label);
+        let reply = dmg_json(&args)?;
         let uuid = json_uuid(&reply).ok_or_else(|| format!("no UUID in the reply: {reply}"))?;
         if uuid.eq_ignore_ascii_case(&kept) {
             return Err(format!("the created pool {uuid} is {keep}; stopped"));
@@ -309,12 +329,9 @@ impl ManualPool {
         Ok(ManualPool { uuid })
     }
 
-    /// Destroy the created pool by UUID; the result as text.
-    fn destroy(self) -> String {
-        match dmg_json(&["pool", "destroy", "--force", "--recursive", &self.uuid]) {
-            Ok(_) => "destroyed".to_string(),
-            Err(e) => format!("destroy failed: {e}"),
-        }
+    /// Destroy the created pool by UUID.
+    fn destroy(self) -> Result<(), String> {
+        dmg_json(&["pool", "destroy", "--force", "--recursive", &self.uuid]).map(|_| ())
     }
 }
 
