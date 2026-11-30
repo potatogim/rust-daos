@@ -2517,6 +2517,148 @@ fn transactions_of_destroy_and_record_akeys(c: &Container) {
     assert_eq!(&buf, b"y");
 }
 
+/// A read or a write that fails after part of the data, through the
+/// library.
+fn partial_transfer_through_the_library() {
+    const DER_IO: i32 = -2001;
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    // File write: the leading bytes are stored.
+    let f = dfs.create("/f").unwrap();
+    f.write_all_at(b"AAAAAAAA", 0).unwrap();
+    ctl.partial_next("dfs_write", 3, libc::EIO);
+    let e = f.write_all_at(b"BBBBBB", 0).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+    assert_eq!(dfs.read("/f").unwrap(), b"BBBAAAAA");
+    // File read: only what a read would have put into the leading part.
+    let mut dst = [0xEEu8; 8];
+    ctl.partial_next("dfs_read", 3, libc::EIO);
+    let e = f.read_at(&mut dst, 0).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+    assert_eq!(&dst, b"BBB\xEE\xEE\xEE\xEE\xEE");
+    // One byte is left behind the offset.
+    let mut dst = [0xEEu8; 8];
+    ctl.partial_next("dfs_read", 3, libc::EIO);
+    assert!(f.read_at(&mut dst, 7).is_err());
+    assert_eq!(&dst, b"A\xEE\xEE\xEE\xEE\xEE\xEE\xEE");
+    // One shot.
+    assert_eq!(f.read_at(&mut dst, 0).unwrap(), 8);
+    assert_eq!(&dst, b"BBBAAAAA");
+
+    let pool = Pool::connect("pool").unwrap();
+    pool.create_container(&ContainerCreate::new().label("arr"))
+        .unwrap();
+    let c = pool.open_container("arr").unwrap();
+    // Cells of four bytes: two cells asked for, three bytes arrive.
+    let a = c
+        .array_create(new_oid(&c, ObjectType::Array), 4, 64)
+        .unwrap();
+    ctl.partial_next("daos_array_write", 3, DER_IO);
+    let e = a.write_at(None, 0, b"abcdefgh").unwrap_err();
+    assert!(
+        matches!(&e, Error::Daos { op: "daos_array_write", code, .. } if code.value() == -DER_IO),
+        "{e}"
+    );
+    assert_eq!(a.size(None).unwrap(), 1);
+    let mut cell = [0xEEu8; 4];
+    a.read_at(None, 0, &mut cell).unwrap();
+    assert_eq!(&cell, b"abc\0");
+    // On a cell that exists the other bytes stay.
+    a.write_at(None, 0, b"wxyz").unwrap();
+    ctl.partial_next("daos_array_write", 3, DER_IO);
+    assert!(a.write_at(None, 0, b"abcdefgh").is_err());
+    assert_eq!(a.size(None).unwrap(), 1);
+    a.read_at(None, 0, &mut cell).unwrap();
+    assert_eq!(&cell, b"abcz");
+    // Array read through the public call.
+    let b = c
+        .array_create(new_oid(&c, ObjectType::Array), 1, 64)
+        .unwrap();
+    b.write_at(None, 0, b"abcdefgh").unwrap();
+    let mut dst = [0xEEu8; 8];
+    ctl.partial_next("daos_array_read", 3, DER_IO);
+    assert!(b.read_at(None, 0, &mut dst).is_err());
+    assert_eq!(&dst, b"abc\xEE\xEE\xEE\xEE\xEE");
+    // And directly: the counters of the request are not written.
+    let mut dst = [0xEEu8; 8];
+    ctl.partial_next("daos_array_read", 3, DER_IO);
+    let (rc, read, short) = ctl.raw_array_read(b.as_raw(), 0, 8, &mut dst);
+    assert_eq!((rc, read, short), (DER_IO, RAW_MARK, RAW_MARK));
+    assert_eq!(&dst, b"abc\xEE\xEE\xEE\xEE\xEE");
+    let (rc, read, short) = ctl.raw_array_read(b.as_raw(), 0, 8, &mut dst);
+    assert_eq!(rc, 0);
+    assert!(read != RAW_MARK && short != RAW_MARK);
+    assert_eq!(&dst, b"abcdefgh");
+    // One pending failure per function: a second one replaces the first,
+    // also after another function's failure was taken.
+    ctl.partial_next("daos_array_read", 1, DER_IO);
+    ctl.partial_next("daos_array_write", 1, DER_IO);
+    assert!(b.read_at(None, 0, &mut dst).is_err());
+    ctl.partial_next("daos_array_write", 2, DER_IO);
+    assert!(b.write_at(None, 0, b"ABCDEFGH").is_err());
+    b.write_at(None, 0, b"ABCDEFGH").unwrap();
+    b.read_at(None, 0, &mut dst).unwrap();
+    assert_eq!(&dst, b"ABCDEFGH");
+    // Nothing arrives: the file stays as it was.
+    let g = dfs.create("/g").unwrap();
+    ctl.partial_next("dfs_write", 0, libc::EIO);
+    let e = g.write_all_at(b"BB", 8).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+    assert_eq!(g.size().unwrap(), 0);
+    // An array opened again with another cell size: refused before a byte
+    // is moved.
+    let id = new_oid(&c, ObjectType::ArrayAttr);
+    let n = c
+        .array_open_with_attr(id, OpenMode::ReadWrite, 1, 64)
+        .unwrap();
+    n.write_at(None, 0, b"abcd").unwrap();
+    let wide = c
+        .array_open_with_attr(id, OpenMode::ReadWrite, 4, 64)
+        .unwrap();
+    let r = wide.write_at(None, 0, b"wxyz");
+    assert!(
+        matches!(
+            &r,
+            Err(Error::Daos {
+                op: "daos_array_write",
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+    let mut four = [0xEEu8; 4];
+    let r = wide.read_at(None, 0, &mut four);
+    assert!(
+        matches!(
+            &r,
+            Err(Error::Daos {
+                op: "daos_array_read",
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+    assert_eq!(four, [0xEE; 4]);
+    n.read_at(None, 0, &mut four).unwrap();
+    assert_eq!(&four, b"abcd");
+    // DER_TX_RESTART after part of the data: the transaction can be
+    // restarted, and the restart drops what it wrote before.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    n.write_at(Some(&tx), 8, b"wxyz").unwrap();
+    ctl.partial_next("daos_array_read", 0, -2025);
+    let e = n.read_at(Some(&tx), 0, &mut four).unwrap_err();
+    assert!(e.is_tx_restart(), "{e}");
+    tx.restart().unwrap();
+    ctl.partial_next("daos_array_write", 1, -2025);
+    let e = n.write_at(Some(&tx), 4, b"efgh").unwrap_err();
+    assert!(e.is_tx_restart(), "{e}");
+    tx.restart().unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(n.size(None).unwrap(), 4);
+}
+
 fn libdaos_lazy_missing_group() {
     init_mock(MockVariant::NoKv);
     let c = Container::open("pool", "c").unwrap();
@@ -2850,6 +2992,10 @@ fn main() {
         case(
             "array_of_16_kib_through_the_library",
             array_of_16_kib_through_the_library,
+        ),
+        case(
+            "partial_transfer_through_the_library",
+            partial_transfer_through_the_library,
         ),
         case(
             "nothing_found_through_the_library",

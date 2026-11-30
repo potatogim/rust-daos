@@ -526,6 +526,9 @@ pub struct MemDfs {
     /// The sleeps made for `latency`: function and duration.
     #[cfg(all(test, feature = "mock"))]
     sleeps: Mutex<Vec<(String, Duration)>>,
+    /// Pending partial failures of `dfs_read` and `dfs_write`: the bytes to
+    /// handle and the result ([`MemDfs::fail_after_partial`]).
+    partial: Mutex<HashMap<String, (u64, c_int)>>,
     /// Bytes of file data copied to and taken from callers' buffers.
     bytes_read: AtomicU64,
     bytes_written: AtomicU64,
@@ -648,6 +651,7 @@ impl MemDfs {
             init_lock: Mutex::new(()),
             calls: Mutex::new(HashMap::new()),
             latency: Mutex::new(HashMap::new()),
+            partial: Mutex::new(HashMap::new()),
             #[cfg(all(test, feature = "mock"))]
             sleeps: Mutex::new(Vec::new()),
             bytes_read: AtomicU64::new(0),
@@ -1024,6 +1028,54 @@ impl MemDfs {
     /// Remove every pending fault.
     pub fn clear_faults(&self) {
         self.faults.lock().unwrap().clear();
+        self.partial.lock().unwrap().clear();
+        self.daos.lock().objs.partial.clear();
+    }
+
+    /// Make the next call of `op` fail with `rc` after it handled only the
+    /// leading part of its data. `op` is one of `"dfs_read"`,
+    /// `"dfs_write"`, `"daos_array_read"` and `"daos_array_write"`; any
+    /// other name panics. One shot; [`MemDfs::clear_faults`] removes it.
+    ///
+    /// The next call of `op` that passes its argument checks handles the
+    /// leading `min(bytes, buffer length)` bytes of its request and
+    /// returns `rc`. `bytes` is an upper limit on that part, not a promise
+    /// of bytes moved:
+    ///
+    /// - A read puts into the leading part of the destination exactly what
+    ///   a read of the same request would have put there, and touches
+    ///   nothing else: a file read near the end of the file copies only
+    ///   the bytes that exist, an array read leaves the bytes of holes as
+    ///   a read of that array type does. The counts a read reports are not
+    ///   written.
+    /// - A file write stores the leading bytes at the offset, and the file
+    ///   grows as a write of those bytes would grow it. When that growth
+    ///   does not fit under [`MemDfs::capacity`], nothing is stored and
+    ///   the call returns `ENOSPC` instead of `rc`.
+    /// - An array write stores the leading bytes in the order of the
+    ///   buffer. A cell that receives only some of its bytes keeps the
+    ///   others (zero for a cell that did not exist), and the array grows
+    ///   to the last cell that received a byte.
+    pub fn fail_after_partial(&self, op: &str, bytes: u64, rc: i32) {
+        match op {
+            "dfs_read" | "dfs_write" => {
+                self.partial
+                    .lock()
+                    .unwrap()
+                    .insert(op.to_string(), (bytes, rc));
+            }
+            "daos_array_read" | "daos_array_write" => {
+                self.daos
+                    .lock()
+                    .objs
+                    .partial
+                    .insert(op == "daos_array_write", (bytes, rc));
+            }
+            other => panic!(
+                "fail_after_partial takes dfs_read, dfs_write, daos_array_read or \
+                 daos_array_write, not {other}"
+            ),
+        }
     }
 
     /// Block the next call of `op` until the returned handle is released or
@@ -2869,16 +2921,28 @@ unsafe impl Raw for MemDfs {
         }
         // SAFETY: sgl from the caller describes sg_nr iovs.
         let sgl = unsafe { &*sgl };
-        let mut pos = off as usize;
-        let mut total = 0u64;
         for i in 0..sgl.sg_nr as usize {
             // SAFETY: i < sg_nr.
             let iov = unsafe { &*sgl.sg_iovs.add(i) };
             if iov.iov_len > iov.iov_buf_len {
                 return libc::EINVAL;
             }
+        }
+        // A pending partial failure: only the leading bytes of the request
+        // are handled.
+        let partial = self.partial.lock().unwrap().remove("dfs_read");
+        let mut budget = partial.map_or(usize::MAX, |(bytes, _)| {
+            usize::try_from(bytes).unwrap_or(usize::MAX)
+        });
+        let mut pos = off as usize;
+        let mut total = 0u64;
+        for i in 0..sgl.sg_nr as usize {
+            // SAFETY: i < sg_nr.
+            let iov = unsafe { &*sgl.sg_iovs.add(i) };
+            let want = iov.iov_len.min(budget);
+            budget -= want;
             let avail = e.data.len().saturating_sub(pos);
-            let n = avail.min(iov.iov_len);
+            let n = avail.min(want);
             if n > 0 {
                 // SAFETY: iov_buf has iov_len >= n writable bytes.
                 unsafe {
@@ -2893,6 +2957,10 @@ unsafe impl Raw for MemDfs {
             total += n as u64;
         }
         self.bytes_read.fetch_add(total, Ordering::Relaxed);
+        if let Some((_, rc)) = partial {
+            // The count of a failed read is not reported.
+            return rc;
+        }
         // SAFETY: out-pointer from the caller.
         unsafe { *read_size = total };
         0
@@ -2943,29 +3011,43 @@ unsafe impl Raw for MemDfs {
                 _ => return libc::EFBIG,
             };
         }
+        // A pending partial failure: only the leading bytes of the request
+        // are stored, and the file grows as a write of those bytes would.
+        let partial = self.partial.lock().unwrap().remove("dfs_write");
+        let mut budget = usize::MAX;
+        if let Some((bytes, _)) = partial {
+            budget = usize::try_from(bytes).unwrap_or(usize::MAX);
+            end = end.min(start.saturating_add(budget));
+        }
+        // Nothing to store: as in libdfs the file is not changed, and the
+        // capacity is not looked at.
+        if end == start {
+            return partial.map_or(0, |(_, rc)| rc);
+        }
         let old = e.data.len();
         let new = old.max(end);
         let mut pos = start;
-        if st.fits(old, new) {
-            let e = st.nodes.get_mut(&oid).expect("looked up above");
-            e.data.resize(new, 0);
-            for i in 0..sgl.sg_nr as usize {
-                // SAFETY: i < sg_nr; iov_buf has iov_len readable bytes.
-                let src = unsafe {
-                    let iov = &*sgl.sg_iovs.add(i);
-                    std::slice::from_raw_parts(iov.iov_buf as *const u8, iov.iov_len)
-                };
-                e.data[pos..pos + src.len()].copy_from_slice(src);
-                pos += src.len();
-            }
-            e.mtime = now_secs();
-            st.resized(old, new);
-            self.bytes_written
-                .fetch_add((pos - start) as u64, Ordering::Relaxed);
-            0
-        } else {
-            libc::ENOSPC
+        if !st.fits(old, new) {
+            return libc::ENOSPC;
         }
+        let e = st.nodes.get_mut(&oid).expect("looked up above");
+        e.data.resize(new, 0);
+        for i in 0..sgl.sg_nr as usize {
+            // SAFETY: i < sg_nr; iov_buf has iov_len readable bytes.
+            let src = unsafe {
+                let iov = &*sgl.sg_iovs.add(i);
+                std::slice::from_raw_parts(iov.iov_buf as *const u8, iov.iov_len)
+            };
+            let src = &src[..src.len().min(budget)];
+            budget -= src.len();
+            e.data[pos..pos + src.len()].copy_from_slice(src);
+            pos += src.len();
+        }
+        e.mtime = now_secs();
+        st.resized(old, new);
+        self.bytes_written
+            .fetch_add((pos - start) as u64, Ordering::Relaxed);
+        partial.map_or(0, |(_, rc)| rc)
     }
 
     unsafe fn dfs_get_size(&self, dfs: *mut dfs_t, obj: *mut dfs_obj_t, size: *mut u64) -> c_int {

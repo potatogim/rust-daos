@@ -1049,6 +1049,11 @@ Controls of the backend for such tests, besides fault injection
 - `bytes_read()` and `bytes_written()`: the bytes the backend copied into
   and stored from callers' buffers, for file, array, object and key-value
   calls.
+- `fail_after_partial(op, bytes, rc)`: the next `dfs_read`, `dfs_write`,
+  `daos_array_read` or `daos_array_write` handles only the leading bytes of
+  its request and then fails with `rc`. A read fills the leading part of the
+  destination with what a read would have put there; a write stores the
+  leading bytes, inside a cell too.
 
 Against a real DAOS system (each case in its own subprocess, working below
 `/daos-crate-test` in the container, removed at the end):

@@ -85,6 +85,7 @@ mock_load_pause(void)
 
 /* From libdaos_mock.so.2. */
 int mock_enter(const char *name, int *rc);
+int mock_partial_take(const char *name, uint64_t *bytes, int *rc);
 int mock_thread_event_check(void);
 int mock_daos_initialized(void);
 int mock_cont_use(daos_handle_t poh, daos_handle_t coh, int delta, int *posix, int *rw);
@@ -533,15 +534,25 @@ dfs_read(dfs_t *dfs, dfs_obj_t *obj, d_sg_list_t *sgl, uint64_t off, uint64_t *r
 		return EPERM;
 	if (sgl->sg_nr != 1 || !sgl->sg_iovs || sgl->sg_iovs[0].iov_len > sgl->sg_iovs[0].iov_buf_len)
 		return EINVAL;
+	/* A partial failure: only the leading bytes of the request are handled,
+	 * and the count is not reported. */
+	uint64_t limit   = 0;
+	int      prc     = 0;
+	int      partial = mock_partial_take("dfs_read", &limit, &prc);
 	pthread_mutex_lock(&lock);
 	struct entry *e = obj_entry(obj, &rc);
 	if (e) {
 		size_t want = sgl->sg_iovs[0].iov_len;
-		size_t n    = off >= e->size ? 0 : e->size - off;
+		if (partial && want > limit)
+			want = limit;
+		size_t n = off >= e->size ? 0 : e->size - off;
 		if (n > want)
 			n = want;
 		memcpy(sgl->sg_iovs[0].iov_buf, e->data + off, n);
-		*read_size = n;
+		if (partial)
+			rc = prc;
+		else
+			*read_size = n;
 	}
 	pthread_mutex_unlock(&lock);
 	return rc;
@@ -564,16 +575,26 @@ dfs_write(dfs_t *dfs, dfs_obj_t *obj, d_sg_list_t *sgl, uint64_t off, void *ev)
 		return EPERM;
 	if (sgl->sg_nr != 1 || !sgl->sg_iovs || sgl->sg_iovs[0].iov_len > sgl->sg_iovs[0].iov_buf_len)
 		return EINVAL;
+	/* A partial failure: only the leading bytes of the request are stored. */
+	uint64_t limit   = 0;
+	int      prc     = 0;
+	int      partial = mock_partial_take("dfs_write", &limit, &prc);
 	pthread_mutex_lock(&lock);
 	struct entry *e = obj_entry(obj, &rc);
 	if (e) {
 		size_t len = sgl->sg_iovs[0].iov_len;
-		if (off + len > e->size) {
+		if (partial && len > limit)
+			len = limit;
+		if (partial)
+			rc = prc;
+		/* Nothing to store: as in libdfs the file is not changed. */
+		if (len > 0 && off + len > e->size) {
 			e->data = realloc(e->data, off + len);
 			memset(e->data + e->size, 0, off + len - e->size);
 			e->size = off + len;
 		}
-		memcpy(e->data + off, sgl->sg_iovs[0].iov_buf, len);
+		if (len > 0)
+			memcpy(e->data + off, sgl->sg_iovs[0].iov_buf, len);
 	}
 	pthread_mutex_unlock(&lock);
 	return rc;

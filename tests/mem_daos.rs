@@ -1551,6 +1551,85 @@ fn arrays_per_type() {
 // -- transactions -----------------------------------------------------------------
 
 #[test]
+fn restart_after_a_partial_failure() {
+    let mem = backend();
+    let c = cont(&mem, "restart");
+    let a = c
+        .array_open_with_attr(oid(&c, ObjectType::ArrayByte), OpenMode::ReadWrite, 1, 64)
+        .unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    // Each failure comes after a write at a place that is not written
+    // again; the restart drops it.
+    a.write_at(Some(&tx), 0, b"abcd").unwrap();
+    mem.fail_after_partial("daos_array_read", 0, -2025);
+    let mut buf = [0u8; 4];
+    let e = a.read_at(Some(&tx), 0, &mut buf).unwrap_err();
+    assert!(e.is_tx_restart(), "{e}");
+    tx.restart().unwrap();
+    a.write_at(Some(&tx), 4, b"efgh").unwrap();
+    mem.fail_after_partial("daos_array_write", 0, -2025);
+    let e = a.write_at(Some(&tx), 12, b"zz").unwrap_err();
+    assert!(e.is_tx_restart(), "{e}");
+    tx.restart().unwrap();
+    a.write_at(Some(&tx), 8, b"ij").unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    let mut all = [0xEEu8; 10];
+    assert_eq!(a.read_at_to_end(None, 0, &mut all).unwrap(), 10);
+    assert_eq!(&all, b"\0\0\0\0\0\0\0\0ij");
+}
+
+#[test]
+fn cells_of_another_size_are_refused() {
+    let mem = backend();
+    let c = cont(&mem, "cells");
+    let id = oid(&c, ObjectType::ArrayAttr);
+    let a = c
+        .array_open_with_attr(id, OpenMode::ReadWrite, 1, 64)
+        .unwrap();
+    a.write_at(None, 0, b"abcd").unwrap();
+    // The same array opened with a larger cell: refused before a byte is
+    // moved, also in a transaction.
+    let wide = c
+        .array_open_with_attr(id, OpenMode::ReadWrite, 4, 64)
+        .unwrap();
+    let r = wide.write_at(None, 0, b"wxyz");
+    assert!(
+        matches!(
+            &r,
+            Err(Error::Daos {
+                op: "daos_array_write",
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+    let tx = c.tx(TxMode::ReadWrite).unwrap();
+    assert!(wide.write_at(Some(&tx), 0, b"wxyz").is_err());
+    drop(tx);
+    let mut buf = [0xEEu8; 4];
+    let r = wide.read_at(None, 0, &mut buf);
+    assert!(
+        matches!(
+            &r,
+            Err(Error::Daos {
+                op: "daos_array_read",
+                ..
+            })
+        ),
+        "{r:?}"
+    );
+    assert_eq!(buf, [0xEE; 4]);
+    // And with a smaller one.
+    wide.write_at(None, 8, b"wxyz").unwrap();
+    let mut one = [0xEEu8; 1];
+    assert!(a.read_at(None, 8, &mut one).is_err());
+    assert_eq!(one, [0xEE]);
+    a.read_at(None, 0, &mut buf).unwrap();
+    assert_eq!(&buf, b"abcd");
+}
+
+#[test]
 fn transactions_commit_abort_restart() {
     let mem = backend();
     let c = cont(&mem, "tx");

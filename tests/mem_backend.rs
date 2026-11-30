@@ -871,6 +871,120 @@ fn byte_counters_of_the_backend() {
 }
 
 #[test]
+fn read_fails_after_part_of_the_data() {
+    use daos::cont::ContainerOptions;
+    use daos::obj::{ClassHints, ObjectClass, ObjectType};
+    let (mem, dfs) = mount();
+    let f = dfs.create("/f").unwrap();
+    f.write_all_at(b"0123456789", 0).unwrap();
+    let before = (mem.stats().io.file_read, mem.bytes_read());
+    mem.fail_after_partial("dfs_read", 3, libc::EIO);
+    let mut buf = [0u8; 8];
+    let e = f.read_at(&mut buf, 0).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            Error::Dfs {
+                op: "dfs_read",
+                errno: libc::EIO,
+                ..
+            }
+        ),
+        "{e}"
+    );
+    let after = mem.stats().io.file_read;
+    assert_eq!(after.errors, before.0.errors + 1);
+    assert_eq!(after.bytes_ok, before.0.bytes_ok);
+    assert_eq!(mem.bytes_read(), before.1 + 3);
+    // One shot.
+    assert_eq!(f.read_at(&mut buf, 0).unwrap(), 8);
+
+    let c =
+        daos::Container::open_mock(mem.clone(), &ContainerOptions::new("mock", "objs")).unwrap();
+    let oid = c
+        .oid_allocator()
+        .next(ObjectType::Array, ObjectClass::S1, ClassHints::default())
+        .unwrap();
+    let a = c.array_create(oid, 1, 64).unwrap();
+    a.write_at(None, 0, b"abcdefgh").unwrap();
+    let before = (mem.stats().io.array_read, mem.bytes_read());
+    mem.fail_after_partial("daos_array_read", 3, -2001);
+    let e = a.read_at(None, 0, &mut buf).unwrap_err();
+    assert!(
+        matches!(&e, Error::Daos { op: "daos_array_read", code, .. } if code.value() == 2001),
+        "{e}"
+    );
+    let after = mem.stats().io.array_read;
+    assert_eq!(after.errors, before.0.errors + 1);
+    assert_eq!(after.bytes_ok, before.0.bytes_ok);
+    assert_eq!(mem.bytes_read(), before.1 + 3);
+    a.read_at(None, 0, &mut buf).unwrap();
+    assert_eq!(&buf, b"abcdefgh");
+}
+
+#[test]
+fn write_fails_after_part_of_the_data() {
+    use daos::cont::ContainerOptions;
+    use daos::obj::{ClassHints, ObjectClass, ObjectType};
+    let (mem, dfs) = mount();
+    let f = dfs.create("/f").unwrap();
+    f.write_all_at(b"AAAAAAAA", 0).unwrap();
+    let before = mem.stats().io.file_write;
+    mem.fail_after_partial("dfs_write", 3, libc::EIO);
+    let e = f.write_all_at(b"BBBBBB", 0).unwrap_err();
+    assert_eq!(errno(&e), Some(libc::EIO));
+    assert_eq!(dfs.read("/f").unwrap(), b"BBBAAAAA");
+    let after = mem.stats().io.file_write;
+    assert_eq!(after.errors, before.errors + 1);
+    assert_eq!(after.bytes_ok, before.bytes_ok);
+    // An empty file grows by what arrived.
+    let g = dfs.create("/g").unwrap();
+    mem.fail_after_partial("dfs_write", 3, libc::EIO);
+    assert!(g.write_all_at(b"BBBBBB", 0).is_err());
+    assert_eq!(g.size().unwrap(), 3);
+    // Nothing arrives: the file stays as it was, and the injected error
+    // comes back even where growing would not fit.
+    let h = dfs.create("/h").unwrap();
+    mem.capacity(Some(0));
+    mem.fail_after_partial("dfs_write", 0, libc::EIO);
+    let e = h.write_all_at(b"BB", 8).unwrap_err();
+    assert_eq!(errno(&e), Some(libc::EIO));
+    assert_eq!(h.size().unwrap(), 0);
+    mem.capacity(None);
+
+    // An array of cells of four bytes: two cells asked for, three bytes
+    // arrive.
+    let c =
+        daos::Container::open_mock(mem.clone(), &ContainerOptions::new("mock", "objs")).unwrap();
+    let oid = c
+        .oid_allocator()
+        .next(ObjectType::Array, ObjectClass::S1, ClassHints::default())
+        .unwrap();
+    let a = c.array_create(oid, 4, 64).unwrap();
+    mem.fail_after_partial("daos_array_write", 3, -2001);
+    assert!(a.write_at(None, 0, b"abcdefgh").is_err());
+    assert_eq!(a.size(None).unwrap(), 1);
+    let mut cell = [0xEEu8; 4];
+    a.read_at(None, 0, &mut cell).unwrap();
+    assert_eq!(&cell, b"abc\0");
+    a.write_at(None, 0, b"wxyz").unwrap();
+    mem.fail_after_partial("daos_array_write", 3, -2001);
+    assert!(a.write_at(None, 0, b"abcdefgh").is_err());
+    assert_eq!(a.size(None).unwrap(), 1);
+    a.read_at(None, 0, &mut cell).unwrap();
+    assert_eq!(&cell, b"abcz");
+    let io = mem.stats().io.array_write;
+    assert_eq!((io.calls, io.errors), (3, 2));
+}
+
+#[test]
+#[should_panic(expected = "dfs_read, dfs_write, daos_array_read or")]
+fn partial_failure_needs_a_data_call() {
+    let (mem, _dfs) = mount();
+    mem.fail_after_partial("dfs_open", 3, libc::EIO);
+}
+
+#[test]
 fn read_only_mount_rejects_writes() {
     let mem = Arc::new(MemDfs::new());
     let rw = Dfs::connect_mock_with(mem.clone(), &ConnectOptions::new("rw", "c")).unwrap();

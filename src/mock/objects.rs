@@ -116,6 +116,9 @@ pub(super) struct Objects {
     /// object, key-value and array calls.
     pub(super) bytes_read: AtomicU64,
     pub(super) bytes_written: AtomicU64,
+    /// Pending partial failures of the array data calls, by "is a write":
+    /// the bytes to handle and the result.
+    pub(super) partial: HashMap<bool, (u64, c_int)>,
     /// Remaining forced KEY2BIG results of list calls, and the size to
     /// report (`None`: the buffer's own capacity, an exact fit).
     pub(super) key2big: (u32, Option<u64>),
@@ -1072,6 +1075,29 @@ impl DaosInner {
         let rgs = unsafe { std::slice::from_raw_parts(iod.arr_rgs, iod.arr_nr as usize) }.to_vec();
         let sgl = unsafe { &mut *sgl };
         let cs = cell as usize;
+        // A cell keeps the size of the handle that wrote it. A handle opened
+        // with another cell size is refused before a byte is moved: the
+        // object as a write in this transaction builds on it, or as a read
+        // sees it.
+        let held = if write {
+            self.objs
+                .txs
+                .get(&th.cookie)
+                .and_then(|t| t.writes.get(&oid))
+                .or_else(|| self.objs.conts.get(&cont)?.objects.get(&oid))
+        } else {
+            self.read_view(th, cont, oid)
+        };
+        let other_size = held.is_some_and(|o| {
+            rgs.iter().any(|r| {
+                o.cells
+                    .range(r.rg_idx..r.rg_idx.saturating_add(r.rg_len))
+                    .any(|(_, c)| c.len() != cs)
+            })
+        });
+        if other_size {
+            return -DER_INVAL;
+        }
         if write {
             let data = match unsafe { sgl_bytes(sgl) } {
                 Ok(d) => d,
@@ -1081,22 +1107,41 @@ impl DaosInner {
                 Ok(h) => h.chunk.max(1),
                 Err(rc) => return rc,
             };
-            let cells: u64 = rgs.iter().map(|r| r.rg_len).sum();
+            // A pending partial failure: only the leading bytes are stored.
+            let partial = self.objs.partial.remove(&true);
+            let limit = partial.map_or(data.len(), |(bytes, _)| {
+                data.len().min(usize::try_from(bytes).unwrap_or(usize::MAX))
+            });
             self.objs
                 .bytes_written
-                .fetch_add(cells * cell, Ordering::Relaxed);
+                .fetch_add(limit as u64, Ordering::Relaxed);
             let o = self.write_view(th, cont, oid);
             let mut off = 0usize;
-            for r in rgs {
+            'cells: for r in rgs {
                 for k in 0..r.rg_len {
+                    let take = cs.min(limit.saturating_sub(off));
+                    if take == 0 {
+                        break 'cells;
+                    }
                     o.chunks.insert((r.rg_idx + k) / chunk);
-                    o.cells.insert(r.rg_idx + k, data[off..off + cs].to_vec());
+                    // A cell that gets only some of its bytes keeps the
+                    // others: what it held, or zero.
+                    let c = o.cells.entry(r.rg_idx + k).or_insert_with(|| vec![0u8; cs]);
+                    c[..take].copy_from_slice(&data[off..off + take]);
                     off += cs;
                     o.size = o.size.max(r.rg_idx + k + 1);
                 }
             }
-            return 0;
+            let rc = partial.map_or(0, |(_, rc)| rc);
+            self.partial_failed(th, rc);
+            return rc;
         }
+        // A pending partial failure: only the leading bytes of the
+        // destination are filled.
+        let partial = self.objs.partial.remove(&false);
+        let limit = partial.map_or(usize::MAX, |(bytes, _)| {
+            usize::try_from(bytes).unwrap_or(usize::MAX)
+        });
         let o = self.read_view(th, cont, oid).cloned().unwrap_or_default();
         // Byte arrays: the size check runs without the transaction.
         let size = if byte {
@@ -1111,19 +1156,24 @@ impl DaosInner {
         let (mut read, mut short) = (0u64, 0u64);
         let mut copied = 0u64;
         let mut off = 0usize;
-        for r in rgs {
+        let zeros = vec![0u8; cs];
+        'cells: for r in rgs {
             for k in 0..r.rg_len {
+                let take = cs.min(limit.saturating_sub(off));
+                if take == 0 {
+                    break 'cells;
+                }
                 let idx = r.rg_idx + k;
-                match o.cells.get(&idx) {
-                    Some(c) => {
-                        copied += c.len() as u64;
-                        unsafe { sgl_write_at(sgl, off, c) }
-                    }
-                    None if byte && idx < size => {
-                        copied += cell;
-                        unsafe { sgl_write_at(sgl, off, &vec![0u8; cs]) }
-                    }
-                    None => {}
+                // What a read puts there: the cell, zeros for a hole of a
+                // byte array below its size, nothing otherwise.
+                let fill = match o.cells.get(&idx) {
+                    Some(c) => Some(&c[..]),
+                    None if byte && idx < size => Some(&zeros[..]),
+                    None => None,
+                };
+                if let Some(bytes) = fill {
+                    copied += take as u64;
+                    unsafe { sgl_write_at(sgl, off, &bytes[..take]) };
                 }
                 if idx < size {
                     read += 1;
@@ -1134,6 +1184,11 @@ impl DaosInner {
             }
         }
         self.objs.bytes_read.fetch_add(copied, Ordering::Relaxed);
+        if let Some((_, rc)) = partial {
+            // The counters of a failed read are not written.
+            self.partial_failed(th, rc);
+            return rc;
+        }
         if byte {
             iod.arr_nr_read = read;
             iod.arr_nr_short_read = short;
@@ -1359,6 +1414,14 @@ impl DaosInner {
                     TxStatus::Aborted
                 };
             }
+        }
+    }
+
+    /// An injected partial failure: `DER_TX_RESTART` leaves the transaction
+    /// waiting for a restart, as an injected result of the whole call does.
+    fn partial_failed(&mut self, th: daos_handle_t, rc: c_int) {
+        if th.cookie != 0 && rc == -DER_TX_RESTART {
+            self.tx_restart_needed(th);
         }
     }
 

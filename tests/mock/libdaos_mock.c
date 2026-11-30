@@ -251,6 +251,69 @@ mock_calls(const char *name)
 	return n;
 }
 
+/*
+ * Partial failures: the next call of a data function handles only the leading
+ * bytes of its request and returns rc. For dfs_read, dfs_write,
+ * daos_array_read and daos_array_write.
+ */
+#define PARTIAL_MAX 4
+static struct {
+	char     name[32];
+	uint64_t bytes;
+	int      rc;
+	int      set;
+} partials[PARTIAL_MAX];
+
+void
+mock_partial_next(const char *name, uint64_t bytes, int rc)
+{
+	int slot = -1;
+
+	pthread_mutex_lock(&lock);
+	/* One pending failure per function: a new one replaces it. */
+	for (int i = 0; i < PARTIAL_MAX && slot < 0; i++)
+		if (partials[i].set && !strcmp(partials[i].name, name))
+			slot = i;
+	for (int i = 0; i < PARTIAL_MAX && slot < 0; i++)
+		if (!partials[i].set)
+			slot = i;
+	if (slot >= 0) {
+		snprintf(partials[slot].name, sizeof(partials[slot].name), "%s", name);
+		partials[slot].bytes = bytes;
+		partials[slot].rc    = rc;
+		partials[slot].set   = 1;
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+/* Take the pending partial failure of `name`; 1 when there was one. With
+ * the lock of this file held. */
+static int
+partial_take_locked(const char *name, uint64_t *bytes, int *rc)
+{
+	for (int i = 0; i < PARTIAL_MAX; i++) {
+		if (!partials[i].set || strcmp(partials[i].name, name))
+			continue;
+		*bytes          = partials[i].bytes;
+		*rc             = partials[i].rc;
+		partials[i].set = 0;
+		return 1;
+	}
+	return 0;
+}
+
+/* The same for a caller that holds no lock of this file (libdfs_mock). */
+int
+mock_partial_take(const char *name, uint64_t *bytes, int *rc)
+{
+	int found;
+
+	pthread_mutex_lock(&lock);
+	found = partial_take_locked(name, bytes, rc);
+	pthread_mutex_unlock(&lock);
+	return found;
+}
+
 /* Copy the call trace ("name\n" per call) into buf; returns its length. */
 size_t
 mock_trace(char *buf, size_t len)
@@ -2484,6 +2547,22 @@ daos_kv_list(daos_handle_t oh, daos_handle_t th, uint32_t *nr, daos_key_desc_t *
 #endif /* NO_KV */
 
 #ifndef NO_ARRAY
+/* The array record a write in transaction tx builds on: its own pending one,
+ * else the committed one; NULL when a pending delete marker hides it. */
+static struct rec *
+r_held(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const uint8_t *a,
+       size_t al, uint64_t idx, uint64_t tx)
+{
+	for (int i = 0; tx && i < MAX_RECS; i++) {
+		struct rec *r = &recs[i];
+		if (r->used && r->tx == tx && r->cont == cont && r->lo == lo && r->hi == hi &&
+		    r->dlen == dl && !memcmp(r->dkey, d, dl) && r->alen == al &&
+		    !memcmp(r->akey, a, al) && !r->single && r->idx == idx)
+			return r->dead ? NULL : r;
+	}
+	return r_find(cont, lo, hi, d, dl, a, al, 0, idx);
+}
+
 /* A record of array o under akey `kind`; '0' holds the cells by index. */
 static int
 arr_rec(const struct objh *o, const struct rec *r, char kind)
@@ -2726,6 +2805,8 @@ array_io_locked(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod, d_sg_
 {
 	struct objh *o;
 	int          rc = data_check(oh, th, write, &o);
+	uint64_t     limit = 0;
+	int          partial, partial_rc = 0;
 
 	if (rc)
 		return rc;
@@ -2738,21 +2819,60 @@ array_io_locked(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod, d_sg_
 	int             byte = otype(o->hi) == 13;
 	struct arrmeta *m    = a_find(o->cont, o->lo, o->hi, 1);
 	uint8_t        *buf  = sgl->sg_iovs[0].iov_buf;
-	uint64_t        off = 0, nread = 0, nshort = 0, size = array_size_of(o);
+	uint64_t        off = 0, nread = 0, nshort = 0, size = array_size_of(o), cells = 0;
 	uint64_t        marked = UINT64_MAX;
+	/* The whole request is checked before a byte is moved. */
+	for (uint64_t k = 0; k < iod->arr_nr; k++)
+		cells += iod->arr_rgs[k].rg_len;
+	if (cells * o->cell > sgl->sg_iovs[0].iov_buf_len)
+		return -DER_INVAL;
+	/* A cell keeps the size of the handle that wrote it. A handle opened with
+	 * another cell size is refused before a byte is moved: committed cells,
+	 * and for a write the cells of its own transaction. */
+	for (int i = 0; i < MAX_RECS; i++) {
+		struct rec *r = &recs[i];
+		if (!arr_rec(o, r, '0') || r->dead || r->rsize == o->cell ||
+		    (r->tx && !(write && r->tx == th.cookie)))
+			continue;
+		for (uint64_t k = 0; k < iod->arr_nr; k++)
+			if (r->idx >= iod->arr_rgs[k].rg_idx &&
+			    r->idx - iod->arr_rgs[k].rg_idx < iod->arr_rgs[k].rg_len)
+				return -DER_INVAL;
+	}
+	/* A partial failure handles only the leading `limit` bytes. */
+	partial = partial_take_locked(write ? "daos_array_write" : "daos_array_read", &limit,
+				      &partial_rc);
+	if (!partial)
+		limit = cells * o->cell;
 	for (uint64_t k = 0; k < iod->arr_nr; k++)
 		for (uint64_t j = 0; j < iod->arr_rgs[k].rg_len; j++) {
-			uint64_t idx = iod->arr_rgs[k].rg_idx + j;
-			if ((off + 1) * o->cell > sgl->sg_iovs[0].iov_buf_len)
-				return -DER_INVAL;
+			uint64_t idx  = iod->arr_rgs[k].rg_idx + j;
+			uint64_t at   = off * o->cell;
+			uint64_t take = at >= limit ? 0 : limit - at;
+			if (take > o->cell)
+				take = o->cell;
+			if (take == 0)
+				goto done;
 			if (write) {
 				if (th.cookie && (rc = arr_room()))
 					return rc;
 				if ((rc = marks_room(1)))
 					return rc;
-				if ((rc = r_put(o->cont, o->lo, o->hi, (const uint8_t *)"__array", 7,
-						(const uint8_t *)"0", 1, 0, idx, o->cell, buf + off * o->cell,
-						o->cell, th.cookie, 0)))
+				/* A cell that gets only some of its bytes keeps the others:
+				 * what it held, or zero. */
+				struct rec *r    = r_held(o->cont, o->lo, o->hi, (const uint8_t *)"__array",
+							  7, (const uint8_t *)"0", 1, idx, th.cookie);
+				uint8_t    *cell = calloc(1, o->cell);
+				if (!cell)
+					return -DER_NOMEM;
+				if (r)
+					memcpy(cell, r->val, o->cell);
+				memcpy(cell, buf + at, take);
+				rc = r_put(o->cont, o->lo, o->hi, (const uint8_t *)"__array", 7,
+					   (const uint8_t *)"0", 1, 0, idx, o->cell, cell, o->cell, th.cookie,
+					   0);
+				free(cell);
+				if (rc)
 					return rc;
 				/* The mark is set once while the same chunk is written in a row. */
 				if (idx / (o->chunk ? o->chunk : 1) != marked) {
@@ -2767,9 +2887,9 @@ array_io_locked(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod, d_sg_
 				struct rec *r = r_find(o->cont, o->lo, o->hi, (const uint8_t *)"__array",
 						       7, (const uint8_t *)"0", 1, 0, idx);
 				if (r)
-					memcpy(buf + off * o->cell, r->val, o->cell);
+					memcpy(buf + at, r->val, take);
 				else if (byte && idx < size)
-					memset(buf + off * o->cell, 0, o->cell);
+					memset(buf + at, 0, take);
 				if (idx < size)
 					nread++;
 				else
@@ -2777,6 +2897,14 @@ array_io_locked(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod, d_sg_
 			}
 			off++;
 		}
+done:
+	if (partial) {
+		/* DER_TX_RESTART leaves the transaction waiting for a restart. */
+		struct txh *t = th.cookie ? t_find(th.cookie) : NULL;
+		if (t && partial_rc == -DER_TX_RESTART && t->status == TXS_OPEN)
+			t->status = TXS_FAILED;
+		return partial_rc;
+	}
 	if (!write) {
 		iod->arr_nr_read       = byte ? nread : 0xdeadbeefdeadbeefull;
 		iod->arr_nr_short_read = byte ? nshort : 0xdeadbeefdeadbeefull;

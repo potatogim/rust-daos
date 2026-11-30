@@ -291,3 +291,202 @@ fn capacity_usage_matches_the_tree() {
     dfs.rename("/src", "/dst").unwrap();
     assert_eq!(usage(), 10);
 }
+
+const DER_IO: i32 = -2001;
+
+/// An open handle of the file `path`, made below the public API.
+fn raw_file(mem: &MemDfs, dfs: &crate::Dfs, path: &str) -> *mut sys::dfs_obj_t {
+    let c = std::ffi::CString::new(path).unwrap();
+    let mut obj = std::ptr::null_mut();
+    // SAFETY: a live mount of this backend; a NUL-terminated path and an
+    // out-pointer to a local.
+    let rc = unsafe {
+        mem.dfs_lookup(
+            dfs.mount.cookie() as *mut sys::dfs_t,
+            c.as_ptr(),
+            libc::O_RDWR,
+            &mut obj,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0);
+    obj
+}
+
+fn byte_array(c: &Container, ty: ObjectType, cell: u64) -> crate::array::Array {
+    let oid = c
+        .oid_allocator()
+        .next(ty, ObjectClass::S1, ClassHints::default())
+        .unwrap();
+    match ty {
+        ObjectType::Array => c.array_create(oid, cell, 64).unwrap(),
+        _ => c
+            .array_open_with_attr(oid, OpenMode::ReadWrite, cell, 64)
+            .unwrap(),
+    }
+}
+
+#[test]
+fn partial_read_leaves_the_output_count() {
+    let mem = Arc::new(MemDfs::new());
+    let dfs = crate::Dfs::connect_mock(mem.clone()).unwrap();
+    dfs.write("/f", b"0123456789").unwrap();
+    let obj = raw_file(&mem, &dfs, "/f");
+    let mut dst = [0xEEu8; 8];
+    let mut iov = d_iov_t {
+        iov_buf: dst.as_mut_ptr().cast(),
+        iov_buf_len: dst.len(),
+        iov_len: dst.len(),
+    };
+    let mut sgl = sys::d_sg_list_t {
+        sg_nr: 1,
+        sg_nr_out: 0,
+        sg_iovs: &mut iov,
+    };
+    let mut read_size = MARK;
+    mem.fail_after_partial("dfs_read", 3, libc::EIO);
+    // SAFETY: a live mount and file handle; one iov over `dst`; an
+    // out-pointer to a local; the handle is released once.
+    let rc = unsafe {
+        let rc = mem.dfs_read(
+            dfs.mount.cookie() as *mut sys::dfs_t,
+            obj,
+            &mut sgl,
+            0,
+            &mut read_size,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(mem.dfs_release(obj), 0);
+        rc
+    };
+    assert_eq!(rc, libc::EIO);
+    assert_eq!(read_size, MARK);
+    assert_eq!(&dst, b"012\xEE\xEE\xEE\xEE\xEE");
+
+    let c = container(&mem);
+    let a = byte_array(&c, ObjectType::ArrayByte, 1);
+    a.write_at(None, 0, b"abcdefgh").unwrap();
+    let mut dst = [0xEEu8; 8];
+    let mut iov = d_iov_t {
+        iov_buf: dst.as_mut_ptr().cast(),
+        iov_buf_len: dst.len(),
+        iov_len: dst.len(),
+    };
+    let mut sgl = sys::d_sg_list_t {
+        sg_nr: 1,
+        sg_nr_out: 0,
+        sg_iovs: &mut iov,
+    };
+    let mut range = sys::daos_range_t {
+        rg_idx: 0,
+        rg_len: 8,
+    };
+    let mut iod = sys::daos_array_iod_t {
+        arr_nr: 1,
+        arr_rgs: &mut range,
+        arr_nr_short_read: MARK,
+        arr_nr_read: MARK,
+    };
+    mem.fail_after_partial("daos_array_read", 3, DER_IO);
+    // SAFETY: a live array handle; descriptors over locals; ev NULL.
+    let rc = unsafe {
+        mem.daos_array_read(
+            daos_handle_t { cookie: a.as_raw() },
+            sys::DAOS_TX_NONE,
+            &mut iod,
+            &mut sgl,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, DER_IO);
+    assert_eq!((iod.arr_nr_read, iod.arr_nr_short_read), (MARK, MARK));
+    assert_eq!(&dst, b"abc\xEE\xEE\xEE\xEE\xEE");
+}
+
+#[test]
+fn partial_read_copies_what_a_read_would_fill() {
+    let mem = Arc::new(MemDfs::new());
+    let dfs = crate::Dfs::connect_mock(mem.clone()).unwrap();
+    // One byte is left behind the offset.
+    let f = dfs.create("/f").unwrap();
+    f.write_all_at(b"0123456789", 0).unwrap();
+    let before = mem.bytes_read();
+    let mut dst = [0xEEu8; 8];
+    mem.fail_after_partial("dfs_read", 3, libc::EIO);
+    assert!(f.read_at(&mut dst, 9).is_err());
+    assert_eq!(&dst, b"9\xEE\xEE\xEE\xEE\xEE\xEE\xEE");
+    assert_eq!(mem.bytes_read(), before + 1);
+
+    // An array of 8 cells with a hole in cells 1 and 2.
+    let c = container(&mem);
+    for (ty, want) in [
+        // A byte array reads a hole below its size as zeros.
+        (ObjectType::ArrayByte, *b"a\0\0\xEE"),
+        // Another array leaves the buffer as it was.
+        (ObjectType::Array, *b"a\xEE\xEE\xEE"),
+    ] {
+        let a = byte_array(&c, ty, 1);
+        a.write_at(None, 0, b"a").unwrap();
+        a.write_at(None, 3, b"defgh").unwrap();
+        let before = mem.bytes_read();
+        let mut dst = [0xEEu8; 4];
+        mem.fail_after_partial("daos_array_read", 3, DER_IO);
+        assert!(a.read_at(None, 0, &mut dst).is_err());
+        assert_eq!(dst, want, "{ty:?}");
+        let copied = want.iter().filter(|b| **b != 0xEE).count() as u64;
+        assert_eq!(mem.bytes_read(), before + copied, "{ty:?}");
+        // The fault is spent.
+        a.read_at(None, 0, &mut dst).unwrap();
+    }
+}
+
+#[test]
+fn partial_write_and_capacity() {
+    let mem = Arc::new(MemDfs::new());
+    let dfs = crate::Dfs::connect_mock(mem.clone()).unwrap();
+    let f = dfs.create("/f").unwrap();
+    // Three bytes of room.
+    mem.capacity(Some(3));
+    mem.fail_after_partial("dfs_write", 3, libc::EIO);
+    let e = f.write_all_at(b"ABCDEFGH", 0).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::EIO));
+    assert_eq!(dfs.read("/f").unwrap(), b"ABC");
+    assert_eq!(mem.usage(), (3, 3));
+    // The fault is spent: an overwrite inside the size works.
+    f.write_all_at(b"xyz", 0).unwrap();
+    // Four bytes do not fit: nothing is stored, and the error is the one of
+    // the capacity.
+    f.set_len(0).unwrap();
+    mem.fail_after_partial("dfs_write", 4, libc::EIO);
+    let e = f.write_all_at(b"ABCDEFGH", 0).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::ENOSPC));
+    assert_eq!(f.size().unwrap(), 0);
+    assert_eq!(mem.usage(), (0, 0));
+    f.write_all_at(b"abc", 0).unwrap();
+    assert_eq!(dfs.read("/f").unwrap(), b"abc");
+}
+
+#[test]
+fn partial_array_write_inside_a_cell() {
+    let mem = Arc::new(MemDfs::new());
+    let c = container(&mem);
+    let a = byte_array(&c, ObjectType::Array, 4);
+    let before = mem.bytes_written();
+    // Two cells are asked for; three bytes arrive.
+    mem.fail_after_partial("daos_array_write", 3, DER_IO);
+    assert!(a.write_at(None, 0, b"abcdefgh").is_err());
+    assert_eq!(mem.bytes_written(), before + 3);
+    assert_eq!(a.size(None).unwrap(), 1);
+    let mut cell = [0xEEu8; 4];
+    a.read_at(None, 0, &mut cell).unwrap();
+    assert_eq!(&cell, b"abc\0");
+    // On a cell that exists the other bytes stay.
+    a.write_at(None, 0, b"wxyzWXYZ").unwrap();
+    mem.fail_after_partial("daos_array_write", 3, DER_IO);
+    assert!(a.write_at(None, 0, b"abcdefgh").is_err());
+    assert_eq!(a.size(None).unwrap(), 2);
+    let mut cells = [0u8; 8];
+    a.read_at(None, 0, &mut cells).unwrap();
+    assert_eq!(&cells, b"abczWXYZ");
+}

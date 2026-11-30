@@ -11,7 +11,9 @@ minor-version change and are listed here.
 ### Added
 - In-memory backend: `MemDfs::latency` (a delay for every call of one
   function), `MemDfs::capacity` (a limit on the bytes of file data, with
-  `ENOSPC` beyond it), `MemDfs::bytes_read` and `MemDfs::bytes_written`.
+  `ENOSPC` beyond it), `MemDfs::bytes_read` and `MemDfs::bytes_written`,
+  and `MemDfs::fail_after_partial` (a read or a write that fails after it
+  handled the leading part of its data).
 - `Stats::io` (`IoStats`, `IoCounts`): calls, errors, bytes requested and
   bytes of successful calls for file reads, file writes, array reads and
   array writes.

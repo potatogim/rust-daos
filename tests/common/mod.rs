@@ -1120,6 +1120,87 @@ impl MockCtl {
         out
     }
 
+    /// Make the next call of `op` (`dfs_read`, `dfs_write`,
+    /// `daos_array_read` or `daos_array_write`) handle only the leading
+    /// `bytes` of its request and return `rc`.
+    pub fn partial_next(&self, op: &str, bytes: u64, rc: i32) {
+        let f: unsafe extern "C" fn(*const libc::c_char, u64, libc::c_int) =
+            self.sym("mock_partial_next");
+        let c = std::ffi::CString::new(op).unwrap();
+        // SAFETY: NUL-terminated name.
+        unsafe { f(c.as_ptr(), bytes, rc) }
+    }
+
+    /// Call `daos_array_read` of the mock directly for cells `index` on of
+    /// array handle `oh`, into `dst`, with both counters of the request
+    /// preset to [`RAW_MARK`]. Returns the result and the two counters
+    /// (cells read, cells read short).
+    pub fn raw_array_read(
+        &self,
+        oh: u64,
+        index: u64,
+        cells: u64,
+        dst: &mut [u8],
+    ) -> (i32, u64, u64) {
+        #[repr(C)]
+        struct Range {
+            idx: u64,
+            len: u64,
+        }
+        #[repr(C)]
+        struct Iod {
+            nr: u64,
+            rgs: *mut Range,
+            nr_short_read: u64,
+            nr_read: u64,
+        }
+        #[repr(C)]
+        struct Sgl {
+            nr: u32,
+            nr_out: u32,
+            iovs: *mut RawIov,
+        }
+        let f: unsafe extern "C" fn(
+            RawHandle,
+            RawHandle,
+            *mut Iod,
+            *mut Sgl,
+            *mut libc::c_void,
+        ) -> libc::c_int = self.sym("daos_array_read");
+        let mut range = Range {
+            idx: index,
+            len: cells,
+        };
+        let mut iod = Iod {
+            nr: 1,
+            rgs: &mut range,
+            nr_short_read: RAW_MARK,
+            nr_read: RAW_MARK,
+        };
+        let mut iov = RawIov {
+            buf: dst.as_mut_ptr().cast(),
+            buf_len: dst.len(),
+            len: dst.len(),
+        };
+        let mut sgl = Sgl {
+            nr: 1,
+            nr_out: 0,
+            iovs: &mut iov,
+        };
+        // SAFETY: the prototype of daos_array_read; a live array handle;
+        // descriptors over locals and `dst`; ev NULL.
+        let rc = unsafe {
+            f(
+                RawHandle { cookie: oh },
+                RawHandle { cookie: 0 },
+                &mut iod,
+                &mut sgl,
+                std::ptr::null_mut(),
+            )
+        };
+        (rc, iod.nr_read, iod.nr_short_read)
+    }
+
     /// `daos_obj_query_key` of the mock, for [`raw_query`].
     pub fn query_fn(&self) -> RawQueryFn {
         self.sym("daos_obj_query_key")
