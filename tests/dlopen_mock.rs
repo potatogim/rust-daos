@@ -1916,6 +1916,77 @@ fn nothing_found_through_the_library() {
     tx.close().unwrap();
 }
 
+/// The record extent of a byte akey: what reaches the library.
+fn record_extent_of_a_byte_akey_through_the_library() {
+    use daos::obj::{Extreme, KeyLevel, Recx};
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let pool = Pool::connect("pool").unwrap();
+    pool.create_container(&ContainerCreate::new().label("x"))
+        .unwrap();
+    let c = pool.open_container("x").unwrap();
+    // The akey at an odd offset of a larger buffer.
+    let storage = [0xEEu8, 0x00, 0x01, b'a', 0xEE];
+    let akey = &storage[1..4];
+    let o = c
+        .object(new_oid(&c, ObjectType::DkeyUint64), OpenMode::ReadWrite)
+        .unwrap();
+    o.write_records(None, &u64_key(5), akey, 1, 10, b"abcd")
+        .unwrap();
+    o.write_records(None, &u64_key(7), akey, 1, 3, b"ab")
+        .unwrap();
+    o.write_records(None, &u64_key(7), akey, 1, 40, b"abcdef")
+        .unwrap();
+    o.put_single(None, &u64_key(9), b"other", b"v").unwrap();
+    let find = KeyLevel::Find;
+    for (which, dkey, want) in [
+        (Extreme::Max, find, (7, Recx::new(40, 6))),
+        (Extreme::Min, find, (5, Recx::new(10, 4))),
+        (Extreme::Max, KeyLevel::Given(7), (7, Recx::new(40, 6))),
+        (Extreme::Min, KeyLevel::Given(7), (7, Recx::new(3, 2))),
+    ] {
+        let before = ctl.trace();
+        assert_eq!(o.query_recx(None, which, dkey, akey).unwrap(), Some(want));
+        assert_eq!(&ctl.trace()[before.len()..], "daos_obj_query_key\n");
+        let [flags, dkey_at, dkey_len, dkey_room, akey_at, akey_len, akey_room] = ctl.last_query();
+        let extreme = match which {
+            Extreme::Max => RAW_GET_MAX,
+            _ => RAW_GET_MIN,
+        };
+        let looked_for = match dkey {
+            KeyLevel::Find => RAW_GET_DKEY,
+            _ => 0,
+        };
+        // The akey is given, never looked for; it is the caller's slice.
+        assert_eq!(flags, extreme | looked_for | RAW_GET_RECX);
+        assert_eq!(akey_at, akey.as_ptr() as u64);
+        assert_eq!((akey_len, akey_room), (3, 3));
+        assert_eq!(dkey_at % 8, 0);
+        assert_eq!((dkey_len, dkey_room), (8, 8));
+    }
+    let empty = c
+        .object(new_oid(&c, ObjectType::DkeyUint64), OpenMode::ReadWrite)
+        .unwrap();
+    assert_eq!(
+        empty.query_recx(None, Extreme::Max, find, akey).unwrap(),
+        None
+    );
+    let zero = c
+        .object(new_oid(&c, ObjectType::DkeyUint64), OpenMode::ReadWrite)
+        .unwrap();
+    zero.write_records(None, &u64_key(0), akey, 1, 4, b"ab")
+        .unwrap();
+    assert_eq!(
+        zero.query_recx(None, Extreme::Max, find, akey).unwrap(),
+        Some((0, Recx::new(4, 2)))
+    );
+    assert_eq!(
+        o.query_recx(None, Extreme::Max, KeyLevel::Given(9), akey)
+            .unwrap(),
+        None
+    );
+}
+
 fn libdaos_lazy_missing_group() {
     init_mock(MockVariant::NoKv);
     let c = Container::open("pool", "c").unwrap();
@@ -2234,6 +2305,10 @@ fn main() {
         ),
         case("stats_before_init_are_zero", stats_before_init_are_zero),
         case("libdaos_walk_and_close_order", libdaos_walk_and_close_order),
+        case(
+            "record_extent_of_a_byte_akey_through_the_library",
+            record_extent_of_a_byte_akey_through_the_library,
+        ),
         case(
             "nothing_found_through_the_library",
             nothing_found_through_the_library,

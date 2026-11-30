@@ -755,6 +755,235 @@ fn key_queries_follow_the_allow_list() {
     }
 }
 
+/// A short binary akey.
+const BYTE_AKEY: [u8; 3] = [0x00, 0x01, b'a'];
+
+/// Dkey 5 holds records 10..14 under [`BYTE_AKEY`], dkey 7 records 3..5
+/// and 40..46, dkey 9 only another akey.
+fn extent_tree(c: &Container, class: ObjectClass) -> daos::obj::Object {
+    let o = c
+        .object(
+            oid_of(c, ObjectType::DkeyUint64, class),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    o.write_records(None, &u64_key(5), &BYTE_AKEY, 1, 10, b"abcd")
+        .unwrap();
+    o.write_records(None, &u64_key(7), &BYTE_AKEY, 1, 3, b"ab")
+        .unwrap();
+    o.write_records(None, &u64_key(7), &BYTE_AKEY, 1, 40, b"abcdef")
+        .unwrap();
+    o.put_single(None, &u64_key(9), b"other", b"v").unwrap();
+    o.write_records(None, &u64_key(7), b"second", 1, 900, b"zz")
+        .unwrap();
+    o
+}
+
+#[test]
+fn record_extent_of_a_byte_akey() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = extent_tree(&c, ObjectClass::S1);
+    let q = |which, dkey| o.query_recx(None, which, dkey, &BYTE_AKEY).unwrap();
+    // Dkey 9 does not hold the akey and is passed over.
+    assert_eq!(q(Extreme::Max, KeyLevel::Find), Some((7, Recx::new(40, 6))));
+    assert_eq!(q(Extreme::Min, KeyLevel::Find), Some((5, Recx::new(10, 4))));
+    assert_eq!(
+        q(Extreme::Max, KeyLevel::Given(7)),
+        Some((7, Recx::new(40, 6)))
+    );
+    assert_eq!(
+        q(Extreme::Min, KeyLevel::Given(7)),
+        Some((7, Recx::new(3, 2)))
+    );
+}
+
+#[test]
+fn record_extent_absent_cases() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = extent_tree(&c, ObjectClass::S1);
+    let find = KeyLevel::Find;
+    for which in [Extreme::Max, Extreme::Min] {
+        // An akey no dkey holds; a dkey that is not there; a dkey without
+        // the akey; an akey that holds a single value.
+        let (n, r) = counted(&mem, || o.query_recx(None, which, find, b"none"));
+        assert_eq!((n, r.unwrap()), ((1, 0), None));
+        for (dkey, akey) in [(6u64, &BYTE_AKEY[..]), (9, &BYTE_AKEY[..]), (9, b"other")] {
+            let (n, r) = counted(&mem, || {
+                o.query_recx(None, which, KeyLevel::Given(dkey), akey)
+            });
+            assert_eq!((n, r.unwrap()), ((1, 0), None), "{dkey} {akey:?}");
+        }
+        let (n, r) = counted(&mem, || o.query_recx(None, which, find, b"other"));
+        assert_eq!((n, r.unwrap()), ((1, 0), None));
+    }
+    // An object without any dkey; the key 0 is a key.
+    let empty = c
+        .object(oid(&c, ObjectType::DkeyUint64), OpenMode::ReadWrite)
+        .unwrap();
+    let zero = c
+        .object(oid(&c, ObjectType::DkeyUint64), OpenMode::ReadWrite)
+        .unwrap();
+    zero.write_records(None, &u64_key(0), &BYTE_AKEY, 1, 4, b"ab")
+        .unwrap();
+    for which in [Extreme::Max, Extreme::Min] {
+        let (n, r) = counted(&mem, || empty.query_recx(None, which, find, &BYTE_AKEY));
+        assert_eq!((n, r.unwrap()), ((1, 0), None));
+        assert_eq!(
+            zero.query_recx(None, which, find, &BYTE_AKEY).unwrap(),
+            Some((0, Recx::new(4, 2)))
+        );
+    }
+    // Refused before any call.
+    let (n, r) = counted(&mem, || o.query_recx(None, Extreme::Max, find, b""));
+    assert!(matches!(r, Err(Error::InvalidArgument(_))) && n == (0, 0));
+    let hashed = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let (n, r) = counted(&mem, || {
+        hashed.query_recx(None, Extreme::Max, find, &BYTE_AKEY)
+    });
+    assert!(matches!(r, Err(Error::InvalidArgument(_))) && n == (0, 0));
+    // Integer akeys: 8 bytes, from any address.
+    let multi = c
+        .object(oid(&c, ObjectType::MultiUint64), OpenMode::ReadWrite)
+        .unwrap();
+    multi
+        .write_records(None, &u64_key(5), &u64_key(3), 1, 4, b"ab")
+        .unwrap();
+    let (n, r) = counted(&mem, || {
+        multi.query_recx(None, Extreme::Max, find, &BYTE_AKEY)
+    });
+    assert!(matches!(r, Err(Error::InvalidArgument(_))) && n == (0, 0));
+    let mut storage = [0u8; 16];
+    storage[1..9].copy_from_slice(&u64_key(3));
+    assert_eq!(
+        multi
+            .query_recx(None, Extreme::Max, find, &storage[1..9])
+            .unwrap(),
+        Some((5, Recx::new(4, 2)))
+    );
+    // Types whose records the servers keep directly under the dkey.
+    for ty in [
+        ObjectType::KvUint64,
+        ObjectType::Array,
+        ObjectType::ArrayAttr,
+        ObjectType::ArrayByte,
+    ] {
+        let flat = c.object(oid(&c, ty), OpenMode::ReadWrite).unwrap();
+        for dkey in [find, KeyLevel::Given(1)] {
+            let (n, r) = counted(&mem, || flat.query_recx(None, Extreme::Max, dkey, b"0"));
+            assert!(unsupported(&r) && n == (0, 0), "{ty:?}: {r:?}");
+        }
+    }
+}
+
+#[test]
+fn record_extent_follows_the_allow_list() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let forms = [
+        (Extreme::Max, KeyLevel::Find),
+        (Extreme::Min, KeyLevel::Find),
+        (Extreme::Max, KeyLevel::Given(7)),
+        (Extreme::Min, KeyLevel::Given(7)),
+    ];
+    let run = |o: &daos::obj::Object, tx: Option<&daos::tx::Tx<'_>>, pass: [bool; 4]| {
+        for ((which, dkey), pass) in forms.into_iter().zip(pass) {
+            let (n, r) = counted(&mem, || o.query_recx(tx, which, dkey, &BYTE_AKEY));
+            if pass {
+                assert!(r.unwrap().is_some(), "{which:?} {dkey:?}");
+                assert_eq!(n, (1, 0), "{which:?} {dkey:?}");
+            } else {
+                assert!(unsupported(&r), "{which:?} {dkey:?}: {r:?}");
+                assert_eq!(n, (0, 0), "{which:?} {dkey:?}");
+            }
+        }
+    };
+    let all = [true; 4];
+    let given = [false, false, true, true];
+    for class in [
+        ObjectClass::S1,
+        ObjectClass::RP_2G1,
+        ObjectClass::RP_3G1,
+        rp_xsf(),
+    ] {
+        run(&extent_tree(&c, class), None, all);
+    }
+    for class in [rp_2g2(), ObjectClass::SX] {
+        run(&extent_tree(&c, class), None, given);
+    }
+    run(
+        &extent_tree(&c, ObjectClass::EC_2P1G1),
+        None,
+        [false, false, true, false],
+    );
+    // In a transaction.
+    let snapshot_of = |o: &daos::obj::Object| {
+        let s = c.create_snapshot().unwrap();
+        // Written after the snapshot: not seen through it.
+        o.write_records(None, &u64_key(8), &BYTE_AKEY, 1, 0, b"a")
+            .unwrap();
+        c.snapshot_tx(s.epoch).unwrap()
+    };
+    for class in [ObjectClass::RP_3G1, rp_xsf()] {
+        let o = extent_tree(&c, class);
+        let tx = c.tx(TxMode::ReadOnly).unwrap();
+        run(&o, Some(&tx), given);
+        tx.close().unwrap();
+        let tx = snapshot_of(&o);
+        run(&o, Some(&tx), all);
+        tx.close().unwrap();
+    }
+    for class in [ObjectClass::S1, ObjectClass::RP_2G1] {
+        let o = extent_tree(&c, class);
+        let tx = c.tx(TxMode::ReadOnly).unwrap();
+        run(&o, Some(&tx), all);
+        tx.close().unwrap();
+    }
+}
+
+#[test]
+fn record_extent_and_transactions() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::DkeyUint64), OpenMode::ReadWrite)
+        .unwrap();
+    let dkey = u64_key(5);
+    let largest = |tx: Option<&daos::tx::Tx<'_>>| {
+        o.query_recx(tx, Extreme::Max, KeyLevel::Given(5), &BYTE_AKEY)
+            .unwrap()
+            .map(|(_, r)| r)
+    };
+    o.write_records(None, &dkey, &BYTE_AKEY, 1, 0, b"abcd")
+        .unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    o.write_records(Some(&tx), &dkey, &BYTE_AKEY, 1, 10, b"abcd")
+        .unwrap();
+    // A transaction does not see its own writes; nobody else does either.
+    assert_eq!(largest(Some(&tx)), Some(Recx::new(0, 4)));
+    assert_eq!(largest(None), Some(Recx::new(0, 4)));
+    tx.commit().unwrap();
+    assert_eq!(largest(None), Some(Recx::new(10, 4)));
+    // A committed transaction is refused before any call.
+    let n = queries(&mem);
+    assert!(o
+        .query_recx(Some(&tx), Extreme::Max, KeyLevel::Given(5), &BYTE_AKEY)
+        .is_err());
+    assert_eq!(queries(&mem), n);
+    tx.close().unwrap();
+    // The transaction reaches the library: a snapshot answers for itself.
+    let s = c.create_snapshot().unwrap();
+    o.write_records(None, &dkey, &BYTE_AKEY, 1, 20, b"abcd")
+        .unwrap();
+    let tx = c.snapshot_tx(s.epoch).unwrap();
+    assert_eq!(largest(Some(&tx)), Some(Recx::new(10, 4)));
+    assert_eq!(largest(None), Some(Recx::new(20, 4)));
+    tx.close().unwrap();
+}
+
 #[test]
 fn enumeration_batches_growth_and_limits() {
     let mem = backend();

@@ -9,6 +9,10 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 ### Added
+- `Object::query_recx`: the largest or smallest record extent of an akey
+  that may be a byte akey, under an integer dkey that is found or given.
+  Offered for the object types `DkeyUint64` and `MultiUint64`; which queries
+  are passed on follows the rules of `query_key`.
 - Error classification: `Error::class()` returns an `ErrorClass` (`NotFound`,
   `AlreadyExists`, `PermissionDenied`, `InvalidInput`, `NoSpace`, `TimedOut`,
   `Unreachable`, `Busy`, `TryAgain`, `TxRestart`, `StaleHandle`,
@@ -203,7 +207,8 @@ minor-version change and are listed here.
   run joins records written by separate calls next to each other, where
   DAOS returns the extent of one write as it was stored: a start and a
   length seen on the backend are not what a real system returns for
-  extents written one by one.
+  extents written one by one. In a
+  transaction it answers from committed data, as DAOS does.
 - A request that joins a container probe of another thread while that
   thread is already asking the pool, and that holds a result for the same
   pool itself, concludes from that result and no longer waits for a second

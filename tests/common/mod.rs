@@ -830,6 +830,80 @@ pub fn raw_query(
     }
 }
 
+/// `daos_iod_t`.
+#[repr(C)]
+pub struct RawIod {
+    pub name: RawIov,
+    pub ty: u32,
+    pub size: u64,
+    pub flags: u64,
+    pub nr: u32,
+    pub recxs: *mut RawRecx,
+}
+
+/// `daos_obj_update` of a library.
+pub type RawUpdateFn = unsafe extern "C" fn(
+    RawHandle,
+    RawHandle,
+    u64,
+    *mut RawIov,
+    libc::c_uint,
+    *mut RawIod,
+    *mut libc::c_void,
+    *mut libc::c_void,
+) -> libc::c_int;
+
+/// Punch `count` records from `index` on under integer dkey `dkey` and
+/// `akey`, directly in a library: an update of that extent with record
+/// size 0 and no buffer. Returns what the library returned.
+pub fn raw_punch_records(
+    f: RawUpdateFn,
+    oh: u64,
+    dkey: u64,
+    akey: &[u8],
+    index: u64,
+    count: u64,
+) -> i32 {
+    let mut d = dkey;
+    let mut dkey = RawIov {
+        buf: (&mut d as *mut u64).cast(),
+        buf_len: 8,
+        len: 8,
+    };
+    let mut recx = RawRecx {
+        idx: index,
+        nr: count,
+    };
+    let mut iod = RawIod {
+        name: RawIov {
+            buf: akey.as_ptr() as *mut libc::c_void,
+            buf_len: akey.len(),
+            len: akey.len(),
+        },
+        // DAOS_IOD_ARRAY
+        ty: 2,
+        size: 0,
+        flags: 0,
+        nr: 1,
+        recxs: &mut recx,
+    };
+    // SAFETY: the prototype of daos_obj_update; a live object handle; one
+    // iod with one extent, all locals that outlive the call; no buffers
+    // (record size 0); ev NULL.
+    unsafe {
+        f(
+            RawHandle { cookie: oh },
+            RawHandle { cookie: 0 },
+            0,
+            &mut dkey,
+            1,
+            &mut iod,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+}
+
 pub struct MockCtl {
     lib: libloading::Library,
 }
@@ -1033,6 +1107,17 @@ impl MockCtl {
         let f: unsafe extern "C" fn(RawHandle, *mut libc::c_void) -> libc::c_int = self.sym(op);
         // SAFETY: the prototype of these four calls; ev NULL.
         unsafe { f(RawHandle { cookie: th }, std::ptr::null_mut()) }
+    }
+
+    /// What the last `daos_obj_query_key` was called with: the flags and,
+    /// for the dkey and then the akey, the buffer address, `iov_len` and
+    /// `iov_buf_len`.
+    pub fn last_query(&self) -> [u64; 7] {
+        let f: unsafe extern "C" fn(*mut u64) = self.sym("mock_last_query");
+        let mut out = [0u64; 7];
+        // SAFETY: room for the seven values the mock writes.
+        unsafe { f(out.as_mut_ptr()) };
+        out
     }
 
     /// `daos_obj_query_key` of the mock, for [`raw_query`].

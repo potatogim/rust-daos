@@ -2194,6 +2194,18 @@ query_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey, 
 	}
 }
 
+/* What the last daos_obj_query_key was called with: the flags and, for the
+ * dkey and then the akey, the buffer address, iov_len and iov_buf_len. */
+static uint64_t last_query[7];
+
+void
+mock_last_query(uint64_t *out)
+{
+	pthread_mutex_lock(&lock);
+	memcpy(out, last_query, sizeof(last_query));
+	pthread_mutex_unlock(&lock);
+}
+
 int
 daos_obj_query_key(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey,
 		   d_iov_t *akey, daos_recx_t *recx, void *ev)
@@ -2201,6 +2213,15 @@ daos_obj_query_key(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *
 	MOCK_ENTER("daos_obj_query_key");
 	if (ev)
 		return -DER_INVAL;
+	pthread_mutex_lock(&lock);
+	last_query[0] = flags;
+	last_query[1] = dkey ? (uint64_t)(uintptr_t)dkey->iov_buf : 0;
+	last_query[2] = dkey ? dkey->iov_len : 0;
+	last_query[3] = dkey ? dkey->iov_buf_len : 0;
+	last_query[4] = akey ? (uint64_t)(uintptr_t)akey->iov_buf : 0;
+	last_query[5] = akey ? akey->iov_len : 0;
+	last_query[6] = akey ? akey->iov_buf_len : 0;
+	pthread_mutex_unlock(&lock);
 	LOCKED(query_locked(oh, th, flags, dkey, akey, recx));
 }
 

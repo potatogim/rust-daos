@@ -1071,6 +1071,279 @@ fn key_queries_that_find_nothing() {
     }
 }
 
+/// A short binary akey.
+const BYTE_AKEY: [u8; 3] = [0x00, 0x01, b'a'];
+
+/// Dkey 5 holds records 10..14 under [`BYTE_AKEY`], dkey 7 records 3..5
+/// and 40..46, dkey 9 only another akey.
+fn extent_tree(c: &Container, class: ObjectClass) -> daos::obj::Object {
+    let o = c
+        .object(oid(c, ObjectType::DkeyUint64, class), OpenMode::ReadWrite)
+        .unwrap();
+    o.write_records(None, &u64_key(5), &BYTE_AKEY, 1, 10, b"abcd")
+        .unwrap();
+    o.write_records(None, &u64_key(7), &BYTE_AKEY, 1, 3, b"ab")
+        .unwrap();
+    o.write_records(None, &u64_key(7), &BYTE_AKEY, 1, 40, b"abcdef")
+        .unwrap();
+    o.put_single(None, &u64_key(9), b"other", b"v").unwrap();
+    o
+}
+
+/// The record extent of a byte akey, on objects of class `S1`.
+fn record_extent_of_a_byte_akey() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let o = extent_tree(&c, ObjectClass::S1);
+    let find = KeyLevel::Find;
+    for (which, dkey, want) in [
+        (Extreme::Max, find, (7, Recx::new(40, 6))),
+        (Extreme::Min, find, (5, Recx::new(10, 4))),
+        (Extreme::Max, KeyLevel::Given(7), (7, Recx::new(40, 6))),
+        (Extreme::Min, KeyLevel::Given(7), (7, Recx::new(3, 2))),
+    ] {
+        let r = o.query_recx(None, which, dkey, &BYTE_AKEY);
+        println!("{which:?} {dkey:?}: {r:?}");
+        assert_eq!(r.unwrap(), Some(want));
+    }
+    for (what, dkey, akey) in [
+        (
+            "an akey with a single value",
+            KeyLevel::Given(9),
+            &b"other"[..],
+        ),
+        ("an akey no dkey holds", find, &b"none"[..]),
+        (
+            "a dkey without the akey",
+            KeyLevel::Given(9),
+            &BYTE_AKEY[..],
+        ),
+        (
+            "a dkey that is not there",
+            KeyLevel::Given(6),
+            &BYTE_AKEY[..],
+        ),
+    ] {
+        let r = o.query_recx(None, Extreme::Max, dkey, akey);
+        println!("{what}: {r:?}");
+        assert_eq!(r.unwrap(), None, "{what}");
+    }
+    let empty = c
+        .object(
+            oid(&c, ObjectType::DkeyUint64, ObjectClass::S1),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    let zero = c
+        .object(
+            oid(&c, ObjectType::DkeyUint64, ObjectClass::S1),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    zero.write_records(None, &u64_key(0), &BYTE_AKEY, 1, 4, b"ab")
+        .unwrap();
+    for which in [Extreme::Max, Extreme::Min] {
+        let r = empty.query_recx(None, which, find, &BYTE_AKEY);
+        println!("no dkey, {which:?}: {r:?}");
+        assert_eq!(r.unwrap(), None);
+        let r = zero.query_recx(None, which, find, &BYTE_AKEY);
+        println!("only dkey 0, {which:?}: {r:?}");
+        assert_eq!(r.unwrap(), Some((0, Recx::new(4, 2))));
+    }
+    // A write in an open transaction is seen after the commit only.
+    let t = c
+        .object(
+            oid(&c, ObjectType::DkeyUint64, ObjectClass::S1),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    let largest = |tx: Option<&daos::tx::Tx<'_>>| {
+        t.query_recx(tx, Extreme::Max, KeyLevel::Given(5), &BYTE_AKEY)
+            .unwrap()
+            .map(|(_, r)| r)
+    };
+    t.write_records(None, &u64_key(5), &BYTE_AKEY, 1, 0, b"abcd")
+        .unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    t.write_records(Some(&tx), &u64_key(5), &BYTE_AKEY, 1, 10, b"abcd")
+        .unwrap();
+    let (inside, outside) = (largest(Some(&tx)), largest(None));
+    println!("before the commit: in the transaction {inside:?}, outside {outside:?}");
+    assert_eq!(inside, Some(Recx::new(0, 4)));
+    assert_eq!(outside, Some(Recx::new(0, 4)));
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    let after = largest(None);
+    println!("after the commit: {after:?}");
+    assert_eq!(after, Some(Recx::new(10, 4)));
+}
+
+/// The dkey of a replicated object with one group. Such an object is asked
+/// at one shard, also when the library sends the query as a collective
+/// request.
+fn multi_engine_largest_dkey_of_one_replicated_group() {
+    let (_e, pool) = setup();
+    require_engines(&pool, 3, "RP_3G1");
+    let tc = rank_level_container(&pool);
+    let c = tc.open();
+    let object = |class: ObjectClass, dkeys: &[u64]| {
+        let o = c
+            .object(oid(&c, ObjectType::DkeyUint64, class), OpenMode::ReadWrite)
+            .unwrap();
+        for d in dkeys {
+            o.write_records(None, &u64_key(*d), &BYTE_AKEY, 1, 4, b"ab")
+                .unwrap();
+        }
+        o
+    };
+    for class in [ObjectClass::RP_3G1, ObjectClass::RP_2G1] {
+        for (dkeys, want) in [(&[][..], None), (&[0][..], Some(0)), (&[5][..], Some(5))] {
+            let o = object(class, dkeys);
+            let max = o.max_dkey_u64(None);
+            let min = o
+                .query_key(None, KeyQuery::dkey(Extreme::Min))
+                .map(|r| r.map(|r| r.dkey));
+            let extent = o.query_recx(None, Extreme::Max, KeyLevel::Find, &BYTE_AKEY);
+            println!(
+                "{class:?} dkeys {dkeys:?}: largest {max:?}, smallest {min:?}, extent {extent:?}"
+            );
+            assert_eq!(max.unwrap(), want);
+            assert_eq!(min.unwrap(), want);
+            assert_eq!(extent.unwrap(), want.map(|d| (d, Recx::new(4, 2))));
+        }
+    }
+    // In a transaction, three replicas: only a snapshot transaction.
+    let o = object(ObjectClass::RP_3G1, &[5]);
+    let tx = c.tx(TxMode::ReadOnly).unwrap();
+    let r = o.max_dkey_u64(Some(&tx));
+    println!("RP_3G1, new transaction: {r:?}");
+    assert!(matches!(r, Err(Error::Unsupported { .. })), "{r:?}");
+    let mut buf = [0u8; 2];
+    o.read_records(Some(&tx), &u64_key(5), &BYTE_AKEY, 1, 4, &mut buf)
+        .unwrap();
+    let r = o.max_dkey_u64(Some(&tx));
+    println!("RP_3G1, the same transaction after a fetch: {r:?}");
+    assert!(matches!(r, Err(Error::Unsupported { .. })), "{r:?}");
+    tx.close().unwrap();
+    let snapshot = c.create_snapshot().unwrap();
+    o.write_records(None, &u64_key(9), &BYTE_AKEY, 1, 4, b"ab")
+        .unwrap();
+    let tx = c.snapshot_tx(snapshot.epoch).unwrap();
+    let (through, plain) = (o.max_dkey_u64(Some(&tx)), o.max_dkey_u64(None));
+    println!("RP_3G1: through the snapshot {through:?}, without a transaction {plain:?}");
+    assert_eq!(through.unwrap(), Some(5));
+    assert_eq!(plain.unwrap(), Some(9));
+    tx.close().unwrap();
+    // Two replicas are always asked shard by shard: any transaction.
+    let o = object(ObjectClass::RP_2G1, &[5]);
+    let tx = c.tx(TxMode::ReadOnly).unwrap();
+    let r = o.max_dkey_u64(Some(&tx));
+    let epoch = tx.epoch();
+    println!("RP_2G1, new transaction: {r:?}, epoch {epoch:?}");
+    assert_eq!(r.unwrap(), Some(5));
+    assert!(epoch.is_ok());
+    tx.close().unwrap();
+}
+
+/// The largest extent of two given keys on an erasure-code object: its end
+/// is exact, also where a shard reports a whole stripe.
+fn multi_engine_record_extent_on_erasure_code() {
+    const CELL: u64 = 1 << 16;
+    let (_e, pool) = setup();
+    require_engines(&pool, 3, "EC_2P1G1");
+    let tc = TestCont::create(
+        &pool,
+        "",
+        ContainerCreate::new()
+            .redundancy_factor(1)
+            .redundancy_level(RedundancyLevel::Rank)
+            .ec_cell_size(CELL),
+    );
+    let c = tc.open();
+    let class = ObjectClass::EC_2P1G1;
+    let o = c
+        .object(oid(&c, ObjectType::DkeyUint64, class), OpenMode::ReadWrite)
+        .unwrap();
+    let m = c
+        .object(oid(&c, ObjectType::MultiUint64, class), OpenMode::ReadWrite)
+        .unwrap();
+    // Dkey 6: an extent in the first data cell and one in the second.
+    // Dkey 3: one extent in the first cell.
+    for (dkey, index) in [(6u64, 10u64), (6, CELL + 20), (3, 30)] {
+        o.write_records(None, &u64_key(dkey), &BYTE_AKEY, 1, index, b"abcd")
+            .unwrap();
+        m.write_records(None, &u64_key(dkey), &u64_key(3), 1, index, b"abcd")
+            .unwrap();
+    }
+    for (dkey, end) in [(6u64, CELL + 24), (3, 34)] {
+        let r = o.query_recx(None, Extreme::Max, KeyLevel::Given(dkey), &BYTE_AKEY);
+        println!("dkey {dkey}, byte akey: {r:?}");
+        let (found, recx) = r.unwrap().unwrap();
+        assert_eq!((found, recx.index + recx.count), (dkey, end));
+        let r = m.max_recx(None, dkey, 3);
+        println!("dkey {dkey}, integer akey: {r:?}");
+        let recx = r.unwrap().unwrap();
+        assert_eq!(recx.index + recx.count, end);
+    }
+    let r = o.query_recx(None, Extreme::Max, KeyLevel::Given(6), b"none");
+    println!("an akey that is not there: {r:?}");
+    assert_eq!(r.unwrap(), None);
+    let r = o.query_recx(None, Extreme::Max, KeyLevel::Given(7), &BYTE_AKEY);
+    println!("a dkey that is not there: {r:?}");
+    assert_eq!(r.unwrap(), None);
+
+    // One full stripe written in one call, then its last record punched.
+    // Dkey 4 puts the parity cell on the first shard of the group, which
+    // the query asks together with the first data cell only: the end then
+    // comes from the parity extent as the newer punch cuts it.
+    let stripe = 2 * CELL;
+    o.write_records(
+        None,
+        &u64_key(4),
+        &BYTE_AKEY,
+        1,
+        0,
+        &pattern(stripe as usize, 3),
+    )
+    .unwrap();
+    let rc = raw_punch_records(
+        library_update_fn(),
+        o.as_raw(),
+        4,
+        &BYTE_AKEY,
+        stripe - 1,
+        1,
+    );
+    assert_eq!(rc, 0, "punch of the last record of the stripe");
+    let r = o.query_recx(None, Extreme::Max, KeyLevel::Given(4), &BYTE_AKEY);
+    println!("a full stripe of {stripe} records without its last one: {r:?}");
+    let (_, recx) = r.unwrap().unwrap();
+    assert_eq!(recx.index + recx.count, stripe - 1);
+
+    for r in [
+        o.max_dkey_u64(None).map(|_| ()),
+        o.query_recx(None, Extreme::Max, KeyLevel::Find, &BYTE_AKEY)
+            .map(|_| ()),
+        o.query_recx(None, Extreme::Min, KeyLevel::Given(6), &BYTE_AKEY)
+            .map(|_| ()),
+        m.query_key(None, KeyQuery::dkey(Extreme::Max).akey(KeyLevel::Find))
+            .map(|_| ()),
+    ] {
+        assert!(matches!(r, Err(Error::Unsupported { .. })), "{r:?}");
+    }
+}
+
+/// `daos_obj_update` of the loaded library, for raw calls.
+fn library_update_fn() -> RawUpdateFn {
+    // SAFETY: the prototype of daos_obj_update.
+    unsafe {
+        *loaded_library()
+            .get::<RawUpdateFn>(b"daos_obj_update")
+            .expect("daos_obj_update")
+    }
+}
+
 /// The library the crate has loaded, opened once more by the name or path
 /// it was loaded from (`RUST_DAOS_LIBDFS` or the default name). The
 /// handle is kept for the life of the process.
@@ -2072,6 +2345,15 @@ fn main() {
         case(
             "key_queries_that_find_nothing",
             key_queries_that_find_nothing,
+        ),
+        case("record_extent_of_a_byte_akey", record_extent_of_a_byte_akey),
+        case(
+            "multi_engine_largest_dkey_of_one_replicated_group",
+            multi_engine_largest_dkey_of_one_replicated_group,
+        ),
+        case(
+            "multi_engine_record_extent_on_erasure_code",
+            multi_engine_record_extent_on_erasure_code,
         ),
         case(
             "helper_dkey_query_of_a_wide_object",

@@ -169,10 +169,8 @@ pub enum KeyLevel {
 }
 
 /// Query of [`Object::query_key`]. Integer keys only (as `daos_obj_query_key`
-/// documents). libdaos also accepts a given byte akey for the record extent
-/// (the array size query does that); this version cannot express it, so the
-/// extent of a byte akey of a `DkeyUint64`, `KvUint64` or array object
-/// cannot be queried.
+/// documents). The record extent of a byte akey is found with
+/// [`Object::query_recx`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KeyQuery {
@@ -638,6 +636,72 @@ impl Object {
             akey: want_akey.then_some(akey_val),
             recx,
         }))
+    }
+
+    /// The largest or smallest record extent of `akey`, which may be a
+    /// byte akey (`daos_obj_query_key` with the akey given). The dkey is an
+    /// integer: found ([`KeyLevel::Find`]) or given. Returns the dkey and
+    /// the extent, or `None` when nothing was found: no dkey holds records
+    /// under the akey, or the given dkey does not.
+    ///
+    /// Offered for the object types [`ObjectType::DkeyUint64`] and
+    /// [`ObjectType::MultiUint64`] (there the akey is 8 bytes). On the
+    /// array types and on [`ObjectType::KvUint64`] the servers keep the
+    /// value directly under the dkey and do not look at the akey of a
+    /// query, so the call is [`Error::Unsupported`] there; the size of an
+    /// array is [`Array::size`](crate::array::Array::size).
+    ///
+    /// Which queries are passed on follows the table of
+    /// [`Object::query_key`]: a dkey is found only on the objects named at
+    /// [`KeyLevel::Find`]; with a given dkey the largest extent is answered
+    /// for every object and the smallest for every object that is not of
+    /// an erasure-code class. On an erasure-code object only the end of the
+    /// extent (`index + count`) is exact.
+    ///
+    /// A write made in an open transaction is not seen by a query in that
+    /// transaction: DAOS does not read the uncommitted changes of a
+    /// transaction back.
+    pub fn query_recx(
+        &self,
+        tx: Option<&Tx<'_>>,
+        which: Extreme,
+        dkey: KeyLevel,
+        akey: &[u8],
+    ) -> Result<Option<(u64, Recx)>> {
+        let (th, _pass) = self.begin(tx, false)?;
+        let (dint, aint) = self.key_types();
+        if !dint {
+            return Err(Error::InvalidArgument(
+                "query_recx needs an object type with integer dkeys",
+            ));
+        }
+        let ty = self.inner.oid.object_type();
+        if ty.is_some_and(|t| t.is_array() || t.is_kv()) {
+            return Err(Error::Unsupported {
+                what: "the record extent of an akey on array and flat key-value object types",
+            });
+        }
+        let key = Key::new(akey, aint)?;
+        self.check_query(tx, which, dkey, AkeyAsk::Given, true)?;
+        let mut flags = sys::DAOS_GET_RECX
+            | match which {
+                Extreme::Max => sys::DAOS_GET_MAX,
+                Extreme::Min => sys::DAOS_GET_MIN,
+            };
+        let mut dkey_val = match dkey {
+            KeyLevel::Find => {
+                flags |= sys::DAOS_GET_DKEY;
+                0
+            }
+            KeyLevel::Given(v) => v,
+        };
+        let mut akey_iov = key.iov();
+        // SAFETY: the akey is given (no `DAOS_GET_AKEY`), so libdaos only
+        // reads it; `key` holds the caller's bytes or an aligned copy and
+        // lives until the call returned.
+        let found =
+            unsafe { self.query_native(tx, th, flags, &mut dkey_val, &mut akey_iov, true) }?;
+        Ok(found.flatten().map(|recx| (dkey_val, recx)))
     }
 
     /// Refuse a key query that is not in the table of

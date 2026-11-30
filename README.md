@@ -551,10 +551,14 @@ Things to know:
   `Error::BufferTooSmall` with the needed size.
 - Key enumeration order is unspecified; collect and sort when order matters.
   `query_key` finds the largest or smallest integer key. It takes integer
-  keys only, so the largest record extent of a byte akey (on `DkeyUint64`,
-  `KvUint64` and array objects) cannot be queried in this version.
-- `query_key`, `max_dkey_u64` and `max_recx` pass a query to the library
-  only where its answer can be relied on; any other query is
+  keys only; `query_recx` finds the largest or smallest record extent of an
+  akey that may be a byte akey, under a dkey that is found or given. It is
+  offered for the object types `DkeyUint64` and `MultiUint64`: on the array
+  types and on `KvUint64` the servers do not look at the akey of such a
+  query (`Array::size` answers for arrays). A query in a transaction does
+  not see the writes of that transaction.
+- `query_key`, `max_dkey_u64`, `max_recx` and `query_recx` pass a query to
+  the library only where its answer can be relied on; any other query is
   `Error::Unsupported` and makes no call:
 
   | dkey | akey | extent | which objects |
@@ -933,8 +937,7 @@ have their own registry.
 - Not offered: event queues and asynchronous calls, container attributes,
   ACLs, pool properties, renaming containers (`set_label`), named snapshots,
   extent maps (`daos_iom_t`), handle sharing between processes, management
-  calls (pool create and destroy), `query_key` on byte akeys, conditional
-  punch (`DAOS_COND_PUNCH`).
+  calls (pool create and destroy), conditional punch (`DAOS_COND_PUNCH`).
 - The MR cache state reflects the environment before this crate's
   `daos_init`. When another component initialised libdaos earlier, or the
   servers supply `CRT_MRC_ENABLE`, the state, and the strict option that

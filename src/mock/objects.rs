@@ -198,6 +198,22 @@ impl DaosInner {
         self.objs.conts.get(&cont)?.objects.get(&oid)
     }
 
+    /// The object as the servers have it: the snapshot of a snapshot
+    /// transaction, else the committed object, never the writes staged in a
+    /// transaction.
+    fn committed_view(
+        &self,
+        th: daos_handle_t,
+        cont: [u8; 16],
+        oid: (u64, u64),
+    ) -> Option<&ObjData> {
+        let store = self.objs.conts.get(&cont)?;
+        match self.objs.txs.get(&th.cookie).and_then(|t| t.snapshot) {
+            Some(e) => store.snapshots.get(&e)?.get(&oid),
+            None => store.objects.get(&oid),
+        }
+    }
+
     /// The object for a write: the transaction's copy, or the container's.
     fn write_view(&mut self, th: daos_handle_t, cont: [u8; 16], oid: (u64, u64)) -> &mut ObjData {
         self.objs.epoch += 1;
@@ -689,6 +705,9 @@ impl DaosInner {
     /// looked at only when the akey or the extent is queried. An akey that
     /// is looked for under a given dkey is not written back.
     ///
+    /// In a transaction the query reads what is committed, or the snapshot
+    /// of a snapshot transaction, never the writes staged in it.
+    ///
     /// Not modelled: the collective request of a large object (no dkey 0
     /// for a target without a result), the flat dkeys of array and flat KV
     /// types (the akey is always looked at here), and the shards of an
@@ -760,7 +779,12 @@ impl DaosInner {
             // it looks for the dkey.
             unsafe { (*dkey).iov_len = 0 };
         }
-        let o = self.read_view(th, cont, oid).cloned().unwrap_or_default();
+        // What is committed (or the snapshot): DAOS does not read the
+        // changes of a transaction back in that transaction.
+        let o = self
+            .committed_view(th, cont, oid)
+            .cloned()
+            .unwrap_or_default();
         // The run of consecutive record indices around the extreme one. It
         // joins extents written by separate calls; VOS returns the extent
         // of one stored write.
