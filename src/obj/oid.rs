@@ -27,6 +27,27 @@ const META_SHIFT: u32 = 32;
 const OC_REDUN_SHIFT: u32 = 24;
 /// First redundancy value after the erasure-code range (`OC_BACK_COMPAT`).
 const OC_BACK_COMPAT: u32 = 50;
+/// `OC_RP_XSF` (`daos_obj_class.h`): one group whose number of replicas is
+/// chosen from the pool when an object is made.
+const OC_RP_XSF: u32 = 80;
+
+/// How an object is placed, as far as its id tells: what a key query needs
+/// to know about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// Without redundancy or replicated: the number of groups, and the
+    /// number of all shards when the id shows it (`RP_XSF` does not).
+    Plain {
+        /// Redundancy groups.
+        groups: u32,
+        /// Shards of all groups.
+        shards: Option<u32>,
+    },
+    /// An erasure-code class.
+    ErasureCode,
+    /// A redundancy value this crate does not know.
+    Unknown,
+}
 
 /// A DAOS object identifier (`daos_obj_id_t`).
 ///
@@ -122,6 +143,28 @@ impl ObjectId {
             groups: self.groups(),
             shards_per_group: redundancy.shards(),
         })
+    }
+
+    /// The placement of the object by its id (see [`Placement`]).
+    pub(crate) fn placement(self) -> Placement {
+        if self.is_erasure_coded() {
+            return Placement::ErasureCode;
+        }
+        if let Some(g) = self.geometry() {
+            return Placement::Plain {
+                groups: g.groups,
+                shards: Some(g.groups.saturating_mul(g.shards_per_group)),
+            };
+        }
+        // `daos_oclass_fit_max` writes redundancy 0 and the class id as the
+        // group count for the classes below `OC_S1`.
+        if self.ord() == 0 && self.groups() == OC_RP_XSF {
+            return Placement::Plain {
+                groups: 1,
+                shards: None,
+            };
+        }
+        Placement::Unknown
     }
 
     /// The shards of one redundancy group: 1 without redundancy, the number

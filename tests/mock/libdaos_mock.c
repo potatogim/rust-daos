@@ -1244,6 +1244,7 @@ typedef struct {
 #define COND_AKEY_UPD 32u
 #define COND_AKEY_GET 64u
 #define GET_MAX       1u
+#define GET_MIN       2u
 #define GET_DKEY      4u
 #define GET_AKEY      8u
 #define GET_RECX      16u
@@ -2019,79 +2020,178 @@ daos_obj_list_akey(daos_handle_t oh, daos_handle_t th, d_iov_t *dkey, uint32_t *
 	LOCKED(list_locked(oh, th, dkey, nr, kds, sgl, anchor));
 }
 
+/* A committed record of object o. */
+static int
+q_rec(const struct objh *o, const struct rec *r)
+{
+	return r->used && !r->dead && !r->tx && r->cont == o->cont && r->lo == o->lo &&
+	       r->hi == o->hi;
+}
+
+static int
+q_key_is(const uint8_t *k, size_t kl, const uint8_t *want, size_t wl)
+{
+	return kl == wl && !memcmp(k, want, wl);
+}
+
+/* Is there a record with index idx under dkey/akey? */
+static int
+q_has_idx(const struct objh *o, const uint8_t *d, size_t dl, const uint8_t *a, size_t al,
+	  uint64_t idx)
+{
+	for (int i = 0; i < MAX_RECS; i++) {
+		const struct rec *r = &recs[i];
+		if (q_rec(o, r) && !r->single && r->idx == idx &&
+		    q_key_is(r->dkey, r->dlen, d, dl) && q_key_is(r->akey, r->alen, a, al))
+			return 1;
+	}
+	return 0;
+}
+
+/* The run of consecutive record indices around the extreme one of dkey/akey;
+ * 0 when the akey holds no record (it is absent or holds a single value). The
+ * run joins extents written by separate calls; VOS returns the extent of one
+ * stored write. */
+static int
+q_extent(const struct objh *o, int max, const uint8_t *d, size_t dl, const uint8_t *a, size_t al,
+	 daos_recx_t *out)
+{
+	uint64_t best = 0, lo, hi;
+	int      found = 0;
+
+	for (int i = 0; i < MAX_RECS; i++) {
+		const struct rec *r = &recs[i];
+		if (!q_rec(o, r) || r->single || !q_key_is(r->dkey, r->dlen, d, dl) ||
+		    !q_key_is(r->akey, r->alen, a, al))
+			continue;
+		if (!found || (max ? r->idx > best : r->idx < best))
+			best = r->idx;
+		found = 1;
+	}
+	if (!found)
+		return 0;
+	lo = hi = best;
+	while (lo > 0 && q_has_idx(o, d, dl, a, al, lo - 1))
+		lo--;
+	while (hi < UINT64_MAX && q_has_idx(o, d, dl, a, al, hi + 1))
+		hi++;
+	out->rx_idx = lo;
+	out->rx_nr  = hi - lo + 1;
+	return 1;
+}
+
+/* What one dkey answers below the dkey level; 0 when it does not qualify.
+ * With GET_AKEY the extreme akey goes to *ak; with GET_RECX the extent to *ext.
+ * With both, only the extreme akey is tried: one that holds a single value
+ * ends the search in this dkey. A given akey is looked at only with GET_RECX. */
+static int
+q_below(const struct objh *o, uint64_t flags, const uint8_t *d, size_t dl, const d_iov_t *akey,
+	uint64_t *ak, daos_recx_t *ext)
+{
+	int max = (flags & GET_MAX) != 0, found = 0;
+
+	if (flags & GET_AKEY) {
+		uint64_t best = 0;
+		for (int i = 0; i < MAX_RECS; i++) {
+			const struct rec *r = &recs[i];
+			uint64_t          v;
+			if (!q_rec(o, r) || r->alen != 8 || !q_key_is(r->dkey, r->dlen, d, dl))
+				continue;
+			memcpy(&v, r->akey, 8);
+			if (!found || (max ? v > best : v < best))
+				best = v;
+			found = 1;
+		}
+		if (!found)
+			return 0;
+		*ak = best;
+		if (flags & GET_RECX)
+			return q_extent(o, max, d, dl, (const uint8_t *)&best, 8, ext);
+		return 1;
+	}
+	if (flags & GET_RECX)
+		return q_extent(o, max, d, dl, akey->iov_buf, akey->iov_len, ext);
+	for (int i = 0; i < MAX_RECS; i++)
+		if (q_rec(o, &recs[i]) && q_key_is(recs[i].dkey, recs[i].dlen, d, dl))
+			return 1;
+	return 0;
+}
+
+/*
+ * daos_obj_query_key, answered as libdaos answers a replicated object that is
+ * asked shard by shard. Nothing found is success: a dkey that was looked for
+ * keeps length 0, an extent that was asked for stays zero, and no key storage
+ * is written. A found dkey is written with length 8. An akey that is looked
+ * for under a given dkey is not written back. Key bytes are written only for
+ * a level that was looked for.
+ */
 static int
 query_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey, d_iov_t *akey,
 	     daos_recx_t *recx)
 {
 	struct objh *o;
-	int          rc = data_check(oh, th, 0, &o), found = 0;
-	uint64_t     best = 0, dk = 0, ak = 0;
+	int          rc  = data_check(oh, th, 0, &o);
+	int          max = (flags & GET_MAX) != 0, min = (flags & GET_MIN) != 0;
+	int          qd = (flags & GET_DKEY) != 0, qa = (flags & GET_AKEY) != 0;
+	int          qr = (flags & GET_RECX) != 0;
+	uint64_t     ak = 0;
+	daos_recx_t  ext = {0, 0};
 
 	if (rc)
 		return rc;
-	if (!dkey || !dkey_int(o->hi) || dkey->iov_len != 8)
+	if (!dkey || max == min || !(qd || qa || qr) || ((qa || qr) && !akey) || (qr && !recx) ||
+	    (qd && !dkey_int(o->hi)) || (qa && !akey_int(o->hi)))
 		return -DER_INVAL;
-	int max = (flags & GET_MAX) != 0;
-	dk      = *(uint64_t *)dkey->iov_buf;
-	if (flags & GET_DKEY) {
-		for (int i = 0; i < MAX_RECS; i++) {
-			struct rec *r = &recs[i];
-			if (!r->used || r->dead || r->tx || r->cont != o->cont || r->lo != o->lo ||
-			    r->hi != o->hi)
-				continue;
-			uint64_t v;
-			memcpy(&v, r->dkey, 8);
-			if (!found || (max ? v > best : v < best))
-				best = v;
-			found = 1;
-		}
-		if (!found)
-			return -DER_NONEXIST;
-		dk = best;
-	}
-	*(uint64_t *)dkey->iov_buf = dk;
-	if (!akey)
+	if ((qd && (!dkey->iov_buf || dkey->iov_buf_len < 8)) ||
+	    (qa && (!akey->iov_buf || akey->iov_buf_len < 8)))
+		return -DER_INVAL;
+	if (!qd && (!dkey->iov_buf || !dkey->iov_len || dkey->iov_len > MAX_KEY ||
+		    (dkey_int(o->hi) && dkey->iov_len != 8)))
+		return -DER_INVAL;
+	if (qr && !qa &&
+	    (!akey->iov_buf || !akey->iov_len || akey->iov_len > MAX_KEY ||
+	     (akey_int(o->hi) && akey->iov_len != 8)))
+		return -DER_INVAL;
+	if (qr)
+		recx->rx_idx = recx->rx_nr = 0;
+	if (!qd) {
+		if (q_below(o, flags, dkey->iov_buf, dkey->iov_len, akey, &ak, &ext) && qr)
+			*recx = ext;
 		return 0;
-	ak    = *(uint64_t *)akey->iov_buf;
-	found = 0;
-	for (int i = 0; i < MAX_RECS; i++) {
-		struct rec *r = &recs[i];
-		uint64_t    v;
-		if (!r->used || r->dead || r->tx || r->cont != o->cont || r->lo != o->lo ||
-		    r->hi != o->hi || r->dlen != 8 || memcmp(r->dkey, &dk, 8))
-			continue;
-		memcpy(&v, r->akey, 8);
-		if (flags & GET_AKEY) {
+	}
+	dkey->iov_len = 0;
+	/* dkeys from the extreme one inwards */
+	uint64_t last = 0;
+	for (int first = 1;; first = 0) {
+		uint64_t best  = 0;
+		int      found = 0;
+		for (int i = 0; i < MAX_RECS; i++) {
+			const struct rec *r = &recs[i];
+			uint64_t          v;
+			if (!q_rec(o, r) || r->dlen != 8)
+				continue;
+			memcpy(&v, r->dkey, 8);
+			if (!first && (max ? v >= last : v <= last))
+				continue;
 			if (!found || (max ? v > best : v < best))
 				best = v;
 			found = 1;
-		} else if (v == ak) {
-			found = 1;
-		}
-	}
-	if (!found)
-		return -DER_NONEXIST;
-	if (flags & GET_AKEY)
-		ak = best;
-	*(uint64_t *)akey->iov_buf = ak;
-	if ((flags & GET_RECX) && recx) {
-		found = 0;
-		for (int i = 0; i < MAX_RECS; i++) {
-			struct rec *r = &recs[i];
-			if (!r->used || r->dead || r->tx || r->single || r->cont != o->cont ||
-			    r->lo != o->lo || r->hi != o->hi || memcmp(r->dkey, &dk, 8) ||
-			    memcmp(r->akey, &ak, 8))
-				continue;
-			if (!found || (max ? r->idx > best : r->idx < best))
-				best = r->idx;
-			found = 1;
 		}
 		if (!found)
-			return -DER_NONEXIST;
-		recx->rx_idx = best;
-		recx->rx_nr  = 1;
+			return 0;
+		if (q_below(o, flags, (const uint8_t *)&best, 8, akey, &ak, &ext)) {
+			memcpy(dkey->iov_buf, &best, 8);
+			dkey->iov_len = 8;
+			if (qa) {
+				memcpy(akey->iov_buf, &ak, 8);
+				akey->iov_len = 8;
+			}
+			if (qr)
+				*recx = ext;
+			return 0;
+		}
+		last = best;
 	}
-	return 0;
 }
 
 int

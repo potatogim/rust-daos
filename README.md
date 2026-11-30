@@ -553,6 +553,42 @@ Things to know:
   `query_key` finds the largest or smallest integer key. It takes integer
   keys only, so the largest record extent of a byte akey (on `DkeyUint64`,
   `KvUint64` and array objects) cannot be queried in this version.
+- `query_key`, `max_dkey_u64` and `max_recx` pass a query to the library
+  only where its answer can be relied on; any other query is
+  `Error::Unsupported` and makes no call:
+
+  | dkey | akey | extent | which objects |
+  |---|---|---|---|
+  | found | not asked, or given | no | replicated or without redundancy, with one group or at most two shards |
+  | found | given | yes | the same |
+  | found | found | no | the same |
+  | given | given | largest | every object |
+  | given | given | smallest | replicated or without redundancy |
+
+  "Replicated or without redundancy" means a class the crate knows from the
+  object id; an id it cannot classify is refused where the table names
+  these objects. The largest or smallest dkey is not found on an object
+  that is spread over several groups and has more than two shards (`SX`,
+  `RP_2G2`, ...; `S2` has two and is asked) or of an erasure-code class:
+  such an object can be asked through a path of the library that reports a
+  key 0 that does not exist. List the dkeys instead (`dkeys()`; not offered
+  for erasure-code classes), or keep the highest key yourself. On an object
+  of one group whose id shows three or more shards or no number of shards
+  (`RP_3G1`, `RP_XSF`), the dkey is found only without a transaction or in a
+  snapshot transaction. An akey is not found under a given dkey, nor
+  together with the extent. A given akey without the extent does not narrow
+  the search for the dkey. On an erasure-code object only the end of the
+  largest extent (`index + count`) is exact. `None` means that nothing was
+  found; the key 0 is a key. A query that looks for nothing (dkey given, no
+  akey looked for, no extent) is passed on and fails with the `DER_INVAL`
+  of the library.
+
+  The refused search for both keys with the extent has no replacement by
+  two calls. Where the dkey and akey may be found together (the third row),
+  the extent of exactly the pair that call returned can be asked next (the
+  fourth or fifth row); it is `None` when that akey holds a single value. A
+  dkey further in whose records sit under another akey is not found that
+  way.
 - Keys of a `Kv` that are not UTF-8 come back from its iterators as
   `Error::NotUtf8` with the bytes; use `next_batch` or the object API for
   them.

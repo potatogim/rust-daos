@@ -84,6 +84,7 @@ use crate::handles::Kind;
 use crate::sys::api::Group;
 use crate::sys::{self, daos_handle_t, daos_key_t, daos_recx_t};
 use crate::tx::{self, Tx};
+use oid::Placement;
 
 /// Open mode of an object (`DAOS_OO_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -140,6 +141,28 @@ pub enum Extreme {
 #[non_exhaustive]
 pub enum KeyLevel {
     /// Find the extreme key of this level.
+    ///
+    /// For the dkey this is offered where the answer of the library can be
+    /// relied on: on an object without redundancy or a replicated one that
+    /// has one group or at most two shards in all (`S2` among them), by a
+    /// class the crate knows from the id. Any other object, every
+    /// erasure-code object and every id of an unknown class included, is
+    /// [`Error::Unsupported`]: an object spread over several groups with
+    /// more shards can be asked through a path of the library that reports
+    /// a key 0 that does not exist. Such an object
+    /// can be listed with [`Object::dkeys`] when it is not of an
+    /// erasure-code class; else the caller keeps the highest key itself.
+    ///
+    /// On an object of one group whose id shows three or more shards, or
+    /// does not show their number (`RP_XSF`), the dkey is found only
+    /// without a transaction or in a snapshot transaction, and is
+    /// `Unsupported` in any other transaction: the library can answer
+    /// such a query without fixing the epoch of the transaction.
+    ///
+    /// For the akey: together with a dkey that is found too, and without
+    /// the extent. An akey is not found under a given dkey (the library
+    /// does not return it), nor together with the extent (the servers
+    /// pass over a dkey whose extreme akey holds a single value).
     Find,
     /// Use this key.
     Given(u64),
@@ -174,7 +197,9 @@ impl KeyQuery {
         }
     }
 
-    /// Set the akey level.
+    /// Set the akey level. A given akey narrows the search for the dkey
+    /// only together with [`KeyQuery::recx`]: without the extent the
+    /// extreme dkey of the object is the answer, whatever akeys it has.
     pub fn akey(mut self, level: KeyLevel) -> KeyQuery {
         self.akey = Some(level);
         self
@@ -518,9 +543,40 @@ impl Object {
     }
 
     /// Find the largest or smallest integer key, or record extent
-    /// (`daos_obj_query_key`). `None` when the object (or the given key) has
-    /// no data.
+    /// (`daos_obj_query_key`). `None` when nothing was found: the object
+    /// has no dkey that qualifies, or the given keys hold no record.
+    ///
+    /// Only the queries whose answer from the library can be relied on are
+    /// passed on; any other is [`Error::Unsupported`] and makes no call:
+    ///
+    /// | dkey | akey | extent | largest or smallest | object |
+    /// |---|---|---|---|---|
+    /// | found | not asked, or given | no | both | see [`KeyLevel::Find`] |
+    /// | found | given | yes | both | see [`KeyLevel::Find`] |
+    /// | found | found | no | both | see [`KeyLevel::Find`] |
+    /// | given | given | yes | largest | every object |
+    /// | given | given | yes | smallest | replicated or without redundancy |
+    ///
+    /// "Replicated or without redundancy" is read from the object id: an
+    /// id of a class the crate does not know is refused in that row, as an
+    /// erasure-code one is.
+    ///
+    /// A query that looks for nothing (dkey given, no akey looked for, no
+    /// extent) is passed on, and the library refuses it with `DER_INVAL`.
+    ///
+    /// The search for both keys together with the extent is refused, and
+    /// two calls do not replace it: where the third row is offered, the
+    /// extent of exactly the pair of keys it returned can be asked with the
+    /// fourth or fifth row, and is `None` when that akey holds a single
+    /// value. A dkey further in that holds records under another akey is
+    /// not found that way.
+    ///
+    /// On an object of an erasure-code class only the end of the returned
+    /// extent (`index + count`) is exact. Where it starts depends on the
+    /// shard that answered: a data shard reports the part inside its last
+    /// cell, a parity shard can report a whole stripe range.
     pub fn query_key(&self, tx: Option<&Tx<'_>>, q: KeyQuery) -> Result<Option<KeyQueryResult>> {
+        let (th, _pass) = self.begin(tx, false)?;
         let (dint, aint) = self.key_types();
         let mut flags = match q.which {
             Extreme::Max => sys::DAOS_GET_MAX,
@@ -540,76 +596,154 @@ impl Object {
             KeyLevel::Given(v) => v,
         };
         let mut akey_val: u64 = 0;
-        match q.akey {
+        let ask = match q.akey {
             None if q.recx => {
                 return Err(Error::InvalidArgument("a record query needs an akey level"))
             }
-            None => {}
+            None => AkeyAsk::NotAsked,
             Some(_) if !aint => {
                 return Err(Error::InvalidArgument(
                     "an akey query needs an object type with integer akeys",
                 ))
             }
-            Some(KeyLevel::Find) => flags |= sys::DAOS_GET_AKEY,
-            Some(KeyLevel::Given(v)) => akey_val = v,
-        }
+            Some(KeyLevel::Find) => {
+                flags |= sys::DAOS_GET_AKEY;
+                AkeyAsk::Found
+            }
+            Some(KeyLevel::Given(v)) => {
+                akey_val = v;
+                AkeyAsk::Given
+            }
+        };
         if q.recx {
             flags |= sys::DAOS_GET_RECX;
         }
-        let mut dkey = sys::d_iov_t {
-            iov_buf: (&mut dkey_val as *mut u64).cast(),
-            iov_buf_len: 8,
-            iov_len: 8,
-        };
+        self.check_query(tx, q.which, q.dkey, ask, q.recx)?;
         let mut akey = sys::d_iov_t {
             iov_buf: (&mut akey_val as *mut u64).cast(),
             iov_buf_len: 8,
             iov_len: 8,
         };
-        let mut recx = daos_recx_t::default();
         let want_akey = q.akey.is_some();
+        let akey_ptr = if want_akey {
+            &mut akey as *mut sys::d_iov_t
+        } else {
+            std::ptr::null_mut()
+        };
+        // SAFETY: the akey iov points to an aligned u64 local that libdaos
+        // may overwrite with the found key and that outlives the call.
+        let found = unsafe { self.query_native(tx, th, flags, &mut dkey_val, akey_ptr, q.recx) }?;
+        Ok(found.map(|recx| KeyQueryResult {
+            dkey: dkey_val,
+            akey: want_akey.then_some(akey_val),
+            recx,
+        }))
+    }
+
+    /// Refuse a key query that is not in the table of
+    /// [`Object::query_key`].
+    fn check_query(
+        &self,
+        tx: Option<&Tx<'_>>,
+        which: Extreme,
+        dkey: KeyLevel,
+        akey: AkeyAsk,
+        extent: bool,
+    ) -> Result<()> {
+        let tx_kind = match tx {
+            None => TxKind::None,
+            Some(t) if t.is_snapshot() => TxKind::Snapshot,
+            Some(_) => TxKind::Ordinary,
+        };
+        let dkey_found = matches!(dkey, KeyLevel::Find);
+        let place = self.inner.oid.placement();
+        if query_allowed(place, tx_kind, which, dkey_found, akey, extent) {
+            Ok(())
+        } else {
+            Err(Error::Unsupported {
+                what: "this key query on this object (see Object::query_key)",
+            })
+        }
+    }
+
+    /// One `daos_obj_query_key` call and the reading of its result:
+    /// `None` when nothing was found, else the extent when one was asked.
+    /// The dkey goes through `dkey_val`, in and out.
+    ///
+    /// libdaos reports "nothing found" as success: a dkey that was looked
+    /// for comes back with length 0 (a found one has length 8, also the
+    /// key 0), and an extent that was asked for comes back without
+    /// records.
+    ///
+    /// # Safety
+    ///
+    /// `akey` is null or points to a key iov that is valid for the call;
+    /// with `DAOS_GET_AKEY` in `flags` its buffer is an aligned, writable
+    /// `u64`.
+    unsafe fn query_native(
+        &self,
+        tx: Option<&Tx<'_>>,
+        th: daos_handle_t,
+        flags: u64,
+        dkey_val: &mut u64,
+        akey: *mut sys::d_iov_t,
+        extent: bool,
+    ) -> Result<Option<Option<Recx>>> {
+        let mut dkey = sys::d_iov_t {
+            iov_buf: (dkey_val as *mut u64).cast(),
+            iov_buf_len: 8,
+            iov_len: 8,
+        };
+        let mut recx = daos_recx_t::default();
         let inner = &self.inner;
-        // SAFETY: live handle; the key iovs point to aligned u64 locals that
-        // libdaos may overwrite with the found keys; recx is a local; ev
+        // SAFETY: live handle (the caller holds the gate); the dkey iov
+        // points to an aligned u64 that libdaos may overwrite with the
+        // found key; the akey as the caller promises; recx is a local; ev
         // NULL.
-        let rc = self.call(tx, false, |th| unsafe {
+        let rc = unsafe {
             inner.cont.backend.daos_obj_query_key(
                 inner.oh,
                 th,
                 flags,
                 &mut dkey,
-                if want_akey {
-                    &mut akey
-                } else {
-                    std::ptr::null_mut()
-                },
-                if q.recx {
+                akey,
+                if extent {
                     &mut recx
                 } else {
                     std::ptr::null_mut()
                 },
                 std::ptr::null_mut(),
             )
-        })?;
+        };
+        tx::note(tx, rc);
+        // Not a result libdaos is seen to return for this call; kept so
+        // that a library that does is not reported as an error.
         if rc == DER_NONEXIST {
             return Ok(None);
         }
         ok(&inner.cont, "daos_obj_query_key", rc)?;
-        Ok(Some(KeyQueryResult {
-            dkey: dkey_val,
-            akey: want_akey.then_some(akey_val),
-            recx: q.recx.then(|| Recx::new(recx.rx_idx, recx.rx_nr)),
-        }))
+        if flags & sys::DAOS_GET_DKEY != 0 && dkey.iov_len == 0 {
+            return Ok(None);
+        }
+        if extent && recx.rx_nr == 0 {
+            return Ok(None);
+        }
+        Ok(Some(extent.then(|| Recx::new(recx.rx_idx, recx.rx_nr))))
     }
 
-    /// The largest integer dkey, or `None` for an empty object.
+    /// The largest integer dkey, or `None` for an object without dkeys.
+    /// [`Error::Unsupported`] for an object that cannot be asked for its
+    /// dkey (see [`KeyLevel::Find`]).
     pub fn max_dkey_u64(&self, tx: Option<&Tx<'_>>) -> Result<Option<u64>> {
         Ok(self
             .query_key(tx, KeyQuery::dkey(Extreme::Max))?
             .map(|r| r.dkey))
     }
 
-    /// The extent with the highest index of `dkey`/`akey` (integer keys).
+    /// The extent with the highest index of `dkey`/`akey` (integer keys),
+    /// or `None` when the two keys hold no record. On an object of an
+    /// erasure-code class only its end (`index + count`) is exact (see
+    /// [`Object::query_key`]).
     pub fn max_recx(&self, tx: Option<&Tx<'_>>, dkey: u64, akey: u64) -> Result<Option<Recx>> {
         let q = KeyQuery::dkey(Extreme::Max)
             .with_dkey(KeyLevel::Given(dkey))
@@ -621,6 +755,77 @@ impl Object {
     /// Close the handle when this is the last clone, reporting errors.
     pub fn close(self) -> Result<()> {
         ObjInner::close(self.inner)
+    }
+}
+
+/// The transaction a key query is made in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxKind {
+    /// No transaction.
+    None,
+    /// A snapshot transaction: its epoch is fixed.
+    Snapshot,
+    /// Any other transaction.
+    Ordinary,
+}
+
+/// What a key query wants of the akey level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AkeyAsk {
+    /// No akey is passed.
+    NotAsked,
+    /// The caller gives the akey.
+    Given,
+    /// The largest or smallest akey is looked for.
+    Found,
+}
+
+/// Whether a key query is passed to the library: only where its answer can
+/// be relied on.
+///
+/// Looking for the dkey. libdaos may send such a query as one collective
+/// request, and there a target without a result reports a dkey 0 that does
+/// not exist. So the dkey is looked for only where that cannot give a
+/// wrong answer: on an object without redundancy or a replicated one that
+/// has one group (one target is asked, on either path), or at most two
+/// shards (never asked collectively). The reply of a collective request to
+/// one target does not fix the epoch of a transaction, so an object of one
+/// group with more than two shards, or with a number the id does not show,
+/// is asked without a transaction or in a snapshot transaction only. An
+/// akey cannot be looked for together with the extent: the servers pass
+/// over a dkey whose extreme akey holds a single value.
+///
+/// Given dkey. An akey that is looked for under a given dkey is never
+/// written back. The smallest extent of an erasure-code object comes back
+/// empty.
+fn query_allowed(
+    place: Placement,
+    tx: TxKind,
+    which: Extreme,
+    dkey_found: bool,
+    akey: AkeyAsk,
+    extent: bool,
+) -> bool {
+    if dkey_found {
+        let Placement::Plain { groups, shards } = place else {
+            return false;
+        };
+        let never_collective = shards.is_some_and(|s| s <= 2);
+        if !never_collective && (groups != 1 || tx == TxKind::Ordinary) {
+            return false;
+        }
+        return match (akey, extent) {
+            (AkeyAsk::NotAsked, false) | (AkeyAsk::Given, _) | (AkeyAsk::Found, false) => true,
+            (AkeyAsk::NotAsked, true) | (AkeyAsk::Found, true) => false,
+        };
+    }
+    match (akey, extent) {
+        (AkeyAsk::Found, _) => false,
+        (AkeyAsk::Given, true) => {
+            matches!(which, Extreme::Max) || matches!(place, Placement::Plain { .. })
+        }
+        // Nothing is asked for: libdaos answers that itself.
+        _ => true,
     }
 }
 
@@ -749,3 +954,106 @@ const _: () = {
     send_sync::<OidAllocator>();
     send::<KeyIter>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The classes an id can show, as the table of `Object::query_key`
+    /// groups them.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Shape {
+        /// At most two shards: never asked collectively.
+        TwoShards,
+        /// One group with more shards, or with a number the id does not
+        /// show.
+        Single,
+        /// Several groups and more than two shards.
+        Spread,
+        /// Erasure code, and ids this crate cannot place.
+        ErasureCode,
+    }
+
+    #[test]
+    fn query_rule_table() {
+        const MULTI: u32 = 4;
+        let id = |ord: u32, groups: u32| ObjectId::encode(1, 0, MULTI, ord, groups);
+        let ids = [
+            // S1, S2, RP_2G1, and two replicas written the old way.
+            (id(1, 1), Shape::TwoShards),
+            (id(1, 2), Shape::TwoShards),
+            (id(8, 1), Shape::TwoShards),
+            (id(0, 15), Shape::TwoShards),
+            // RP_3G1, RP_6G1, three replicas written the old way, RP_XSF.
+            (id(9, 1), Shape::Single),
+            (id(12, 1), Shape::Single),
+            (id(0, 16), Shape::Single),
+            (id(0, 80), Shape::Single),
+            // RP_2G2, S4, SX on 48 targets.
+            (id(8, 2), Shape::Spread),
+            (id(1, 4), Shape::Spread),
+            (id(1, 48), Shape::Spread),
+            // EC_2P1G1; an erasure-code value without known cell counts; a
+            // value outside every range; no class at all.
+            (id(sys::OR_RS_2P1, 1), Shape::ErasureCode),
+            (id(49, 1), Shape::ErasureCode),
+            (id(60, 1), Shape::ErasureCode),
+            (id(0, 51), Shape::ErasureCode),
+        ];
+        assert_eq!(
+            id(0, 80).placement(),
+            Placement::Plain {
+                groups: 1,
+                shards: None
+            }
+        );
+        assert_eq!(id(60, 1).placement(), Placement::Unknown);
+        assert_eq!(id(49, 1).placement(), Placement::ErasureCode);
+        let txs = [TxKind::None, TxKind::Snapshot, TxKind::Ordinary];
+        let asks = [AkeyAsk::NotAsked, AkeyAsk::Given, AkeyAsk::Found];
+        let mut checked = 0;
+        for (oid, group) in ids {
+            for tx in txs {
+                for which in [Extreme::Max, Extreme::Min] {
+                    for ask in asks {
+                        for extent in [false, true] {
+                            // An extent needs an akey level: refused before
+                            // the rule is asked.
+                            if ask == AkeyAsk::NotAsked && extent {
+                                continue;
+                            }
+                            // The dkey is looked for (rows 1 to 3).
+                            let row = !(ask == AkeyAsk::Found && extent);
+                            let want = match group {
+                                Shape::TwoShards => row,
+                                Shape::Single => row && tx != TxKind::Ordinary,
+                                Shape::Spread | Shape::ErasureCode => false,
+                            };
+                            let got = query_allowed(oid.placement(), tx, which, true, ask, extent);
+                            assert_eq!(
+                                got, want,
+                                "{oid:?} {group:?} {tx:?} {which:?} dkey found, {ask:?} {extent}"
+                            );
+                            // The dkey is given (rows 4 and 5).
+                            let want = match (ask, extent) {
+                                (AkeyAsk::Found, _) => false,
+                                (AkeyAsk::Given, true) => {
+                                    which == Extreme::Max || group != Shape::ErasureCode
+                                }
+                                // Nothing is asked for; the library answers.
+                                _ => true,
+                            };
+                            let got = query_allowed(oid.placement(), tx, which, false, ask, extent);
+                            assert_eq!(
+                                got, want,
+                                "{oid:?} {group:?} {tx:?} {which:?} dkey given, {ask:?} {extent}"
+                            );
+                            checked += 2;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 15 * 3 * 2 * 5 * 2);
+    }
+}

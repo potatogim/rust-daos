@@ -1797,6 +1797,125 @@ fn libdaos_walk_and_close_order() {
 
 /// A library without the KV group: DFS and objects work, KV reports the
 /// missing symbol at first use.
+/// What the library reports when a key query finds nothing, and what the
+/// crate makes of it; which queries reach the library inside a transaction.
+fn nothing_found_through_the_library() {
+    use daos::obj::{Extreme, KeyLevel, KeyQuery, Recx};
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let pool = Pool::connect("pool").unwrap();
+    pool.create_container(&ContainerCreate::new().label("q"))
+        .unwrap();
+    let c = pool.open_container("q").unwrap();
+    let object = |ty: ObjectType, class: ObjectClass| {
+        let oid = c
+            .oid_allocator()
+            .next(ty, class, ClassHints::default())
+            .unwrap();
+        c.object(oid, OpenMode::ReadWrite).unwrap()
+    };
+    let raw = |o: &daos::obj::Object, flags: u64, dkey: RawKey<'_>, akey: RawKey<'_>| {
+        raw_query(ctl.query_fn(), o.as_raw(), flags, dkey, akey)
+    };
+    let max = RAW_GET_MAX;
+
+    // An object without dkeys.
+    let empty = object(ObjectType::MultiUint64, ObjectClass::S1);
+    assert_eq!(empty.max_dkey_u64(None).unwrap(), None);
+    let out = raw(&empty, max | RAW_GET_DKEY, RawKey::Find, RawKey::Int(3));
+    assert_eq!((out.rc, out.dkey), (0, (0, RAW_MARK)));
+
+    // The key 0 is a key.
+    let zero = object(ObjectType::MultiUint64, ObjectClass::S1);
+    zero.write_records(None, &u64_key(0), &u64_key(3), 1, 4, b"ab")
+        .unwrap();
+    assert_eq!(zero.max_dkey_u64(None).unwrap(), Some(0));
+    let out = raw(&zero, max | RAW_GET_DKEY, RawKey::Find, RawKey::Int(3));
+    assert_eq!((out.rc, out.dkey), (0, (8, 0)));
+
+    // A given akey that is not there; a given akey without the extent.
+    let m = object(ObjectType::MultiUint64, ObjectClass::S1);
+    for d in [5u64, 9] {
+        m.put_single(None, &u64_key(d), &u64_key(3), b"v").unwrap();
+    }
+    m.write_records(None, &u64_key(7), &u64_key(4), 1, 2, b"ab")
+        .unwrap();
+    assert_eq!(m.max_recx(None, 7, 77).unwrap(), None);
+    assert_eq!(m.max_recx(None, 7, 4).unwrap(), Some(Recx::new(2, 2)));
+    let q = KeyQuery::dkey(Extreme::Max).akey(KeyLevel::Given(4));
+    assert_eq!(m.query_key(None, q).unwrap().unwrap().dkey, 9);
+    assert_eq!(m.query_key(None, q.recx(true)).unwrap().unwrap().dkey, 7);
+    let out = raw(&m, max | RAW_GET_RECX, RawKey::Int(7), RawKey::Int(77));
+    assert_eq!((out.rc, out.dkey, out.recx), (0, (8, 7), (0, 0)));
+    // Dkeys exist and none holds the akey that is asked for.
+    let out = raw(
+        &m,
+        max | RAW_GET_DKEY | RAW_GET_RECX,
+        RawKey::Find,
+        RawKey::Int(77),
+    );
+    assert_eq!((out.rc, out.dkey, out.recx), (0, (0, RAW_MARK), (0, 0)));
+    let q = KeyQuery::dkey(Extreme::Max)
+        .akey(KeyLevel::Given(77))
+        .recx(true);
+    assert_eq!(m.query_key(None, q).unwrap(), None);
+    // An akey that is looked for under a given dkey is not written back.
+    let out = raw(&m, max | RAW_GET_AKEY, RawKey::Int(7), RawKey::Find);
+    assert_eq!((out.rc, out.akey), (0, RAW_MARK));
+
+    // Both keys and the extent are looked for: a dkey whose largest akey
+    // holds a single value is passed over.
+    let both = object(ObjectType::MultiUint64, ObjectClass::S1);
+    for k in [1u64, 3, 5, 9] {
+        both.put_single(None, &u64_key(k), &u64_key(k + 100), b"v")
+            .unwrap();
+        both.write_records(None, &u64_key(k), &u64_key(7), 1, k * 10, b"r")
+            .unwrap();
+    }
+    let all = max | RAW_GET_DKEY | RAW_GET_AKEY | RAW_GET_RECX;
+    let out = raw(&both, all, RawKey::Find, RawKey::Find);
+    assert_eq!(
+        (out.rc, out.dkey, out.akey, out.recx),
+        (0, (0, RAW_MARK), RAW_MARK, (0, 0))
+    );
+    both.write_records(None, &u64_key(8), &u64_key(7), 1, 80, b"r")
+        .unwrap();
+    let out = raw(&both, all, RawKey::Find, RawKey::Find);
+    assert_eq!(
+        (out.rc, out.dkey, out.akey, out.recx),
+        (0, (8, 8), 7, (80, 1))
+    );
+
+    // Transactions. An object of one group with more than two shards, or
+    // with a number its id does not show, is asked for its dkey without a
+    // transaction or in a snapshot transaction only; a refusal makes no
+    // call of the library at all.
+    let snapshot = c.create_snapshot().unwrap();
+    for class in [ObjectClass::RP_3G1, ObjectClass::from_id(80)] {
+        let o = object(ObjectType::MultiUint64, class);
+        o.write_records(None, &u64_key(5), &u64_key(3), 1, 4, b"ab")
+            .unwrap();
+        let tx = c.tx(TxMode::ReadOnly).unwrap();
+        let before = ctl.trace();
+        let r = o.max_dkey_u64(Some(&tx));
+        assert!(matches!(r, Err(Error::Unsupported { .. })), "{r:?}");
+        assert_eq!(ctl.trace(), before, "{class:?}");
+        tx.close().unwrap();
+        let tx = c.snapshot_tx(snapshot.epoch).unwrap();
+        let before = ctl.trace();
+        o.max_dkey_u64(Some(&tx)).unwrap();
+        let after = ctl.trace();
+        assert_eq!(&after[before.len()..], "daos_obj_query_key\n", "{class:?}");
+        tx.close().unwrap();
+    }
+    let o = object(ObjectType::MultiUint64, ObjectClass::S1);
+    o.write_records(None, &u64_key(5), &u64_key(3), 1, 4, b"ab")
+        .unwrap();
+    let tx = c.tx(TxMode::ReadOnly).unwrap();
+    assert_eq!(o.max_dkey_u64(Some(&tx)).unwrap(), Some(5));
+    tx.close().unwrap();
+}
+
 fn libdaos_lazy_missing_group() {
     init_mock(MockVariant::NoKv);
     let c = Container::open("pool", "c").unwrap();
@@ -2115,6 +2234,10 @@ fn main() {
         ),
         case("stats_before_init_are_zero", stats_before_init_are_zero),
         case("libdaos_walk_and_close_order", libdaos_walk_and_close_order),
+        case(
+            "nothing_found_through_the_library",
+            nothing_found_through_the_library,
+        ),
         case("libdaos_lazy_missing_group", libdaos_lazy_missing_group),
         case("libdaos_key2big_rules", libdaos_key2big_rules),
         case("libdaos_tx_restart_loop", libdaos_tx_restart_loop),

@@ -455,6 +455,306 @@ fn integer_keys_from_odd_aligned_slices() {
     assert_eq!(empty.max_dkey_u64(None).unwrap(), None);
 }
 
+/// An object of an explicit class.
+fn oid_of(c: &Container, ty: ObjectType, class: ObjectClass) -> ObjectId {
+    c.oid_allocator()
+        .next(ty, class, ClassHints::default())
+        .unwrap()
+}
+
+/// `RP_XSF`: one group whose number of replicas the id does not show.
+fn rp_xsf() -> ObjectClass {
+    ObjectClass::from_id(80)
+}
+
+/// `RP_2G2`: two groups of two replicas.
+fn rp_2g2() -> ObjectClass {
+    ObjectClass::from_id((8 << 24) | 2)
+}
+
+fn queries(mem: &MemDaos) -> u64 {
+    mem.calls("daos_obj_query_key")
+}
+
+/// The change of the counters of `daos_obj_query_key` and
+/// `daos_tx_hdl2epoch` over `f`, and what `f` returned.
+fn counted<T>(mem: &MemDaos, f: impl FnOnce() -> T) -> ((u64, u64), T) {
+    let before = (queries(mem), mem.calls("daos_tx_hdl2epoch"));
+    let r = f();
+    let after = (queries(mem), mem.calls("daos_tx_hdl2epoch"));
+    ((after.0 - before.0, after.1 - before.1), r)
+}
+
+fn unsupported<T: std::fmt::Debug>(r: &Result<T, Error>) -> bool {
+    matches!(r, Err(Error::Unsupported { .. }))
+}
+
+#[test]
+fn key_queries_that_find_nothing() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::MultiUint64), OpenMode::ReadWrite)
+        .unwrap();
+    o.write_records(None, &u64_key(5), &u64_key(3), 1, 10, b"abcd")
+        .unwrap();
+    let both = |which, d, a| {
+        KeyQuery::dkey(which)
+            .with_dkey(KeyLevel::Given(d))
+            .akey(KeyLevel::Given(a))
+            .recx(true)
+    };
+    for which in [Extreme::Max, Extreme::Min] {
+        // An akey that is not there, then a dkey that is not there.
+        for (d, a) in [(5, 4), (6, 3)] {
+            let (n, r) = counted(&mem, || o.query_key(None, both(which, d, a)));
+            assert_eq!((n, r.unwrap()), ((1, 0), None));
+        }
+        // The dkey is looked for and none holds the akey.
+        let q = KeyQuery::dkey(which).akey(KeyLevel::Given(4)).recx(true);
+        let (n, r) = counted(&mem, || o.query_key(None, q));
+        assert_eq!((n, r.unwrap()), ((1, 0), None));
+    }
+    let (n, r) = counted(&mem, || o.max_recx(None, 5, 4));
+    assert_eq!((n, r.unwrap()), ((1, 0), None));
+    let (n, r) = counted(&mem, || o.max_recx(None, 6, 3));
+    assert_eq!((n, r.unwrap()), ((1, 0), None));
+    assert_eq!(o.max_recx(None, 5, 3).unwrap(), Some(Recx::new(10, 4)));
+
+    // An object without any dkey.
+    let empty = c
+        .object(oid(&c, ObjectType::MultiUint64), OpenMode::ReadWrite)
+        .unwrap();
+    let (n, r) = counted(&mem, || empty.max_dkey_u64(None));
+    assert_eq!((n, r.unwrap()), ((1, 0), None));
+    for q in [
+        KeyQuery::dkey(Extreme::Min),
+        KeyQuery::dkey(Extreme::Max).akey(KeyLevel::Find),
+        KeyQuery::dkey(Extreme::Min).akey(KeyLevel::Find),
+    ] {
+        let (n, r) = counted(&mem, || empty.query_key(None, q));
+        assert_eq!((n, r.unwrap()), ((1, 0), None), "{q:?}");
+    }
+
+    // The key 0 is a key.
+    let zero = c
+        .object(oid(&c, ObjectType::MultiUint64), OpenMode::ReadWrite)
+        .unwrap();
+    zero.write_records(None, &u64_key(0), &u64_key(3), 1, 4, b"ab")
+        .unwrap();
+    assert_eq!(zero.max_dkey_u64(None).unwrap(), Some(0));
+    let r = zero
+        .query_key(None, KeyQuery::dkey(Extreme::Min))
+        .unwrap()
+        .unwrap();
+    assert_eq!((r.dkey, r.akey, r.recx), (0, None, None));
+    assert_eq!(zero.max_recx(None, 0, 3).unwrap(), Some(Recx::new(4, 2)));
+}
+
+#[test]
+fn given_akey_without_extent_does_not_narrow() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::MultiUint64), OpenMode::ReadWrite)
+        .unwrap();
+    for d in [5u64, 9] {
+        o.put_single(None, &u64_key(d), &u64_key(3), b"v").unwrap();
+    }
+    o.write_records(None, &u64_key(7), &u64_key(4), 1, 2, b"ab")
+        .unwrap();
+    for (which, dkey) in [(Extreme::Max, 9), (Extreme::Min, 5)] {
+        let q = KeyQuery::dkey(which).akey(KeyLevel::Given(4));
+        let (n, r) = counted(&mem, || o.query_key(None, q));
+        let r = r.unwrap().unwrap();
+        assert_eq!(n, (1, 0));
+        assert_eq!((r.dkey, r.akey, r.recx), (dkey, Some(4), None));
+        let (n, r) = counted(&mem, || o.query_key(None, q.recx(true)));
+        let r = r.unwrap().unwrap();
+        assert_eq!(n, (1, 0));
+        assert_eq!(
+            (r.dkey, r.akey, r.recx),
+            (7, Some(4), Some(Recx::new(2, 2)))
+        );
+    }
+}
+
+#[test]
+fn key_queries_follow_the_allow_list() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let object = |class: ObjectClass, dkeys: &[u64]| {
+        let o = c
+            .object(
+                oid_of(&c, ObjectType::MultiUint64, class),
+                OpenMode::ReadWrite,
+            )
+            .unwrap();
+        for d in dkeys {
+            o.write_records(None, &u64_key(*d), &u64_key(3), 1, 4, b"ab")
+                .unwrap();
+        }
+        o
+    };
+    // Every query that looks for the dkey, by row of the table.
+    let finds = || {
+        let mut v = Vec::new();
+        for which in [Extreme::Max, Extreme::Min] {
+            let d = KeyQuery::dkey(which);
+            v.push(d);
+            v.push(d.akey(KeyLevel::Given(3)));
+            v.push(d.akey(KeyLevel::Given(3)).recx(true));
+            v.push(d.akey(KeyLevel::Find));
+        }
+        v
+    };
+    let given = |which, recx: bool| {
+        KeyQuery::dkey(which)
+            .with_dkey(KeyLevel::Given(5))
+            .akey(KeyLevel::Given(3))
+            .recx(recx)
+    };
+    // Refused on every object.
+    let never = || {
+        let mut v = Vec::new();
+        for which in [Extreme::Max, Extreme::Min] {
+            let under = KeyQuery::dkey(which)
+                .with_dkey(KeyLevel::Given(5))
+                .akey(KeyLevel::Find);
+            v.push(under);
+            v.push(under.recx(true));
+            v.push(KeyQuery::dkey(which).akey(KeyLevel::Find).recx(true));
+        }
+        v
+    };
+    let passes = |o: &daos::obj::Object, tx: Option<&daos::tx::Tx<'_>>, q: KeyQuery| {
+        let (n, r) = counted(&mem, || o.query_key(tx, q));
+        assert_eq!(n, (1, 0), "{q:?}");
+        r.unwrap_or_else(|e| panic!("{q:?}: {e}"))
+    };
+    let refused = |o: &daos::obj::Object, tx: Option<&daos::tx::Tx<'_>>, q: KeyQuery| {
+        let (n, r) = counted(&mem, || o.query_key(tx, q));
+        assert!(unsupported(&r), "{q:?}: {r:?}");
+        assert_eq!(n, (0, 0), "{q:?}");
+    };
+
+    let one_group = [
+        ObjectClass::S1,
+        ObjectClass::RP_2G1,
+        ObjectClass::RP_3G1,
+        rp_xsf(),
+    ];
+    for class in one_group {
+        let o = object(class, &[5]);
+        for q in finds() {
+            let r = passes(&o, None, q).unwrap();
+            assert_eq!(r.dkey, 5, "{class:?} {q:?}");
+        }
+        for which in [Extreme::Max, Extreme::Min] {
+            let r = passes(&o, None, given(which, true)).unwrap();
+            assert_eq!(r.recx, Some(Recx::new(4, 2)));
+        }
+        for q in never() {
+            refused(&o, None, q);
+        }
+        let (n, r) = counted(&mem, || o.max_dkey_u64(None));
+        assert_eq!((n, r.unwrap()), ((1, 0), Some(5)), "{class:?}");
+        let (n, r) = counted(&mem, || o.max_recx(None, 5, 3));
+        assert_eq!((n, r.unwrap()), ((1, 0), Some(Recx::new(4, 2))));
+        // Without dkeys, with the only key 0, with the only key 5.
+        assert_eq!(object(class, &[]).max_dkey_u64(None).unwrap(), None);
+        assert_eq!(object(class, &[0]).max_dkey_u64(None).unwrap(), Some(0));
+        let min = passes(&o, None, KeyQuery::dkey(Extreme::Min)).unwrap();
+        assert_eq!(min.dkey, 5);
+    }
+
+    for class in [rp_2g2(), ObjectClass::SX] {
+        let o = object(class, &[5]);
+        for q in finds() {
+            refused(&o, None, q);
+        }
+        let (n, r) = counted(&mem, || o.max_dkey_u64(None));
+        assert!(unsupported(&r) && n == (0, 0), "{class:?}: {r:?}");
+        for which in [Extreme::Max, Extreme::Min] {
+            let r = passes(&o, None, given(which, true)).unwrap();
+            assert_eq!(r.recx, Some(Recx::new(4, 2)));
+        }
+        assert_eq!(o.max_recx(None, 5, 3).unwrap(), Some(Recx::new(4, 2)));
+        for q in never() {
+            refused(&o, None, q);
+        }
+    }
+
+    let ec = object(ObjectClass::EC_2P1G1, &[5]);
+    for q in finds() {
+        refused(&ec, None, q);
+    }
+    let (n, r) = counted(&mem, || ec.max_dkey_u64(None));
+    assert!(unsupported(&r) && n == (0, 0), "{r:?}");
+    let r = passes(&ec, None, given(Extreme::Max, true)).unwrap();
+    assert_eq!(r.recx, Some(Recx::new(4, 2)));
+    refused(&ec, None, given(Extreme::Min, true));
+    assert_eq!(ec.max_recx(None, 5, 3).unwrap(), Some(Recx::new(4, 2)));
+    for q in never() {
+        refused(&ec, None, q);
+    }
+
+    // Transactions. One group with more than two shards, or with a number
+    // the id does not show: the dkey is looked for without a transaction
+    // or in a snapshot transaction only.
+    for class in [ObjectClass::RP_3G1, rp_xsf()] {
+        let o = object(class, &[5]);
+        let snapshot = c.create_snapshot().unwrap();
+        o.write_records(None, &u64_key(9), &u64_key(3), 1, 4, b"ab")
+            .unwrap();
+        for mode in [TxMode::ReadOnly, TxMode::ReadWrite] {
+            let tx = c.tx(mode).unwrap();
+            for round in 0..2 {
+                for q in finds() {
+                    refused(&o, Some(&tx), q);
+                }
+                let (n, r) = counted(&mem, || o.max_dkey_u64(Some(&tx)));
+                assert!(unsupported(&r) && n == (0, 0), "{class:?}: {r:?}");
+                // A given dkey is asked in any transaction.
+                for which in [Extreme::Max, Extreme::Min] {
+                    passes(&o, Some(&tx), given(which, true)).unwrap();
+                }
+                let (n, r) = counted(&mem, || o.max_recx(Some(&tx), 5, 3));
+                assert_eq!((n, r.unwrap()), ((1, 0), Some(Recx::new(4, 2))));
+                if round == 0 {
+                    // A fetch through the transaction changes nothing.
+                    let mut buf = [0u8; 2];
+                    o.read_records(Some(&tx), &u64_key(5), &u64_key(3), 1, 4, &mut buf)
+                        .unwrap();
+                }
+            }
+            tx.close().unwrap();
+        }
+        let tx = c.snapshot_tx(snapshot.epoch).unwrap();
+        for q in finds() {
+            let r = passes(&o, Some(&tx), q).unwrap();
+            assert_eq!(r.dkey, 5, "{class:?} {q:?}");
+        }
+        let (n, r) = counted(&mem, || o.max_dkey_u64(Some(&tx)));
+        assert_eq!((n, r.unwrap()), ((1, 0), Some(5)));
+        tx.close().unwrap();
+        // The two handles are told apart: without the transaction the key
+        // written after the snapshot is the largest.
+        assert_eq!(o.max_dkey_u64(None).unwrap(), Some(9));
+    }
+    for class in [ObjectClass::S1, ObjectClass::RP_2G1] {
+        let o = object(class, &[5]);
+        let tx = c.tx(TxMode::ReadOnly).unwrap();
+        for q in finds() {
+            let r = passes(&o, Some(&tx), q).unwrap();
+            assert_eq!(r.dkey, 5, "{class:?} {q:?}");
+        }
+        let (n, r) = counted(&mem, || o.max_dkey_u64(Some(&tx)));
+        assert_eq!((n, r.unwrap()), ((1, 0), Some(5)));
+        tx.close().unwrap();
+    }
+}
+
 #[test]
 fn enumeration_batches_growth_and_limits() {
     let mem = backend();

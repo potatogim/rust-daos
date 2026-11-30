@@ -17,6 +17,13 @@
 //! (`EINVAL`). It also
 //! offers call counters, fault injection and pause points for tests.
 //!
+//! The extent a key query returns (`daos_obj_query_key` with
+//! `DAOS_GET_RECX`) is the whole run of consecutive record indices around
+//! the extreme one, also when its records were written by separate calls.
+//! DAOS returns the extent of one stored write, so a start and a length
+//! seen here are not what a real system returns for extents written next to
+//! each other one by one.
+//!
 //! Pool `"missing"` and containers whose name starts with `"missing"` do not
 //! exist (`-DER_NONEXIST`); containers whose name starts with `"plain"` exist
 //! but are not POSIX containers (`dfs_mount` fails with `EINVAL`). Any other
@@ -59,6 +66,8 @@ use crate::sys::{
 
 mod daos;
 mod objects;
+#[cfg(all(test, feature = "mock"))]
+mod tests;
 
 #[cfg(all(test, feature = "mock"))]
 pub(crate) use daos::PosixAttr;

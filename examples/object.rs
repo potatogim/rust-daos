@@ -52,8 +52,11 @@ fn run() -> Result<(), daos::Error> {
         keys.push(key_u64(&k?).unwrap_or_default());
     }
     keys.sort();
-    println!("dkeys {keys:?}, largest {:?}", obj.max_dkey_u64(None)?);
+    // The object is removed before the result of the query is looked at, so
+    // that a query this object cannot answer leaves nothing behind.
+    let largest = obj.max_dkey_u64(None);
     obj.punch(None)?;
+    println!("dkeys {keys:?}, largest {:?}", largest?);
     obj.close()?;
     cont.close(std::time::Duration::from_secs(30))
 }

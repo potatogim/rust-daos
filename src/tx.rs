@@ -186,6 +186,12 @@ impl<'c> Tx<'c> {
         })
     }
 
+    /// True for a transaction opened on a snapshot: its epoch is fixed from
+    /// the open.
+    pub(crate) fn is_snapshot(&self) -> bool {
+        self.snapshot
+    }
+
     /// True for a read-only or snapshot transaction.
     pub fn is_read_only(&self) -> bool {
         self.read_only

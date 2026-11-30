@@ -980,6 +980,389 @@ fn integer_keys_and_types() {
     }
 }
 
+/// The tree used to show that a given akey narrows the search for a dkey
+/// only together with the extent: dkey 5 and 9 hold only akey 3, dkey 7
+/// holds akey 4 with records 2..4.
+fn akey_tree(c: &Container) -> daos::obj::Object {
+    let o = c
+        .object(
+            oid(c, ObjectType::MultiUint64, ObjectClass::S1),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    for d in [5u64, 9] {
+        o.put_single(None, &u64_key(d), &u64_key(3), b"v").unwrap();
+    }
+    o.write_records(None, &u64_key(7), &u64_key(4), 1, 2, b"ab")
+        .unwrap();
+    o
+}
+
+/// What a key query answers when nothing is found, on objects of class
+/// `S1`, which are always asked shard by shard.
+fn key_queries_that_find_nothing() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let object = |class: ObjectClass| {
+        c.object(oid(&c, ObjectType::MultiUint64, class), OpenMode::ReadWrite)
+            .unwrap()
+    };
+    let empty = object(ObjectClass::S1);
+    let r = empty.max_dkey_u64(None);
+    println!("no dkey, largest: {r:?}");
+    assert_eq!(r.unwrap(), None);
+    let r = empty.query_key(None, KeyQuery::dkey(Extreme::Min));
+    println!("no dkey, smallest: {r:?}");
+    assert_eq!(r.unwrap(), None);
+
+    let zero = object(ObjectClass::S1);
+    zero.write_records(None, &u64_key(0), &u64_key(3), 1, 4, b"ab")
+        .unwrap();
+    let r = zero.max_dkey_u64(None);
+    println!("only dkey 0, largest: {r:?}");
+    assert_eq!(r.unwrap(), Some(0));
+    let r = zero.max_recx(None, 0, 3);
+    println!("only dkey 0, extent: {r:?}");
+    assert_eq!(r.unwrap(), Some(Recx::new(4, 2)));
+    let r = zero.max_recx(None, 0, 4);
+    println!("an akey that is not there: {r:?}");
+    assert_eq!(r.unwrap(), None);
+    let r = zero.max_recx(None, 1, 3);
+    println!("a dkey that is not there: {r:?}");
+    assert_eq!(r.unwrap(), None);
+    // The first call of a transaction: answered, and the epoch is chosen.
+    let tx = c.tx(TxMode::ReadOnly).unwrap();
+    let r = zero.max_dkey_u64(Some(&tx));
+    let epoch = tx.epoch();
+    println!("only dkey 0, in a new transaction: {r:?}, epoch {epoch:?}");
+    assert_eq!(r.unwrap(), Some(0));
+    assert!(epoch.is_ok());
+    tx.close().unwrap();
+
+    let tree = akey_tree(&c);
+    for (which, dkey) in [(Extreme::Max, 9), (Extreme::Min, 5)] {
+        let q = KeyQuery::dkey(which).akey(KeyLevel::Given(4));
+        let r = tree.query_key(None, q).unwrap().unwrap();
+        println!("{which:?}, akey 4 given, no extent: {r:?}");
+        assert_eq!((r.dkey, r.akey, r.recx), (dkey, Some(4), None));
+        let r = tree.query_key(None, q.recx(true)).unwrap().unwrap();
+        println!("{which:?}, akey 4 given, extent: {r:?}");
+        assert_eq!((r.dkey, r.recx), (7, Some(Recx::new(2, 2))));
+    }
+    let q = KeyQuery::dkey(Extreme::Max).akey(KeyLevel::Find).recx(true);
+    assert!(matches!(
+        tree.query_key(None, q),
+        Err(Error::Unsupported { .. })
+    ));
+
+    // An object spread over its pool cannot be asked for its dkey.
+    let wide = object(ObjectClass::SX);
+    let g = wide.id().geometry().expect("the geometry of an SX object");
+    let r = wide.max_dkey_u64(None);
+    println!(
+        "SX: {} groups of {} shards, largest dkey: {r:?}",
+        g.groups, g.shards_per_group
+    );
+    if g.groups > 1 && g.groups * g.shards_per_group > 2 {
+        assert!(matches!(r, Err(Error::Unsupported { .. })), "{r:?}");
+    } else {
+        assert_eq!(r.unwrap(), None);
+    }
+}
+
+/// The library the crate has loaded, opened once more by the name or path
+/// it was loaded from (`RUST_DAOS_LIBDFS` or the default name). The
+/// handle is kept for the life of the process.
+fn loaded_library() -> &'static libloading::os::unix::Library {
+    static LIB: std::sync::OnceLock<libloading::os::unix::Library> = std::sync::OnceLock::new();
+    LIB.get_or_init(|| {
+        let path = daos::library_info().expect("library_info").path;
+        // SAFETY: the library the crate has loaded already; this takes one
+        // more reference to it.
+        unsafe {
+            libloading::os::unix::Library::open(
+                Some(&path),
+                libloading::os::unix::RTLD_NOW | libloading::os::unix::RTLD_LOCAL,
+            )
+        }
+        .unwrap_or_else(|e| panic!("{path}: {e}"))
+    })
+}
+
+/// `daos_obj_query_key` of the loaded library, for raw calls.
+fn library_query_fn() -> RawQueryFn {
+    // SAFETY: the prototype of daos_obj_query_key.
+    unsafe {
+        *loaded_library()
+            .get::<RawQueryFn>(b"daos_obj_query_key")
+            .expect("daos_obj_query_key")
+    }
+}
+
+/// The object `helper_dkey_query_of_a_wide_object` and its parent share.
+fn wide_object(c: &Container) -> daos::obj::Object {
+    let lo: u64 = std::env::var("RUST_DAOS_WIDE_OID")
+        .expect("RUST_DAOS_WIDE_OID")
+        .parse()
+        .unwrap();
+    let id = c
+        .generate_oid(
+            lo,
+            0,
+            ObjectType::DkeyUint64,
+            ObjectClass::SX,
+            ClassHints::default(),
+        )
+        .unwrap();
+    c.object(id, OpenMode::ReadWrite).unwrap()
+}
+
+/// Hidden: one raw query that looks for the dkey of an object of class
+/// `SX`, in a process of its own so that the client log of exactly this
+/// call can be read. Writes what the library returned to the file named
+/// by `RUST_DAOS_NOTE`.
+fn helper_dkey_query_of_a_wide_object() {
+    let (_e, pool) = setup();
+    let label = std::env::var("RUST_DAOS_FIXTURE_LABEL").expect("RUST_DAOS_FIXTURE_LABEL");
+    let c = pool.open_container(&label).unwrap();
+    let o = wide_object(&c);
+    let which = match std::env::var("RUST_DAOS_WHICH").as_deref() {
+        Ok("min") => RAW_GET_MIN,
+        _ => RAW_GET_MAX,
+    };
+    let out = raw_query(
+        library_query_fn(),
+        o.as_raw(),
+        which | RAW_GET_DKEY,
+        RawKey::Find,
+        RawKey::Bytes(b"a"),
+    );
+    let g = o.id().geometry();
+    let note = format!(
+        "return {}, dkey length {}, dkey storage {:#x}; id: {g:?}",
+        out.rc, out.dkey.0, out.dkey.1
+    );
+    std::fs::write(
+        std::env::var("RUST_DAOS_NOTE").expect("RUST_DAOS_NOTE"),
+        note,
+    )
+    .unwrap();
+}
+
+/// What `daos_obj_query_key` of the library itself answers for the queries
+/// this crate does not pass on, and for "nothing found". Everything is
+/// printed; the answers the crate's rules rest on are asserted on the
+/// releases named in `RUST_DAOS_EXPECT_DAOS`.
+fn multi_engine_key_query_merge_of_the_library() {
+    let (_e, pool) = setup();
+    let f = library_query_fn();
+    let asserting = matches!(
+        std::env::var("RUST_DAOS_EXPECT_DAOS").as_deref(),
+        Ok("2.6.4") | Ok("2.8.1")
+    );
+    let mut failed = Vec::new();
+    let mut check = |what: &str, out: &dyn std::fmt::Debug, good: bool| {
+        println!("{what}: {out:?}{}", if good { "" } else { "  <-- differs" });
+        if !good {
+            failed.push(what.to_string());
+        }
+    };
+    let (max, min) = (RAW_GET_MAX, RAW_GET_MIN);
+    let (dk, ak, rx) = (RAW_GET_DKEY, RAW_GET_AKEY, RAW_GET_RECX);
+    let all = max | dk | ak | rx;
+    // Every container of this case is gone at the end of its scope, before
+    // the case can be skipped.
+    {
+        let tc = TestCont::create(&pool, "", ContainerCreate::new());
+        let c = tc.open();
+        let object = |ty: ObjectType, class: ObjectClass| {
+            c.object(oid(&c, ty, class), OpenMode::ReadWrite).unwrap()
+        };
+
+        let o = object(ObjectType::MultiUint64, ObjectClass::S1);
+        for a in [3u64, 9] {
+            o.put_single(None, &u64_key(5), &u64_key(a), b"v").unwrap();
+        }
+        let out = raw_query(f, o.as_raw(), max | ak, RawKey::Int(5), RawKey::Find);
+        check(
+            "largest akey under a given dkey: the akey is not written back",
+            &out,
+            out.rc == 0 && out.akey == RAW_MARK,
+        );
+
+        let o = object(ObjectType::DkeyUint64, ObjectClass::S1);
+        let out = raw_query(f, o.as_raw(), max | dk, RawKey::Find, RawKey::Bytes(b"a"));
+        check(
+            "largest dkey of an object without dkeys: dkey length 0",
+            &out,
+            out.rc == 0 && out.dkey == (0, RAW_MARK),
+        );
+        o.write_records(None, &u64_key(0), b"a", 1, 4, b"ab")
+            .unwrap();
+        let out = raw_query(f, o.as_raw(), max | dk, RawKey::Find, RawKey::Bytes(b"a"));
+        check(
+            "largest dkey when the only dkey is 0: dkey 0 of length 8",
+            &out,
+            out.rc == 0 && out.dkey == (8, 0),
+        );
+
+        let o = akey_tree(&c);
+        let out = raw_query(f, o.as_raw(), max | dk, RawKey::Find, RawKey::Int(4));
+        check(
+            "largest dkey with a given akey and no extent: the akey does not narrow it",
+            &out,
+            out.rc == 0 && out.dkey == (8, 9),
+        );
+
+        let o = object(ObjectType::MultiUint64, ObjectClass::S1);
+        for k in [1u64, 3, 5, 9] {
+            o.put_single(None, &u64_key(k), &u64_key(k + 100), b"v")
+                .unwrap();
+            o.write_records(None, &u64_key(k), &u64_key(7), 1, k * 10, b"r")
+                .unwrap();
+        }
+        let out = raw_query(f, o.as_raw(), all, RawKey::Find, RawKey::Find);
+        check(
+            "largest of both keys and the extent, the largest akey of every dkey \
+             holds a single value: nothing found",
+            &out,
+            out.rc == 0 && out.dkey == (0, RAW_MARK) && out.akey == RAW_MARK,
+        );
+        o.write_records(None, &u64_key(8), &u64_key(7), 1, 80, b"r")
+            .unwrap();
+        let out = raw_query(f, o.as_raw(), all, RawKey::Find, RawKey::Find);
+        check(
+            "largest of both keys and the extent, with dkey 8 that holds only records",
+            &out,
+            out.rc == 0 && out.dkey == (8, 8) && out.akey == 7 && out.recx == (80, 1),
+        );
+
+        // Printed only.
+        let o = object(ObjectType::ArrayByte, ObjectClass::S1);
+        o.write_records(None, &u64_key(1), b"0", 1, 0, b"abcd")
+            .unwrap();
+        let out = raw_query(
+            f,
+            o.as_raw(),
+            max | rx,
+            RawKey::Int(1),
+            RawKey::Bytes(b"missing"),
+        );
+        println!("byte array, extent of an akey that was never written: {out:?}");
+
+        // Printed only: the dkey of an object spread over the pool, each
+        // call in a process of its own with the client log of the object
+        // module, which names the request that was sent.
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("wide-query-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lo = format!("{}", 0x7000_0000u64 + u64::from(std::process::id()));
+        std::env::set_var("RUST_DAOS_WIDE_OID", &lo);
+        let wide = wide_object(&c);
+        println!(
+            "SX object {:?}, DAOS_OBJ_COLL_THD={:?}",
+            wide.id().geometry(),
+            std::env::var("DAOS_OBJ_COLL_THD").ok()
+        );
+        for (step, which) in [("no dkey", "max"), ("dkey 5", "min"), ("dkey 5", "max")] {
+            if step == "dkey 5" && which == "min" {
+                wide.put_single(None, &u64_key(5), b"a", b"v").unwrap();
+            }
+            let note = dir.join("note");
+            let log = dir.join("client.log");
+            let _ = std::fs::remove_file(&note);
+            let _ = std::fs::remove_file(&log);
+            let ran = run_helper(
+                "dkey_query_of_a_wide_object",
+                &[
+                    ("RUST_DAOS_FIXTURE_LABEL", &tc.label),
+                    ("RUST_DAOS_WIDE_OID", &lo),
+                    ("RUST_DAOS_WHICH", which),
+                    ("RUST_DAOS_NOTE", note.to_str().unwrap()),
+                    ("D_LOG_FILE", log.to_str().unwrap()),
+                    ("D_LOG_MASK", "ERR,object=DEBUG"),
+                    ("DD_MASK", "io"),
+                ],
+            );
+            let note = std::fs::read_to_string(&note).unwrap_or_else(|e| format!("no note: {e}"));
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let coll = text.matches("OBJ_COLL_QUERY_RPC").count();
+            let plain = text.matches("OBJ_QUERY_KEY_RPC").count();
+            let path = match (coll, plain) {
+                (0, 0) => "not confirmed (the log names no request)".to_string(),
+                _ => format!("OBJ_COLL_QUERY_RPC x{coll}, OBJ_QUERY_KEY_RPC x{plain}"),
+            };
+            println!("SX object, {step}, {which}: helper ran = {ran}; {note}; path: {path}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The erasure-code steps need three engines.
+    let engines = pool.query().unwrap().nodes;
+    if engines >= 3 {
+        const CELL: u64 = 1 << 16;
+        let ec = TestCont::create(
+            &pool,
+            "-ec",
+            ContainerCreate::new()
+                .redundancy_factor(1)
+                .redundancy_level(RedundancyLevel::Rank)
+                .ec_cell_size(CELL),
+        );
+        let c = ec.open();
+        let o = c
+            .object(
+                oid(&c, ObjectType::MultiUint64, ObjectClass::EC_2P1G1),
+                OpenMode::ReadWrite,
+            )
+            .unwrap();
+        // One dkey: akey 9 in the first data cell, akey 3 in the second.
+        o.write_records(None, &u64_key(6), &u64_key(9), 1, 10, b"r")
+            .unwrap();
+        o.write_records(None, &u64_key(6), &u64_key(3), 1, CELL + 10, b"r")
+            .unwrap();
+        let out = raw_query(f, o.as_raw(), min | rx, RawKey::Int(6), RawKey::Int(9));
+        check(
+            "erasure code, smallest extent of two given keys: empty",
+            &out,
+            out.rc == 0 && out.recx == (0, 0),
+        );
+        let out = raw_query(f, o.as_raw(), min | ak | rx, RawKey::Int(6), RawKey::Find);
+        check(
+            "erasure code, smallest akey and extent under a given dkey: \
+             the akey is not written back and the extent is empty",
+            &out,
+            out.rc == 0 && out.akey == RAW_MARK && out.recx == (0, 0),
+        );
+        let out = raw_query(f, o.as_raw(), min | dk | rx, RawKey::Find, RawKey::Int(9));
+        println!("erasure code, smallest extent, dkey looked for: {out:?}");
+        let out = raw_query(f, o.as_raw(), all, RawKey::Find, RawKey::Find);
+        check(
+            "erasure code, largest of both keys and the extent: the end of the extent",
+            &out,
+            out.rc == 0 && out.dkey == (8, 6) && out.recx.0 + out.recx.1 == CELL + 11,
+        );
+        let out = raw_query(f, o.as_raw(), max | dk | ak, RawKey::Find, RawKey::Find);
+        println!("erasure code, largest of both keys without the extent: {out:?}");
+    }
+    if asserting {
+        assert!(failed.is_empty(), "steps that differ: {failed:?}");
+    } else {
+        println!(
+            "no release named in RUST_DAOS_EXPECT_DAOS: nothing asserted; differing: {failed:?}"
+        );
+    }
+    if engines < 3 {
+        skip(&format!(
+            "the erasure-code steps need 3 engines, the pool has {engines}"
+        ));
+    }
+}
+
 fn kv_and_arrays() {
     let (_e, pool) = setup();
     let tc = TestCont::create(&pool, "", ContainerCreate::new());
@@ -1686,6 +2069,18 @@ fn main() {
         case("objects", objects),
         case("enumeration", enumeration),
         case("integer_keys_and_types", integer_keys_and_types),
+        case(
+            "key_queries_that_find_nothing",
+            key_queries_that_find_nothing,
+        ),
+        case(
+            "helper_dkey_query_of_a_wide_object",
+            helper_dkey_query_of_a_wide_object,
+        ),
+        case(
+            "multi_engine_key_query_merge_of_the_library",
+            multi_engine_key_query_merge_of_the_library,
+        ),
         case("kv_and_arrays", kv_and_arrays),
         case("transactions", transactions),
         case("threads_and_close", threads_and_close),

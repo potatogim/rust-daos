@@ -119,6 +119,10 @@ fn dkey_int(oid: (u64, u64)) -> bool {
     matches!(otype(oid), 2 | 4 | 9 | 11 | 12 | 13)
 }
 
+fn akey_int(oid: (u64, u64)) -> bool {
+    matches!(otype(oid), 3 | 4)
+}
+
 /// Bytes of a key iov. Integer keys must be 8 bytes at an aligned address.
 unsafe fn key_bytes(iov: *const d_iov_t, int: bool) -> Result<Vec<u8>, c_int> {
     if iov.is_null() {
@@ -676,6 +680,21 @@ impl DaosInner {
         0
     }
 
+    /// `daos_obj_query_key`, answered as libdaos answers a replicated object
+    /// that is asked shard by shard.
+    ///
+    /// Nothing found is success: a dkey that was looked for keeps length
+    /// 0, an extent that was asked for stays zero, and no key storage is
+    /// written. A found dkey is written with length 8. A given akey is
+    /// looked at only when the akey or the extent is queried. An akey that
+    /// is looked for under a given dkey is not written back.
+    ///
+    /// Not modelled: the collective request of a large object (no dkey 0
+    /// for a target without a result), the flat dkeys of array and flat KV
+    /// types (the akey is always looked at here), and the shards of an
+    /// erasure-code object (the whole extent comes back). An akey exists
+    /// here only while it holds a value or a record, so the case of an
+    /// akey with an extent tree and no visible record does not occur.
     pub(super) unsafe fn obj_query_key(
         &mut self,
         oh: daos_handle_t,
@@ -689,54 +708,145 @@ impl DaosInner {
             Ok(v) => v,
             Err(rc) => return rc,
         };
-        if dkey.is_null() {
+        let max = flags & sys::DAOS_GET_MAX != 0;
+        let (qd, qa, qr) = (
+            flags & sys::DAOS_GET_DKEY != 0,
+            flags & sys::DAOS_GET_AKEY != 0,
+            flags & sys::DAOS_GET_RECX != 0,
+        );
+        // The checks libdaos makes before it sends anything.
+        if dkey.is_null()
+            || max == (flags & sys::DAOS_GET_MIN != 0)
+            || !(qd || qa || qr)
+            || ((qa || qr) && akey.is_null())
+            || (qr && recx.is_null())
+            || (qd && !dkey_int(oid))
+            || (qa && !akey_int(oid))
+        {
             return -DER_INVAL;
         }
-        let max = flags & sys::DAOS_GET_MAX != 0;
-        let o = match self.read_view(th, cont, oid) {
-            Some(o) => o.clone(),
-            None => return -DER_NONEXIST,
-        };
-        let pick = |it: &mut dyn Iterator<Item = u64>| if max { it.max() } else { it.min() };
-        // SAFETY: the caller's key iovs point to aligned u64 storage.
-        let d = if flags & sys::DAOS_GET_DKEY != 0 {
-            match pick(&mut o.dkeys.keys().map(|k| le_u64(k))) {
-                Some(v) => v,
-                None => return -DER_NONEXIST,
-            }
-        } else {
-            unsafe { *((*dkey).iov_buf as *const u64) }
-        };
-        unsafe { *((*dkey).iov_buf as *mut u64) = d };
-        let akeys = match o.dkeys.get(d.to_ne_bytes().as_slice()) {
-            Some(m) => m,
-            None => return -DER_NONEXIST,
-        };
-        if akey.is_null() {
-            return 0;
+        // SAFETY: iovs from the caller; a level that is looked for needs
+        // room for an integer key.
+        let room =
+            |iov: *mut d_iov_t| unsafe { !(*iov).iov_buf.is_null() && (*iov).iov_buf_len >= 8 };
+        if (qd && !room(dkey)) || (qa && !room(akey)) {
+            return -DER_INVAL;
         }
-        let a = if flags & sys::DAOS_GET_AKEY != 0 {
-            match pick(&mut akeys.keys().map(|k| le_u64(k))) {
-                Some(v) => v,
-                None => return -DER_NONEXIST,
+        // Keys that are given are only read.
+        let given_dkey = if qd {
+            None
+        } else {
+            // SAFETY: a key iov from the caller.
+            match unsafe { key_bytes(dkey, dkey_int(oid)) } {
+                Ok(k) => Some(k),
+                Err(rc) => return rc,
+            }
+        };
+        let given_akey = if qr && !qa {
+            // SAFETY: as above.
+            match unsafe { key_bytes(akey, akey_int(oid)) } {
+                Ok(k) => Some(k),
+                Err(rc) => return rc,
             }
         } else {
-            unsafe { *((*akey).iov_buf as *const u64) }
+            None
         };
-        unsafe { *((*akey).iov_buf as *mut u64) = a };
-        if flags & sys::DAOS_GET_RECX != 0 && !recx.is_null() {
-            let idx = match akeys.get(a.to_ne_bytes().as_slice()) {
-                Some(Value::Records(_, m)) => pick(&mut m.keys().copied()),
-                _ => None,
+        if qr {
+            // SAFETY: checked non-null above.
+            unsafe { *recx = daos_recx_t::default() };
+        }
+        if qd {
+            // SAFETY: the caller's iov; libdaos sets the length to 0 before
+            // it looks for the dkey.
+            unsafe { (*dkey).iov_len = 0 };
+        }
+        let o = self.read_view(th, cont, oid).cloned().unwrap_or_default();
+        // The run of consecutive record indices around the extreme one. It
+        // joins extents written by separate calls; VOS returns the extent
+        // of one stored write.
+        let extent = |v: &Value| -> Option<daos_recx_t> {
+            let Value::Records(_, m) = v else { return None };
+            let (mut lo, mut hi) = if max {
+                let top = *m.keys().next_back()?;
+                (top, top)
+            } else {
+                let low = *m.keys().next()?;
+                (low, low)
             };
-            match idx {
-                Some(i) => unsafe {
-                    *recx = daos_recx_t {
-                        rx_idx: i,
-                        rx_nr: 1,
+            while lo > 0 && m.contains_key(&(lo - 1)) {
+                lo -= 1;
+            }
+            while hi < u64::MAX && m.contains_key(&(hi + 1)) {
+                hi += 1;
+            }
+            Some(daos_recx_t {
+                rx_idx: lo,
+                rx_nr: hi - lo + 1,
+            })
+        };
+        // What one dkey answers below the dkey level: the akey that was
+        // found (when one is looked for) and the extent (when asked), or
+        // `None` when the dkey does not qualify.
+        let below = |akeys: &BTreeMap<Vec<u8>, Value>| -> Option<(Option<u64>, daos_recx_t)> {
+            let none = daos_recx_t::default();
+            if qa {
+                let mut ints: Vec<u64> = akeys.keys().map(|k| le_u64(k)).collect();
+                ints.sort_unstable();
+                let a = if max { *ints.last()? } else { *ints.first()? };
+                if !qr {
+                    return Some((Some(a), none));
+                }
+                // Only the extreme akey is tried: one that holds a single
+                // value ends the search in this dkey.
+                let r = extent(akeys.get(a.to_ne_bytes().as_slice())?)?;
+                return Some((Some(a), r));
+            }
+            if qr {
+                let r = extent(akeys.get(given_akey.as_deref()?)?)?;
+                return Some((None, r));
+            }
+            Some((None, none))
+        };
+        let (found_dkey, found) = match &given_dkey {
+            Some(d) => (None, o.dkeys.get(d).and_then(below)),
+            None => {
+                let mut ints: Vec<u64> = o.dkeys.keys().map(|k| le_u64(k)).collect();
+                ints.sort_unstable();
+                if max {
+                    ints.reverse();
+                }
+                let mut hit = None;
+                for d in ints {
+                    let akeys = &o.dkeys[d.to_ne_bytes().as_slice()];
+                    if let Some(f) = below(akeys) {
+                        hit = Some((d, f));
+                        break;
                     }
-                },
-                None => return -DER_NONEXIST,
+                }
+                match hit {
+                    Some((d, f)) => (Some(d), Some(f)),
+                    None => (None, None),
+                }
+            }
+        };
+        let Some((found_akey, r)) = found else {
+            return 0;
+        };
+        // SAFETY: storage of the levels that were looked for, checked
+        // above; an integer key goes to aligned storage.
+        unsafe {
+            if let Some(d) = found_dkey {
+                assert_eq!((*dkey).iov_buf as usize % 8, 0, "unaligned dkey storage");
+                *((*dkey).iov_buf as *mut u64) = d;
+                (*dkey).iov_len = 8;
+                if let Some(a) = found_akey {
+                    assert_eq!((*akey).iov_buf as usize % 8, 0, "unaligned akey storage");
+                    *((*akey).iov_buf as *mut u64) = a;
+                    (*akey).iov_len = 8;
+                }
+            }
+            if qr {
+                *recx = r;
             }
         }
         0

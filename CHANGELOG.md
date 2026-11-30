@@ -172,6 +172,38 @@ minor-version change and are listed here.
   rejects, such as `0` followed by a space, now produces it. The warning texts
   are unchanged.
 
+- `Object::query_key`, `max_dkey_u64` and `max_recx` pass a query to the
+  library only where its answer can be relied on, and are
+  `Error::Unsupported` otherwise, without a call. The largest or smallest
+  dkey is looked for only on an object without redundancy or a replicated
+  one that has one group or at most two shards in all (`S2` is asked,
+  `RP_2G2` and an `SX` object with three or more shards in its id are
+  not); on one group whose id shows three or more
+  shards or no number of shards, only without a transaction or in a
+  snapshot transaction. An akey is not looked for under a given dkey, nor
+  together with the extent. An erasure-code object answers only the
+  largest extent of two given keys, and an id of a class the crate does
+  not know is treated as one: it answers only that extent and is not
+  searched for its dkey. In the other cases the library returns a key 0
+  that does not exist, an akey it never wrote, an empty or order-dependent
+  result, passes over a dkey that has the records, or leaves a transaction
+  without its epoch. A query that looks for nothing (dkey given, no akey
+  looked for, no extent) is passed on as before and fails with the
+  `DER_INVAL` of the library. Where the dkey and the akey may be found
+  together, the extent of exactly the pair found can be asked next with
+  both keys given; it is `None` when that akey holds a single value, and a
+  dkey further in with records under another akey is not found that way.
+- The same three calls return `None` when nothing was found. With a real
+  library, `max_dkey_u64` of an object without dkeys returned `Some(0)`
+  before, and `max_recx` of keys without records `Some` of an empty extent.
+- The in-memory backend answers a key query as the library does: nothing
+  found is success with a dkey length of 0 or an empty extent, a given akey
+  is looked at only when the akey or the extent is queried, and an extent
+  is the whole run of consecutive records around the extreme index. That
+  run joins records written by separate calls next to each other, where
+  DAOS returns the extent of one write as it was stored: a start and a
+  length seen on the backend are not what a real system returns for
+  extents written one by one.
 - A request that joins a container probe of another thread while that
   thread is already asking the pool, and that holds a result for the same
   pool itself, concludes from that result and no longer waits for a second

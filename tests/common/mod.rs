@@ -722,6 +722,114 @@ pub struct RawHandle {
     pub cookie: u64,
 }
 
+/// `d_iov_t`.
+#[repr(C)]
+pub struct RawIov {
+    pub buf: *mut libc::c_void,
+    pub buf_len: usize,
+    pub len: usize,
+}
+
+/// `daos_recx_t`.
+#[repr(C)]
+pub struct RawRecx {
+    pub idx: u64,
+    pub nr: u64,
+}
+
+/// `daos_obj_query_key` of a library.
+pub type RawQueryFn = unsafe extern "C" fn(
+    RawHandle,
+    RawHandle,
+    u64,
+    *mut RawIov,
+    *mut RawIov,
+    *mut RawRecx,
+    *mut libc::c_void,
+) -> libc::c_int;
+
+/// What integer key storage holds before a raw query.
+pub const RAW_MARK: u64 = 0xA5A5_5A5A_A5A5_5A5A;
+pub const RAW_GET_MAX: u64 = 1;
+pub const RAW_GET_MIN: u64 = 2;
+pub const RAW_GET_DKEY: u64 = 4;
+pub const RAW_GET_AKEY: u64 = 8;
+pub const RAW_GET_RECX: u64 = 16;
+
+/// A key of a raw query.
+pub enum RawKey<'a> {
+    /// Looked for: storage for an integer key, preset to [`RAW_MARK`].
+    Find,
+    /// A given integer key.
+    Int(u64),
+    /// A given byte key.
+    Bytes(&'a [u8]),
+}
+
+/// What a raw `daos_obj_query_key` left behind: the return value, the
+/// length and the integer storage of the dkey, the integer storage of the
+/// akey ([`RAW_MARK`] for a byte akey), and the extent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawQuery {
+    pub rc: i32,
+    pub dkey: (usize, u64),
+    pub akey: u64,
+    pub recx: (u64, u64),
+}
+
+/// Call `daos_obj_query_key` of a library directly on object handle `oh`
+/// (`Object::as_raw`), without a transaction and with an extent pointer.
+pub fn raw_query(
+    f: RawQueryFn,
+    oh: u64,
+    flags: u64,
+    dkey: RawKey<'_>,
+    akey: RawKey<'_>,
+) -> RawQuery {
+    fn iov(key: &RawKey<'_>, storage: &mut u64) -> RawIov {
+        let (buf, len) = match key {
+            RawKey::Find => ((storage as *mut u64).cast(), 8),
+            RawKey::Int(v) => {
+                *storage = *v;
+                ((storage as *mut u64).cast(), 8)
+            }
+            RawKey::Bytes(b) => (b.as_ptr() as *mut libc::c_void, b.len()),
+        };
+        RawIov {
+            buf,
+            buf_len: len,
+            len,
+        }
+    }
+    let (mut d, mut a) = (RAW_MARK, RAW_MARK);
+    let mut dkey = iov(&dkey, &mut d);
+    let mut akey = iov(&akey, &mut a);
+    let mut recx = RawRecx {
+        idx: RAW_MARK,
+        nr: RAW_MARK,
+    };
+    // SAFETY: the prototype of daos_obj_query_key; a live object handle;
+    // iovs to locals that outlive the call (byte keys are only read); ev
+    // NULL.
+    let rc = unsafe {
+        f(
+            RawHandle { cookie: oh },
+            RawHandle { cookie: 0 },
+            flags,
+            &mut dkey,
+            &mut akey,
+            &mut recx,
+            std::ptr::null_mut(),
+        )
+    };
+    RawQuery {
+        rc,
+        dkey: (dkey.len, d),
+        akey: a,
+        recx: (recx.idx, recx.nr),
+    }
+}
+
 pub struct MockCtl {
     lib: libloading::Library,
 }
@@ -925,6 +1033,11 @@ impl MockCtl {
         let f: unsafe extern "C" fn(RawHandle, *mut libc::c_void) -> libc::c_int = self.sym(op);
         // SAFETY: the prototype of these four calls; ev NULL.
         unsafe { f(RawHandle { cookie: th }, std::ptr::null_mut()) }
+    }
+
+    /// `daos_obj_query_key` of the mock, for [`raw_query`].
+    pub fn query_fn(&self) -> RawQueryFn {
+        self.sym("daos_obj_query_key")
     }
 
     /// Call the mock's daos_fini / daos_init directly (not through the crate).
