@@ -416,6 +416,7 @@ struct daos_pool_cont_info {
 #define DER_NO_HDL   1002
 #define DER_INVAL    1003
 #define DER_EXIST    1004
+#define DER_NOMEM    1009
 #define DER_NONEXIST 1005
 #define DER_NOSYS    1010
 #define DER_BUSY     1012
@@ -1285,7 +1286,7 @@ struct arrmeta {
 	int      used;
 	int      cont;
 	uint64_t lo, hi;
-	uint64_t cell, chunk, size, epoch;
+	uint64_t cell, chunk, epoch;
 };
 
 /* libdaos transaction states (obj_tx.c, the same in 2.6.4 and 2.8.1). */
@@ -1311,6 +1312,55 @@ static struct rec     recs[MAX_RECS];
 static struct objh    objs[MAX_OBJS];
 static struct arrmeta arrays[MAX_OBJS];
 static struct txh     txs[MAX_TXS];
+
+/* What a transaction does to an array besides its records, applied at the
+ * commit: a destroy drops the metadata, any other change marks the epoch.
+ * The array is named by container and object id; the table grows. */
+struct pend {
+	uint64_t tx;
+	int      cont;
+	uint64_t lo, hi;
+	int      destroy;
+};
+static struct pend *pends;
+static size_t       npends, cap_pends;
+
+/* The chunks (dkeys) of arrays a listing shows: those written and not
+ * punched as a whole, also when every cell in them was punched. Kept apart
+ * from the records, with the pending entries and delete marks of
+ * transactions that records have; the table grows. */
+struct mark {
+	int      cont;
+	uint64_t lo, hi, c, tx;
+	int      dead;
+};
+static struct mark *marks;
+static size_t       nmarks, cap_marks;
+
+/* The entry of chunk c of array (cont, lo, hi) that transaction tx holds
+ * (0: the committed one). */
+static struct mark *
+mark_find(int cont, uint64_t lo, uint64_t hi, uint64_t c, uint64_t tx)
+{
+	for (size_t i = 0; i < nmarks; i++)
+		if (marks[i].cont == cont && marks[i].lo == lo && marks[i].hi == hi &&
+		    marks[i].c == c && marks[i].tx == tx)
+			return &marks[i];
+	return NULL;
+}
+
+/* Drop the entries flagged with tx UINT64_MAX. */
+static void
+marks_compact(void)
+{
+	size_t k = 0;
+
+	for (size_t i = 0; i < nmarks; i++)
+		if (marks[i].tx != UINT64_MAX)
+			marks[k++] = marks[i];
+	nmarks = k;
+}
+
 static uint64_t       next_oid_lo = 1;
 static uint64_t       epoch_now   = 1;
 static long           cross_thread;
@@ -1444,33 +1494,40 @@ key_of(const d_iov_t *iov, int is_int, const uint8_t **k, size_t *len)
 	return 0;
 }
 
-/* Visible record: committed, or pending of `tx`; pending wins. */
+/* The committed record. As in DAOS, a read in a transaction does not see the
+ * changes staged in that transaction: they are applied at the commit. */
 static struct rec *
 r_find(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const uint8_t *a, size_t al,
-       int single, uint64_t idx, uint64_t tx)
+       int single, uint64_t idx)
 {
-	struct rec *committed = NULL;
-
 	for (int i = 0; i < MAX_RECS; i++) {
 		struct rec *r = &recs[i];
-		if (!r->used || r->cont != cont || r->lo != lo || r->hi != hi || r->dlen != dl ||
-		    memcmp(r->dkey, d, dl) || r->alen != al || memcmp(r->akey, a, al) ||
-		    r->single != single || (!single && r->idx != idx))
+		if (!r->used || r->tx != 0 || r->cont != cont || r->lo != lo || r->hi != hi ||
+		    r->dlen != dl || memcmp(r->dkey, d, dl) || r->alen != al ||
+		    memcmp(r->akey, a, al) || r->single != single || (!single && r->idx != idx))
 			continue;
-		if (tx && r->tx == tx)
-			return r->dead ? NULL : r;
-		if (r->tx == 0)
-			committed = r;
+		return r;
 	}
-	return committed;
+	return NULL;
 }
 
-static void
+static int
 r_put(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const uint8_t *a, size_t al,
       int single, uint64_t idx, uint64_t rsize, const void *val, size_t vlen, uint64_t tx, int dead)
 {
 	struct rec *slot = NULL;
+	uint8_t    *copy = NULL;
 
+	/* The copy is made before anything changes; no `val` stores zeros. */
+	if (vlen) {
+		copy = malloc(vlen);
+		if (!copy)
+			return -DER_NOMEM;
+		if (val)
+			memcpy(copy, val, vlen);
+		else
+			memset(copy, 0, vlen);
+	}
 	for (int i = 0; i < MAX_RECS; i++) {
 		struct rec *r = &recs[i];
 		if (r->used && r->tx == tx && r->cont == cont && r->lo == lo && r->hi == hi &&
@@ -1500,9 +1557,8 @@ r_put(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const uin
 	memcpy(slot->dkey, d, dl);
 	memcpy(slot->akey, a, al);
 	slot->vlen = vlen;
-	slot->val  = vlen ? malloc(vlen) : NULL;
-	if (vlen)
-		memcpy(slot->val, val, vlen);
+	slot->val  = copy;
+	return 0;
 }
 
 static void
@@ -1761,11 +1817,12 @@ update_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey,
 	for (int i = 0; i < MAX_RECS && !dexists; i++)
 		dexists = recs[i].used && !recs[i].dead && recs[i].cont == o->cont &&
 			  recs[i].lo == o->lo && recs[i].hi == o->hi && recs[i].dlen == dl &&
-			  !memcmp(recs[i].dkey, d, dl) && (recs[i].tx == 0 || recs[i].tx == th.cookie);
+			  !memcmp(recs[i].dkey, d, dl) && recs[i].tx == 0;
 	if ((flags & COND_DKEY_INS) && dexists)
 		return -DER_EXIST;
 	if ((flags & COND_DKEY_UPD) && !dexists)
 		return -DER_NONEXIST;
+	/* Every akey and its condition is checked before anything is stored. */
 	for (unsigned i = 0; i < nr; i++) {
 		daos_iod_t *iod = &iods[i];
 		if ((rc = key_of(&iod->iod_name, akey_int(o->hi), &a, &al)))
@@ -1773,31 +1830,45 @@ update_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey,
 		if (sgls[i].sg_nr != 1 || !sgls[i].sg_iovs)
 			return -DER_INVAL;
 		d_iov_t *v = &sgls[i].sg_iovs[0];
+		/* The akey exists with a single value or with records. */
+		int aexists = r_committed(o->cont, o->lo, o->hi, d, dl, a, al);
+		if ((flags & COND_AKEY_INS) && aexists)
+			return -DER_EXIST;
+		if ((flags & COND_AKEY_UPD) && !aexists)
+			return -DER_NONEXIST;
 		if (iod->iod_type == 1) {
-			struct rec *ex = r_find(o->cont, o->lo, o->hi, d, dl, a, al, 1, 0, th.cookie);
-			if ((flags & COND_AKEY_INS) && ex)
-				return -DER_EXIST;
-			if ((flags & COND_AKEY_UPD) && !ex)
-				return -DER_NONEXIST;
 			if (iod->iod_size != v->iov_len)
 				return -DER_INVAL;
-			r_put(o->cont, o->lo, o->hi, d, dl, a, al, 1, 0, 0, v->iov_buf, v->iov_len,
-			      th.cookie, 0);
 		} else if (iod->iod_type == 2) {
-			uint64_t off = 0;
+			uint64_t recs_nr = 0;
 			for (uint32_t k = 0; k < iod->iod_nr; k++)
-				for (uint64_t j = 0; j < iod->iod_recxs[k].rx_nr; j++) {
-					if ((off + 1) * iod->iod_size > v->iov_len)
-						return -DER_INVAL;
-					r_put(o->cont, o->lo, o->hi, d, dl, a, al, 0,
-					      iod->iod_recxs[k].rx_idx + j, iod->iod_size,
-					      (uint8_t *)v->iov_buf + off * iod->iod_size, iod->iod_size,
-					      th.cookie, 0);
-					off++;
-				}
+				recs_nr += iod->iod_recxs[k].rx_nr;
+			if (recs_nr * iod->iod_size > v->iov_len)
+				return -DER_INVAL;
 		} else {
 			return -DER_INVAL;
 		}
+	}
+	for (unsigned i = 0; i < nr; i++) {
+		daos_iod_t *iod = &iods[i];
+		d_iov_t    *v   = &sgls[i].sg_iovs[0];
+		key_of(&iod->iod_name, akey_int(o->hi), &a, &al);
+		if (iod->iod_type == 1) {
+			if ((rc = r_put(o->cont, o->lo, o->hi, d, dl, a, al, 1, 0, 0, v->iov_buf,
+					v->iov_len, th.cookie, 0)))
+				return rc;
+			continue;
+		}
+		uint64_t off = 0;
+		for (uint32_t k = 0; k < iod->iod_nr; k++)
+			for (uint64_t j = 0; j < iod->iod_recxs[k].rx_nr; j++) {
+				if ((rc = r_put(o->cont, o->lo, o->hi, d, dl, a, al, 0,
+						iod->iod_recxs[k].rx_idx + j, iod->iod_size,
+						(uint8_t *)v->iov_buf + off * iod->iod_size,
+						iod->iod_size, th.cookie, 0)))
+					return rc;
+				off++;
+			}
 	}
 	return 0;
 }
@@ -1831,9 +1902,9 @@ fetch_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey, 
 	if (flags & COND_DKEY_GET) {
 		int found = 0;
 		for (int i = 0; i < MAX_RECS && !found; i++)
-			found = recs[i].used && !recs[i].dead && recs[i].cont == o->cont &&
-				recs[i].lo == o->lo && recs[i].hi == o->hi && recs[i].dlen == dl &&
-				!memcmp(recs[i].dkey, d, dl);
+			found = recs[i].used && !recs[i].dead && recs[i].tx == 0 &&
+				recs[i].cont == o->cont && recs[i].lo == o->lo && recs[i].hi == o->hi &&
+				recs[i].dlen == dl && !memcmp(recs[i].dkey, d, dl);
 		if (!found)
 			return -DER_NONEXIST;
 	}
@@ -1842,10 +1913,10 @@ fetch_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey, 
 		if ((rc = key_of(&iod->iod_name, akey_int(o->hi), &a, &al)))
 			return rc;
 		d_iov_t *v = sgls ? &sgls[i].sg_iovs[0] : NULL;
+		if ((flags & COND_AKEY_GET) && !r_committed(o->cont, o->lo, o->hi, d, dl, a, al))
+			return -DER_NONEXIST;
 		if (iod->iod_type == 1) {
-			struct rec *r = r_find(o->cont, o->lo, o->hi, d, dl, a, al, 1, 0, th.cookie);
-			if ((flags & COND_AKEY_GET) && !r)
-				return -DER_NONEXIST;
+			struct rec *r = r_find(o->cont, o->lo, o->hi, d, dl, a, al, 1, 0);
 			iod->iod_size = r ? r->vlen : 0;
 			if (v && r) {
 				if (r->vlen > v->iov_buf_len)
@@ -1859,7 +1930,7 @@ fetch_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey, 
 				for (uint64_t j = 0; j < iod->iod_recxs[k].rx_nr; j++) {
 					struct rec *r =
 					    r_find(o->cont, o->lo, o->hi, d, dl, a, al, 0,
-						   iod->iod_recxs[k].rx_idx + j, th.cookie);
+						   iod->iod_recxs[k].rx_idx + j);
 					if (r) {
 						size = r->rsize;
 						if (v && (off + 1) * r->rsize <= v->iov_buf_len)
@@ -2019,7 +2090,7 @@ list_locked(daos_handle_t oh, daos_handle_t th, d_iov_t *dkey, uint32_t *nr, dao
 		struct rec *r = &recs[i];
 		if (!r->used || r->dead || r->cont != o->cont || r->lo != o->lo || r->hi != o->hi)
 			continue;
-		if (r->tx && r->tx != th.cookie)
+		if (r->tx)
 			continue;
 		if (d && (r->dlen != dl || memcmp(r->dkey, d, dl)))
 			continue;
@@ -2328,11 +2399,10 @@ kv_put_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *ke
 		return -DER_INVAL;
 	if ((flags & COND_DKEY_INS) &&
 	    r_find(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key), (const uint8_t *)"0", 1,
-		   1, 0, th.cookie))
+		   1, 0))
 		return -DER_EXIST;
-	r_put(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key), (const uint8_t *)"0", 1, 1, 0,
-	      0, buf, size, th.cookie, 0);
-	return 0;
+	return r_put(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key), (const uint8_t *)"0", 1,
+		     1, 0, 0, buf, size, th.cookie, 0);
 }
 
 int
@@ -2356,7 +2426,7 @@ kv_get_locked(daos_handle_t oh, daos_handle_t th, const char *key, uint64_t *siz
 	if (!key || !size)
 		return -DER_INVAL;
 	struct rec *r = r_find(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key),
-			       (const uint8_t *)"0", 1, 1, 0, th.cookie);
+			       (const uint8_t *)"0", 1, 1, 0);
 	uint64_t cap = *size;
 	*size        = r ? r->vlen : 0;
 	if (!buf || cap == 0 || !r)
@@ -2414,6 +2484,151 @@ daos_kv_list(daos_handle_t oh, daos_handle_t th, uint32_t *nr, daos_key_desc_t *
 #endif /* NO_KV */
 
 #ifndef NO_ARRAY
+/* A record of array o under akey `kind`; '0' holds the cells by index. */
+static int
+arr_rec(const struct objh *o, const struct rec *r, char kind)
+{
+	return r->used && !r->single && r->cont == o->cont && r->lo == o->lo && r->hi == o->hi &&
+	       r->alen == 1 && r->akey[0] == kind;
+}
+
+/* A committed cell of array o. */
+static int
+arr_cell(const struct objh *o, const struct rec *r)
+{
+	return arr_rec(o, r, '0') && !r->dead && !r->tx;
+}
+
+/* Drop the records [start, start + len) of array o under akey `kind`: at
+ * once without a transaction; in transaction tx its own pending records go
+ * now and every committed one gets a delete marker that the commit applies. */
+static void
+arr_drop(struct objh *o, uint64_t tx, char kind, uint64_t start, uint64_t len)
+{
+	for (int i = 0; i < MAX_RECS; i++) {
+		struct rec *r = &recs[i];
+		if (arr_rec(o, r, kind) && r->idx >= start && r->idx - start < len && r->tx == tx)
+			r_drop(r);
+	}
+	if (!tx)
+		return;
+	for (int i = 0; i < MAX_RECS; i++) {
+		struct rec *r = &recs[i];
+		if (arr_rec(o, r, kind) && r->idx >= start && r->idx - start < len && r->tx == 0)
+			r_put(r->cont, r->lo, r->hi, r->dkey, r->dlen, r->akey, r->alen, 0, r->idx,
+			      r->rsize, NULL, 0, tx, 1);
+	}
+}
+
+/* Room for `more` chunk entries, made before a change. */
+static int
+marks_room(size_t more)
+{
+	if (nmarks + more <= cap_marks)
+		return 0;
+	size_t cap = cap_marks ? cap_marks : 64;
+	while (cap < nmarks + more)
+		cap *= 2;
+	struct mark *m = realloc(marks, cap * sizeof(*m));
+	if (!m)
+		return -DER_NOMEM;
+	marks     = m;
+	cap_marks = cap;
+	return 0;
+}
+
+/* Set the entry of chunk c of array o for transaction tx: listed, or (dead)
+ * punched as a whole. marks_room() made room for it before. */
+static void
+mark_put(struct objh *o, uint64_t tx, uint64_t c, int dead)
+{
+	struct mark *k = mark_find(o->cont, o->lo, o->hi, c, tx);
+
+	if (!k) {
+		if (nmarks == cap_marks)
+			abort();
+		k       = &marks[nmarks++];
+		k->cont = o->cont;
+		k->lo   = o->lo;
+		k->hi   = o->hi;
+		k->c    = c;
+		k->tx   = tx;
+	}
+	k->dead = dead;
+}
+
+/* Mark chunk c of array o as listed, with transaction tx. */
+static void
+arr_mark(struct objh *o, uint64_t tx, uint64_t c)
+{
+	mark_put(o, tx, c, 0);
+}
+
+/* Punch chunk c of array o as a whole, with transaction tx: at once without
+ * one, else at its commit. */
+static void
+arr_unmark(struct objh *o, uint64_t tx, uint64_t c)
+{
+	struct mark *k = mark_find(o->cont, o->lo, o->hi, c, 0);
+
+	if (tx) {
+		mark_put(o, tx, c, 1);
+	} else if (k) {
+		k->tx = UINT64_MAX;
+		marks_compact();
+	}
+}
+
+/* Committed chunk entries of array o. */
+static size_t
+arr_listed(const struct objh *o, uint64_t *out)
+{
+	size_t n = 0;
+
+	for (size_t i = 0; i < nmarks; i++)
+		if (marks[i].cont == o->cont && marks[i].lo == o->lo && marks[i].hi == o->hi &&
+		    !marks[i].tx && !marks[i].dead) {
+			if (out)
+				out[n] = marks[i].c;
+			n++;
+		}
+	return n;
+}
+
+/* Room in the table for one more change, made before the change. */
+static int
+arr_room(void)
+{
+	if (npends < cap_pends)
+		return 0;
+	size_t       cap = cap_pends ? 2 * cap_pends : 16;
+	struct pend *p   = realloc(pends, cap * sizeof(*p));
+	if (!p)
+		return -DER_NOMEM;
+	pends     = p;
+	cap_pends = cap;
+	return 0;
+}
+
+/* Record a change of array o by transaction tx for its commit, once the
+ * change was made; arr_room() made room for it before. */
+static void
+arr_pend(struct objh *o, uint64_t tx, int destroy)
+{
+	for (size_t i = 0; i < npends; i++)
+		if (pends[i].tx == tx && pends[i].cont == o->cont && pends[i].lo == o->lo &&
+		    pends[i].hi == o->hi && pends[i].destroy == destroy)
+			return;
+	if (npends == cap_pends)
+		abort();
+	pends[npends].tx      = tx;
+	pends[npends].cont    = o->cont;
+	pends[npends].lo      = o->lo;
+	pends[npends].hi      = o->hi;
+	pends[npends].destroy = destroy;
+	npends++;
+}
+
 static int
 array_create_locked(daos_handle_t coh, daos_obj_id_t oid, uint64_t cell, uint64_t chunk,
 		    daos_handle_t *oh)
@@ -2492,11 +2707,17 @@ daos_array_close(daos_handle_t oh, void *ev)
 	LOCKED(obj_close_kind(oh, K_ARRAY));
 }
 
+/* The size as libdaos reads it: the end of the last committed cell (a key
+ * query passes over holes). */
 static uint64_t
 array_size_of(struct objh *o)
 {
-	struct arrmeta *m = a_find(o->cont, o->lo, o->hi, 1);
-	return m->size;
+	uint64_t size = 0;
+
+	for (int i = 0; i < MAX_RECS; i++)
+		if (arr_cell(o, &recs[i]) && recs[i].idx + 1 > size)
+			size = recs[i].idx + 1;
+	return size;
 }
 
 static int
@@ -2517,22 +2738,34 @@ array_io_locked(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod, d_sg_
 	int             byte = otype(o->hi) == 13;
 	struct arrmeta *m    = a_find(o->cont, o->lo, o->hi, 1);
 	uint8_t        *buf  = sgl->sg_iovs[0].iov_buf;
-	uint64_t        off = 0, nread = 0, nshort = 0, size = m->size;
+	uint64_t        off = 0, nread = 0, nshort = 0, size = array_size_of(o);
+	uint64_t        marked = UINT64_MAX;
 	for (uint64_t k = 0; k < iod->arr_nr; k++)
 		for (uint64_t j = 0; j < iod->arr_rgs[k].rg_len; j++) {
 			uint64_t idx = iod->arr_rgs[k].rg_idx + j;
 			if ((off + 1) * o->cell > sgl->sg_iovs[0].iov_buf_len)
 				return -DER_INVAL;
 			if (write) {
-				r_put(o->cont, o->lo, o->hi, (const uint8_t *)"__array", 7,
-				      (const uint8_t *)"0", 1, 0, idx, o->cell, buf + off * o->cell,
-				      o->cell, th.cookie, 0);
-				if (idx + 1 > m->size)
-					m->size = idx + 1;
-				m->epoch = ++epoch_now;
+				if (th.cookie && (rc = arr_room()))
+					return rc;
+				if ((rc = marks_room(1)))
+					return rc;
+				if ((rc = r_put(o->cont, o->lo, o->hi, (const uint8_t *)"__array", 7,
+						(const uint8_t *)"0", 1, 0, idx, o->cell, buf + off * o->cell,
+						o->cell, th.cookie, 0)))
+					return rc;
+				/* The mark is set once while the same chunk is written in a row. */
+				if (idx / (o->chunk ? o->chunk : 1) != marked) {
+					marked = idx / (o->chunk ? o->chunk : 1);
+					arr_mark(o, th.cookie, marked);
+				}
+				if (th.cookie)
+					arr_pend(o, th.cookie, 0);
+				else
+					m->epoch = ++epoch_now;
 			} else {
 				struct rec *r = r_find(o->cont, o->lo, o->hi, (const uint8_t *)"__array",
-						       7, (const uint8_t *)"0", 1, 0, idx, th.cookie);
+						       7, (const uint8_t *)"0", 1, 0, idx);
 				if (r)
 					memcpy(buf + off * o->cell, r->val, o->cell);
 				else if (byte && idx < size)
@@ -2584,17 +2817,51 @@ array_size_locked(daos_handle_t oh, daos_handle_t th, uint64_t *get, uint64_t se
 		return -DER_INVAL;
 	struct arrmeta *m = a_find(o->cont, o->lo, o->hi, 1);
 	if (setting) {
-		for (int i = 0; i < MAX_RECS; i++)
-			if (recs[i].used && recs[i].cont == o->cont && recs[i].lo == o->lo &&
-			    recs[i].hi == o->hi && !recs[i].single && recs[i].idx >= set)
-				r_drop(&recs[i]);
-		m->size  = set;
-		m->epoch = ++epoch_now;
+		uint64_t chunk = o->chunk ? o->chunk : 1, last = set ? (set - 1) / chunk : 0;
+		/* Room for every change, and the list of chunks a read sees, come
+		 * before the first change. */
+		size_t    n      = arr_listed(o, NULL);
+		uint64_t *listed = n ? malloc(n * sizeof(*listed)) : NULL;
+		if (n && !listed)
+			return -DER_NOMEM;
+		if ((th.cookie && (rc = arr_room())) || (rc = marks_room(n + 1))) {
+			free(listed);
+			return rc;
+		}
+		arr_listed(o, listed);
+		/* The zero cell for a new end comes first: it is written unless a
+		 * read finds one there, and nothing has changed when that fails. */
+		if (set && !r_find(o->cont, o->lo, o->hi, (const uint8_t *)"__array", 7,
+				   (const uint8_t *)"0", 1, 0, set - 1)) {
+			if ((rc = r_put(o->cont, o->lo, o->hi, (const uint8_t *)"__array", 7,
+					(const uint8_t *)"0", 1, 0, set - 1, o->cell, NULL, o->cell,
+					th.cookie, 0))) {
+				free(listed);
+				return rc;
+			}
+			arr_mark(o, th.cookie, last);
+		}
+		/* As libdaos does it: it lists the chunks a read sees. The first
+		 * chunk and the chunk of the new end lose their cells from the new
+		 * end on and stay listed; every listed chunk after them is punched
+		 * as a whole. A chunk only this transaction wrote is not listed. */
+		for (size_t k = 0; k < n; k++) {
+			uint64_t c = listed[k], from = c * chunk < set ? set : c * chunk;
+			if ((c + 1) * chunk > from)
+				arr_drop(o, th.cookie, '0', from, (c + 1) * chunk - from);
+			if (c > 0 && (!set || c > last))
+				arr_unmark(o, th.cookie, c);
+		}
+		free(listed);
+		if (th.cookie)
+			arr_pend(o, th.cookie, 0);
+		else
+			m->epoch = ++epoch_now;
 	}
 	if (get)
 		*get = array_size_of(o);
 	if (st) {
-		st->st_size      = m->size;
+		st->st_size      = array_size_of(o);
 		st->st_max_epoch = m->epoch;
 	}
 	return 0;
@@ -2639,13 +2906,14 @@ array_punch_locked(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod)
 		fprintf(stderr, "array punch with arr_nr == 0\n");
 		abort();
 	}
+	if (th.cookie && (rc = arr_room()))
+		return rc;
 	for (uint64_t k = 0; k < iod->arr_nr; k++)
-		for (uint64_t j = 0; j < iod->arr_rgs[k].rg_len; j++)
-			for (int i = 0; i < MAX_RECS; i++)
-				if (recs[i].used && recs[i].cont == o->cont && recs[i].lo == o->lo &&
-				    recs[i].hi == o->hi && !recs[i].single &&
-				    recs[i].idx == iod->arr_rgs[k].rg_idx + j)
-					r_drop(&recs[i]);
+		arr_drop(o, th.cookie, '0', iod->arr_rgs[k].rg_idx, iod->arr_rgs[k].rg_len);
+	if (th.cookie)
+		arr_pend(o, th.cookie, 0);
+	else
+		a_find(o->cont, o->lo, o->hi, 1)->epoch = ++epoch_now;
 	return 0;
 }
 
@@ -2666,9 +2934,28 @@ array_destroy_locked(daos_handle_t oh, daos_handle_t th)
 
 	if (rc)
 		return rc;
-	r_punch(o->cont, o->lo, o->hi, NULL, 0, NULL, 0, 0);
+	/* An object punch: in a transaction the data and the metadata go at
+	 * its commit. */
+	size_t n = arr_listed(o, NULL);
+	if ((th.cookie && (rc = arr_room())) || (rc = marks_room(n)))
+		return rc;
+	uint64_t *listed = n ? malloc(n * sizeof(*listed)) : NULL;
+	if (n && !listed)
+		return -DER_NOMEM;
+	arr_listed(o, listed);
+	if (th.cookie)
+		arr_pend(o, th.cookie, 1);
+	r_punch(o->cont, o->lo, o->hi, NULL, 0, NULL, 0, th.cookie);
+	for (size_t k = 0; k < n; k++)
+		arr_unmark(o, th.cookie, listed[k]);
+	free(listed);
+	/* Chunks only this transaction wrote go with the object too. */
+	for (size_t i = 0; th.cookie && i < nmarks; i++)
+		if (marks[i].tx == th.cookie && marks[i].cont == o->cont && marks[i].lo == o->lo &&
+		    marks[i].hi == o->hi)
+			marks[i].dead = 1;
 	struct arrmeta *m = a_find(o->cont, o->lo, o->hi, 0);
-	if (m)
+	if (m && !th.cookie)
 		m->used = 0;
 	return 0;
 }
@@ -2726,6 +3013,48 @@ daos_tx_open_snap(daos_handle_t coh, uint64_t epoch, daos_handle_t *th, void *ev
 	LOCKED(tx_open_locked(coh, 0, epoch, th));
 }
 
+/* The chunk entries of transaction tx: applied (commit) or dropped. */
+static void
+marks_end(uint64_t tx, int commit)
+{
+	for (size_t i = 0; i < nmarks; i++) {
+		struct mark *k = &marks[i];
+		if (k->tx != tx)
+			continue;
+		struct mark *old = commit ? mark_find(k->cont, k->lo, k->hi, k->c, 0) : NULL;
+		if (old)
+			old->tx = UINT64_MAX;
+		if (commit && !k->dead)
+			k->tx = 0;
+		else
+			k->tx = UINT64_MAX;
+	}
+	marks_compact();
+}
+
+/* The array changes of transaction tx: applied (commit) or dropped. */
+static void
+pd_end(uint64_t tx, int commit)
+{
+	size_t i = 0;
+
+	marks_end(tx, commit);
+
+	while (i < npends) {
+		struct pend *p = &pends[i];
+		if (p->tx != tx) {
+			i++;
+			continue;
+		}
+		struct arrmeta *m = commit ? a_find(p->cont, p->lo, p->hi, 0) : NULL;
+		if (m && p->destroy)
+			m->used = 0;
+		else if (m)
+			m->epoch = ++epoch_now;
+		pends[i] = pends[--npends];
+	}
+}
+
 /* op: 0 commit, 1 abort, 2 restart, 3 close */
 static int
 tx_end_locked(daos_handle_t th, int op)
@@ -2754,7 +3083,7 @@ tx_end_locked(daos_handle_t th, int op)
 		if (op == 0) {
 			struct rec *c =
 			    r_find(r->cont, r->lo, r->hi, r->dkey, r->dlen, r->akey, r->alen, r->single,
-				   r->idx, 0);
+				   r->idx);
 			if (c && c != r)
 				r_drop(c);
 			if (r->dead)
@@ -2765,6 +3094,7 @@ tx_end_locked(daos_handle_t th, int op)
 			r_drop(r);
 		}
 	}
+	pd_end(th.cookie, op == 0);
 	if (op == 0)
 		t->status = TXS_COMMITTED;
 	else if (op == 1)
@@ -2786,6 +3116,7 @@ tx_commit_failed(daos_handle_t th, int rc)
 		for (int i = 0; i < MAX_RECS; i++)
 			if (recs[i].used && recs[i].tx == th.cookie)
 				r_drop(&recs[i]);
+		pd_end(th.cookie, 0);
 		t->status = rc == -DER_TX_RESTART ? TXS_FAILED : TXS_ABORTED;
 	}
 	pthread_mutex_unlock(&lock);

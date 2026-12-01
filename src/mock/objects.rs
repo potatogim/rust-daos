@@ -15,7 +15,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_char, c_int, CStr};
 
 use super::daos::{DaosInner, DER_EXIST, DER_INVAL, DER_NONEXIST, DER_NO_HDL, DER_NO_PERM};
@@ -45,6 +45,10 @@ pub(super) struct ObjData {
     /// Cells of an array (cell index -> bytes), and its size in cells.
     pub(super) cells: BTreeMap<u64, Vec<u8>>,
     pub(super) size: u64,
+    /// Chunks of an array (index / chunk size) whose dkey a listing shows:
+    /// written once and not punched as a whole, also when every cell in
+    /// them was punched.
+    pub(super) chunks: BTreeSet<u64>,
     pub(super) epoch: u64,
 }
 
@@ -85,6 +89,7 @@ pub(super) enum TxStatus {
 }
 
 const DER_ALREADY: c_int = 1008;
+const DER_NOMEM: c_int = 1009;
 const DER_TX_RESTART: c_int = 2025;
 
 pub(super) struct TxHandle {
@@ -183,30 +188,11 @@ impl DaosInner {
         Ok(Some((t.read_only, t.snapshot)))
     }
 
-    /// The object as a read sees it.
+    /// The object as a read sees it, also in a transaction: the snapshot of
+    /// a snapshot transaction, else the committed object. As in DAOS, a
+    /// transaction does not read back the changes staged in it; those
+    /// reach the object at the commit.
     fn read_view(&self, th: daos_handle_t, cont: [u8; 16], oid: (u64, u64)) -> Option<&ObjData> {
-        if th.cookie != 0 {
-            if let Some(t) = self.objs.txs.get(&th.cookie) {
-                if let Some(e) = t.snapshot {
-                    return self.objs.conts.get(&cont)?.snapshots.get(&e)?.get(&oid);
-                }
-                if let Some(o) = t.writes.get(&oid) {
-                    return Some(o);
-                }
-            }
-        }
-        self.objs.conts.get(&cont)?.objects.get(&oid)
-    }
-
-    /// The object as the servers have it: the snapshot of a snapshot
-    /// transaction, else the committed object, never the writes staged in a
-    /// transaction.
-    fn committed_view(
-        &self,
-        th: daos_handle_t,
-        cont: [u8; 16],
-        oid: (u64, u64),
-    ) -> Option<&ObjData> {
         let store = self.objs.conts.get(&cont)?;
         match self.objs.txs.get(&th.cookie).and_then(|t| t.snapshot) {
             Some(e) => store.snapshots.get(&e)?.get(&oid),
@@ -596,7 +582,7 @@ impl DaosInner {
         // check reads committed data, never the writes staged in the same
         // transaction; a missing key changes nothing.
         if flags & sys::DAOS_COND_PUNCH != 0 {
-            let committed = self.committed_view(th, cont, oid);
+            let committed = self.read_view(th, cont, oid);
             let has_dkey = |d: &Vec<u8>| committed.is_some_and(|o| o.dkeys.contains_key(d));
             let missing = match &parent {
                 None => !dk.iter().all(has_dkey),
@@ -614,6 +600,7 @@ impl DaosInner {
             (None, None) => {
                 o.dkeys.clear();
                 o.cells.clear();
+                o.chunks.clear();
                 o.size = 0;
             }
             (Some(_), _) => {
@@ -799,12 +786,7 @@ impl DaosInner {
             // it looks for the dkey.
             unsafe { (*dkey).iov_len = 0 };
         }
-        // What is committed (or the snapshot): DAOS does not read the
-        // changes of a transaction back in that transaction.
-        let o = self
-            .committed_view(th, cont, oid)
-            .cloned()
-            .unwrap_or_default();
+        let o = self.read_view(th, cont, oid).cloned().unwrap_or_default();
         // The run of consecutive record indices around the extreme one. It
         // joins extents written by separate calls; VOS returns the extent
         // of one stored write.
@@ -1071,10 +1053,15 @@ impl DaosInner {
                 Ok(d) => d,
                 Err(rc) => return rc,
             };
+            let chunk = match self.obj_handle(oh) {
+                Ok(h) => h.chunk.max(1),
+                Err(rc) => return rc,
+            };
             let o = self.write_view(th, cont, oid);
             let mut off = 0usize;
             for r in rgs {
                 for k in 0..r.rg_len {
+                    o.chunks.insert((r.rg_idx + k) / chunk);
                     o.cells.insert(r.rg_idx + k, data[off..off + cs].to_vec());
                     off += cs;
                     o.size = o.size.max(r.rg_idx + k + 1);
@@ -1131,10 +1118,41 @@ impl DaosInner {
         let (cont, oid) = self.data_call(oh, th, set.is_some())?;
         match set {
             Some(n) => {
+                let (cell, chunk) = {
+                    let h = self.obj_handle(oh)?;
+                    (h.cell, h.chunk.max(1))
+                };
+                // As libdaos does it: it lists the chunks (dkeys) a read
+                // sees. The first chunk and the chunk of the new end lose
+                // their cells from the new end on and stay listed; every
+                // listed chunk after them is punched as a whole. A zero cell
+                // is written at the new end unless a read finds one there. A
+                // chunk only this transaction wrote is not listed and keeps
+                // its cells.
+                let committed = self.read_view(th, cont, oid);
+                let listed: BTreeSet<u64> = committed.map(|o| o.chunks.clone()).unwrap_or_default();
+                let has_end = n > 0 && committed.is_some_and(|o| o.cells.contains_key(&(n - 1)));
+                // The zero cell for a new end that a read does not find is
+                // made before anything changes; libdaos fails such an
+                // allocation with DER_NOMEM.
+                let mut zero = Vec::new();
+                if n > 0 && !has_end {
+                    let len = usize::try_from(cell).map_err(|_| -DER_NOMEM)?;
+                    zero.try_reserve_exact(len).map_err(|_| -DER_NOMEM)?;
+                    zero.resize(len, 0);
+                }
+                let last = n.checked_sub(1).map(|i| i / chunk);
                 let o = self.write_view(th, cont, oid);
-                o.cells.retain(|k, _| *k < n);
-                o.size = n;
-                Ok((n, o.epoch))
+                o.cells
+                    .retain(|k, _| *k < n || !listed.contains(&(k / chunk)));
+                o.chunks
+                    .retain(|c| !listed.contains(c) || *c == 0 || last.is_some_and(|l| *c <= l));
+                if let (Some(l), false) = (last, has_end) {
+                    o.cells.insert(n - 1, zero);
+                    o.chunks.insert(l);
+                }
+                o.size = o.cells.keys().next_back().map_or(0, |k| k + 1);
+                Ok((o.size, o.epoch))
             }
             None => Ok(self
                 .read_view(th, cont, oid)
@@ -1164,10 +1182,18 @@ impl DaosInner {
         let rgs = unsafe { std::slice::from_raw_parts(iod.arr_rgs, iod.arr_nr as usize) }.to_vec();
         let o = self.write_view(th, cont, oid);
         for r in rgs {
-            for k in 0..r.rg_len {
-                o.cells.remove(&(r.rg_idx + k));
+            let gone: Vec<u64> = o
+                .cells
+                .range(r.rg_idx..r.rg_idx.saturating_add(r.rg_len))
+                .map(|(k, _)| *k)
+                .collect();
+            for k in gone {
+                o.cells.remove(&k);
             }
         }
+        // The size ends with the last cell that is left: libdaos reads it
+        // from the extents a key query sees, which passes over holes.
+        o.size = o.cells.keys().next_back().map_or(0, |k| k + 1);
         0
     }
 

@@ -2087,8 +2087,11 @@ fn conditional_punch_through_the_library() {
                 } else {
                     o.punch_dkey_with(Some(&tx), Cond::PUNCH, b"key").unwrap();
                 }
-                // Nothing is seen outside before the transaction ends.
+                // Nothing is seen outside before the transaction ends,
+                // nor read back inside it.
                 assert!(has(&o, b"key", b"a"));
+                let inside = o.get_single_vec(Some(&tx), b"key", b"a").unwrap();
+                assert_eq!(inside.as_deref(), Some(&b"v"[..]));
                 if commit {
                     tx.commit().unwrap();
                 } else {
@@ -2117,6 +2120,401 @@ fn conditional_punch_through_the_library() {
     tx.commit().unwrap();
     tx.close().unwrap();
     assert!(has(&o, b"new", b"a"));
+}
+
+/// Reads in a transaction see committed data, and the size of an array
+/// changes at the commit, through the library.
+fn committed_reads_through_the_library() {
+    init_mock(MockVariant::Full);
+    let pool = Pool::connect("pool").unwrap();
+    pool.create_container(&ContainerCreate::new().label("t"))
+        .unwrap();
+    let c = pool.open_container("t").unwrap();
+    let o = c
+        .object(new_oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let kv = c
+        .kv(new_oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let a = c
+        .array_open_with_attr(
+            new_oid(&c, ObjectType::ArrayByte),
+            OpenMode::ReadWrite,
+            1,
+            64,
+        )
+        .unwrap();
+    o.put_single(None, b"d", b"a", b"old").unwrap();
+    kv.put(None, "k", b"old").unwrap();
+    for commit in [false, true] {
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        o.put_single(Some(&tx), b"d", b"a", b"new").unwrap();
+        o.put_single(Some(&tx), b"e", b"a", b"new").unwrap();
+        kv.put(Some(&tx), "k", b"new").unwrap();
+        a.write_at(Some(&tx), 7, b"x").unwrap();
+        let get = |d: &[u8]| o.get_single_vec(Some(&tx), d, b"a").unwrap();
+        assert_eq!(get(b"d").as_deref(), Some(&b"old"[..]));
+        assert_eq!(get(b"e"), None);
+        let dkeys: Vec<Vec<u8>> = o
+            .dkeys_in(&tx)
+            .unwrap()
+            .collect::<daos::Result<_>>()
+            .unwrap();
+        assert_eq!(dkeys, [b"d".to_vec()]);
+        assert_eq!(
+            kv.get(Some(&tx), "k").unwrap().as_deref(),
+            Some(&b"old"[..])
+        );
+        assert_eq!(a.size(Some(&tx)).unwrap(), 0);
+        assert_eq!(a.size(None).unwrap(), 0);
+        let mut buf = [0xEEu8; 8];
+        assert_eq!(a.read_at_to_end(Some(&tx), 0, &mut buf).unwrap(), 0);
+        assert_eq!(buf, [0xEE; 8], "nothing below the old end");
+        if commit {
+            tx.commit().unwrap();
+        } else {
+            tx.abort().unwrap();
+        }
+        tx.close().unwrap();
+        let want = if commit { 8 } else { 0 };
+        assert_eq!(a.size(None).unwrap(), want, "commit {commit}");
+    }
+    assert_eq!(
+        o.get_single_vec(None, b"e", b"a").unwrap().as_deref(),
+        Some(&b"new"[..])
+    );
+    let mut buf = [0xEEu8; 8];
+    assert_eq!(a.read_at_to_end(None, 0, &mut buf).unwrap(), 8);
+    assert_eq!(&buf, b"\0\0\0\0\0\0\0x");
+    array_sizes_in_transactions(&c, &a);
+    transactions_of_destroy_and_record_akeys(&c);
+}
+
+/// What libdaos does to the size of a byte array of chunks of 64 cells
+/// that holds `\0\0\0\0\0\0\0x`, also inside transactions: the size ends
+/// with the last cell that is left, `set_size` shrinks only the chunks a
+/// read lists, and nothing changes before the commit or after an abort.
+fn array_sizes_in_transactions(c: &Container, a: &daos::Array) {
+    use daos::array::ArrayRange;
+    a.write_at(None, 0, b"abcdefg").unwrap();
+    // A smaller size and a punch of the last cell: nothing after an abort.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    a.set_size(Some(&tx), 3).unwrap();
+    a.punch(Some(&tx), &[ArrayRange::new(7, 1)]).unwrap();
+    assert_eq!(a.size(Some(&tx)).unwrap(), 8);
+    tx.abort().unwrap();
+    tx.close().unwrap();
+    let mut buf = [0xEEu8; 8];
+    assert_eq!(a.read_at_to_end(None, 0, &mut buf).unwrap(), 8);
+    assert_eq!(&buf, b"abcdefgx");
+    // The punch of the last cell, committed: the size ends before it.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    a.punch(Some(&tx), &[ArrayRange::new(7, 1)]).unwrap();
+    assert_eq!(a.size(Some(&tx)).unwrap(), 8);
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(a.size(None).unwrap(), 7);
+    let mut buf = [0xEEu8; 8];
+    assert_eq!(a.read_at_to_end(None, 0, &mut buf).unwrap(), 7);
+    assert_eq!(&buf, b"abcdefg\xEE");
+    // A punch inside the array keeps the size.
+    a.punch(None, &[ArrayRange::new(2, 1)]).unwrap();
+    assert_eq!(a.size(None).unwrap(), 7);
+    // A smaller size and a write past it in the same transaction.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    a.set_size(Some(&tx), 3).unwrap();
+    a.write_at(Some(&tx), 4, b"z").unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(a.size(None).unwrap(), 5);
+    let mut buf = [0xEEu8; 8];
+    assert_eq!(a.read_at_to_end(None, 0, &mut buf).unwrap(), 5);
+    assert_eq!(&buf, b"ab\0\0z\xEE\xEE\xEE");
+    // A larger size reads as zeros up to its end.
+    a.set_size(None, 10).unwrap();
+    assert_eq!(a.size(None).unwrap(), 10);
+    // Chunks of 4 cells: size 0 in a transaction leaves a chunk that only
+    // the transaction wrote, as libdaos lists the chunks a read sees.
+    let b = c
+        .array_open_with_attr(new_oid(c, ObjectType::ArrayByte), OpenMode::ReadWrite, 1, 4)
+        .unwrap();
+    b.write_at(None, 0, b"a").unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    b.write_at(Some(&tx), 7, b"x").unwrap();
+    b.set_size(Some(&tx), 0).unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(b.size(None).unwrap(), 8);
+    let mut buf = [0xEEu8; 8];
+    assert_eq!(b.read_at_to_end(None, 0, &mut buf).unwrap(), 8);
+    assert_eq!(&buf, b"\0\0\0\0\0\0\0x");
+    chunks_listed_by_set_size(c);
+}
+
+/// `set_size` works on the chunks a listing shows, also a chunk whose
+/// cells were all punched; the epoch follows every change.
+fn chunks_listed_by_set_size(c: &Container) {
+    use daos::array::ArrayRange;
+    let byte_array = |chunk| {
+        c.array_open_with_attr(
+            new_oid(c, ObjectType::ArrayByte),
+            OpenMode::ReadWrite,
+            1,
+            chunk,
+        )
+        .unwrap()
+    };
+    let in_tx = |f: &dyn Fn(&daos::tx::Tx<'_>)| {
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        f(&tx);
+        tx.commit().unwrap();
+        tx.close().unwrap();
+    };
+    // The end falls inside a listed chunk: the cells after it go, also
+    // those the transaction wrote there.
+    let a = byte_array(4);
+    a.write_at(None, 0, b"ab").unwrap();
+    in_tx(&|tx| {
+        a.write_at(Some(tx), 3, b"x").unwrap();
+        a.set_size(Some(tx), 2).unwrap();
+    });
+    assert_eq!(a.size(None).unwrap(), 2);
+    // A first chunk emptied by size 0 stays listed and is emptied again.
+    let b = byte_array(4);
+    b.write_at(None, 0, b"ab").unwrap();
+    b.set_size(None, 0).unwrap();
+    in_tx(&|tx| {
+        b.write_at(Some(tx), 3, b"x").unwrap();
+        b.set_size(Some(tx), 0).unwrap();
+    });
+    assert_eq!(b.size(None).unwrap(), 0);
+    // A chunk punched as a whole at a commit is no longer listed: a later
+    // write there in a transaction stays.
+    let p = byte_array(4);
+    p.write_at(None, 0, b"abcdefgh").unwrap();
+    in_tx(&|tx| p.set_size(Some(tx), 2).unwrap());
+    in_tx(&|tx| {
+        p.write_at(Some(tx), 5, b"y").unwrap();
+        p.set_size(Some(tx), 2).unwrap();
+    });
+    assert_eq!(p.size(None).unwrap(), 6);
+    // Many chunks.
+    let many = byte_array(4);
+    many.write_at(None, 0, &[7u8; 1028]).unwrap();
+    many.set_size(None, 0).unwrap();
+    assert_eq!(many.size(None).unwrap(), 0);
+    // The epoch: a punch without a transaction, and a size that changes
+    // no cell in a transaction.
+    let e = byte_array(64);
+    e.write_at(None, 0, b"abc").unwrap();
+    let before = e.stat(None).unwrap();
+    e.punch(None, &[ArrayRange::new(2, 1)]).unwrap();
+    let after = e.stat(None).unwrap();
+    assert_eq!(after.size, 2);
+    assert!(after.max_epoch > before.max_epoch);
+    in_tx(&|tx| e.set_size(Some(tx), 2).unwrap());
+    assert!(e.stat(None).unwrap().max_epoch > after.max_epoch);
+    // A zero cell that cannot be made: nothing changes.
+    let huge = c
+        .array_open_with_attr(
+            new_oid(c, ObjectType::ArrayAttr),
+            OpenMode::ReadWrite,
+            1 << 60,
+            64,
+        )
+        .unwrap();
+    let epoch = huge.stat(None).unwrap().max_epoch;
+    let r = huge.set_size(None, 5);
+    assert!(
+        matches!(&r, Err(Error::Daos { code, .. }) if code.value() == 1009),
+        "{r:?}"
+    );
+    // Also in a transaction: the commit marks no change of the array.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    assert!(huge.set_size(Some(&tx), 5).is_err());
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    let st = huge.stat(None).unwrap();
+    assert_eq!((st.size, st.max_epoch), (0, epoch));
+}
+
+/// A byte array of cells of one byte and chunks of 64 takes 16 KiB in one
+/// write through the library.
+fn array_of_16_kib_through_the_library() {
+    init_mock(MockVariant::Full);
+    let pool = Pool::connect("pool").unwrap();
+    pool.create_container(&ContainerCreate::new().label("big"))
+        .unwrap();
+    let c = pool.open_container("big").unwrap();
+    let a = c
+        .array_open_with_attr(
+            new_oid(&c, ObjectType::ArrayByte),
+            OpenMode::ReadWrite,
+            1,
+            64,
+        )
+        .unwrap();
+    let data: Vec<u8> = (0..16384u32).map(|i| (i % 251) as u8).collect();
+    a.write_at(None, 0, &data).unwrap();
+    assert_eq!(a.size(None).unwrap(), 16384);
+    let mut back = vec![0u8; data.len()];
+    a.read_at(None, 0, &mut back).unwrap();
+    assert!(back == data);
+    a.set_size(None, 100).unwrap();
+    assert_eq!(a.size(None).unwrap(), 100);
+    a.set_size(None, 0).unwrap();
+    // Chunks of one cell: the first chunk stays listed after size 0, and
+    // 16 KiB more fit all the same.
+    let b = c
+        .array_open_with_attr(
+            new_oid(&c, ObjectType::ArrayByte),
+            OpenMode::ReadWrite,
+            1,
+            1,
+        )
+        .unwrap();
+    b.write_at(None, 0, b"a").unwrap();
+    b.set_size(None, 0).unwrap();
+    b.write_at(None, 1, &data).unwrap();
+    assert_eq!(b.size(None).unwrap(), 16385);
+    let mut back = vec![0u8; data.len()];
+    b.read_at(None, 1, &mut back).unwrap();
+    assert!(back == data);
+}
+
+/// An array destroyed in a transaction is there until the commit; a
+/// conditional fetch or update of an akey that holds records reads
+/// committed data.
+fn transactions_of_destroy_and_record_akeys(c: &Container) {
+    use daos::obj::{Cond, Recx};
+    let id = new_oid(c, ObjectType::Array);
+    let a = c.array_create(id, 1, 64).unwrap();
+    a.write_at(None, 0, b"kept").unwrap();
+    for commit in [false, true] {
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        c.array_open(id, OpenMode::ReadWrite)
+            .unwrap()
+            .destroy(Some(&tx))
+            .unwrap();
+        // Not gone before the commit.
+        let again = c.array_open(id, OpenMode::ReadWrite).unwrap();
+        assert_eq!(again.size(None).unwrap(), 4);
+        if commit {
+            tx.commit().unwrap();
+        } else {
+            tx.abort().unwrap();
+        }
+        tx.close().unwrap();
+        let r = c.array_open(id, OpenMode::ReadWrite);
+        if commit {
+            assert!(matches!(&r, Err(e) if e.is_not_found()), "{r:?}");
+            // The data went too: an array made again under the id is empty.
+            let again = c.array_create(id, 1, 64).unwrap();
+            assert_eq!(again.size(None).unwrap(), 0);
+            again.destroy(None).unwrap();
+        } else {
+            let mut buf = [0u8; 4];
+            r.unwrap().read_at(None, 0, &mut buf).unwrap();
+            assert_eq!(&buf, b"kept");
+        }
+    }
+    // The destroy is kept for the object it names: an array made in the
+    // place of another one destroyed meanwhile stays.
+    let first = new_oid(c, ObjectType::Array);
+    c.array_create(first, 1, 64).unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    c.array_open(first, OpenMode::ReadWrite)
+        .unwrap()
+        .destroy(Some(&tx))
+        .unwrap();
+    c.array_open(first, OpenMode::ReadWrite)
+        .unwrap()
+        .destroy(None)
+        .unwrap();
+    let second = new_oid(c, ObjectType::Array);
+    c.array_create(second, 1, 64).unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert!(c.array_open(second, OpenMode::ReadWrite).is_ok());
+    // Many destroys in one transaction.
+    let ids: Vec<_> = (0..300)
+        .map(|_| {
+            let id = new_oid(c, ObjectType::Array);
+            c.array_create(id, 1, 64).unwrap();
+            id
+        })
+        .collect();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    for id in &ids {
+        c.array_open(*id, OpenMode::ReadWrite)
+            .unwrap()
+            .destroy(Some(&tx))
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert!(ids
+        .iter()
+        .all(|id| c.array_open(*id, OpenMode::ReadWrite).is_err()));
+
+    // Records under a new akey of a dkey that exists, written in the
+    // transaction: a conditional fetch or update of that akey there does
+    // not find it.
+    let o = c
+        .object(new_oid(c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    o.put_single(None, b"d", b"a", b"v").unwrap();
+    let tx = c.tx(TxMode::ReadWrite).unwrap();
+    let one = [Recx::new(0, 1)];
+    o.update(b"d")
+        .records(b"r", 1, &one, b"x")
+        .tx(&tx)
+        .execute()
+        .unwrap();
+    let mut buf = [0u8; 1];
+    let r = o
+        .fetch(b"d")
+        .records(b"r", 1, &one, &mut buf)
+        .cond(Cond::AKEY_FETCH)
+        .tx(&tx)
+        .execute();
+    assert!(matches!(&r, Err(e) if e.is_not_found()), "{r:?}");
+    let r = o
+        .update(b"d")
+        .records(b"r", 1, &one, b"y")
+        .cond(Cond::AKEY_UPDATE)
+        .tx(&tx)
+        .execute();
+    assert!(matches!(&r, Err(e) if e.is_not_found()), "{r:?}");
+    drop(tx);
+    // Committed records: found.
+    o.write_records(None, b"d", b"r", 1, 0, b"x").unwrap();
+    let r = o
+        .fetch(b"d")
+        .records(b"r", 1, &one, &mut buf)
+        .cond(Cond::AKEY_FETCH)
+        .execute();
+    assert!(r.is_ok(), "{r:?}");
+    o.update(b"d")
+        .records(b"r", 1, &one, b"y")
+        .cond(Cond::AKEY_UPDATE)
+        .execute()
+        .unwrap();
+    // A conditional update of an akey that is there and one that is not
+    // stores neither.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    let r = o
+        .update(b"d")
+        .records(b"r", 1, &one, b"z")
+        .records(b"none", 1, &one, b"z")
+        .cond(Cond::AKEY_UPDATE)
+        .tx(&tx)
+        .execute();
+    assert!(matches!(&r, Err(e) if e.is_not_found()), "{r:?}");
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    o.read_records(None, b"d", b"r", 1, 0, &mut buf).unwrap();
+    assert_eq!(&buf, b"y");
 }
 
 fn libdaos_lazy_missing_group() {
@@ -2444,6 +2842,14 @@ fn main() {
         case(
             "conditional_punch_through_the_library",
             conditional_punch_through_the_library,
+        ),
+        case(
+            "committed_reads_through_the_library",
+            committed_reads_through_the_library,
+        ),
+        case(
+            "array_of_16_kib_through_the_library",
+            array_of_16_kib_through_the_library,
         ),
         case(
             "nothing_found_through_the_library",

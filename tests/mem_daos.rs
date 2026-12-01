@@ -1060,6 +1060,11 @@ fn conditional_punch_in_a_transaction() {
     o.punch_dkey_with(Some(&tx), Cond::PUNCH, b"d1").unwrap();
     o.punch_akeys_with(Some(&tx), Cond::PUNCH, b"k", &[b"a1"])
         .unwrap();
+    // The transaction does not read its own punch back, nor does anybody
+    // else see it before the commit.
+    let inside = |d: &[u8], a: &[u8]| o.get_single_vec(Some(&tx), d, a).unwrap();
+    assert_eq!(inside(b"d1", b"a1").as_deref(), Some(&b"v"[..]));
+    assert_eq!(inside(b"k", b"a1").as_deref(), Some(&b"v"[..]));
     assert!(has(&o, b"d1", b"a1") && has(&o, b"k", b"a1"));
     tx.commit().unwrap();
     tx.close().unwrap();
@@ -1619,6 +1624,201 @@ fn transactions_commit_abort_restart() {
     let tx = c.tx(TxMode::ReadOnly).unwrap();
     assert_eq!(kv.keys_in(&tx).unwrap().count(), 1);
     drop(tx);
+}
+
+#[test]
+fn reads_in_a_transaction_see_committed_data() {
+    let mem = backend();
+    let c = cont(&mem, "txread");
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let kv = c
+        .kv(oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let a = c
+        .array_open_with_attr(
+            oid(&c, ObjectType::ArrayByte),
+            OpenMode::ReadWrite,
+            1,
+            1 << 20,
+        )
+        .unwrap();
+    o.put_single(None, b"d", b"a", b"old").unwrap();
+    kv.put(None, "k", b"old").unwrap();
+    for commit in [false, true] {
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        o.put_single(Some(&tx), b"d", b"a", b"new").unwrap();
+        o.put_single(Some(&tx), b"e", b"a", b"new").unwrap();
+        kv.put(Some(&tx), "k", b"new").unwrap();
+        kv.put(Some(&tx), "l", b"new").unwrap();
+        a.write_at(Some(&tx), 7, b"x").unwrap();
+        // Every read through the transaction sees what was committed.
+        let get = |d: &[u8]| o.get_single_vec(Some(&tx), d, b"a").unwrap();
+        assert_eq!(get(b"d").as_deref(), Some(&b"old"[..]));
+        assert_eq!(get(b"e"), None);
+        let dkeys: Vec<Vec<u8>> = o
+            .dkeys_in(&tx)
+            .unwrap()
+            .collect::<daos::Result<_>>()
+            .unwrap();
+        assert_eq!(dkeys, [b"d".to_vec()]);
+        assert_eq!(
+            kv.get(Some(&tx), "k").unwrap().as_deref(),
+            Some(&b"old"[..])
+        );
+        assert_eq!(kv.get(Some(&tx), "l").unwrap(), None);
+        let keys: Vec<String> = kv
+            .keys_in(&tx)
+            .unwrap()
+            .collect::<daos::Result<_>>()
+            .unwrap();
+        assert_eq!(keys, ["k"]);
+        assert_eq!(a.size(Some(&tx)).unwrap(), 0);
+        let mut buf = [0xEEu8; 8];
+        assert_eq!(a.read_at_to_end(Some(&tx), 0, &mut buf).unwrap(), 0);
+        assert_eq!(buf, [0xEE; 8], "nothing below the old end");
+        assert_eq!(a.size(None).unwrap(), 0);
+        if commit {
+            tx.commit().unwrap();
+        } else {
+            tx.abort().unwrap();
+        }
+        tx.close().unwrap();
+    }
+    // After the abort nothing changed; after the commit everything did.
+    assert_eq!(
+        o.get_single_vec(None, b"e", b"a").unwrap().as_deref(),
+        Some(&b"new"[..])
+    );
+    assert_eq!(kv.get(None, "l").unwrap().as_deref(), Some(&b"new"[..]));
+    assert_eq!(a.size(None).unwrap(), 8);
+    let mut buf = [0xEEu8; 8];
+    assert_eq!(a.read_at_to_end(None, 0, &mut buf).unwrap(), 8);
+    assert_eq!(&buf, b"\0\0\0\0\0\0\0x");
+}
+
+#[test]
+fn array_size_follows_the_transaction() {
+    let mem = backend();
+    let c = cont(&mem, "txsize");
+    let a = c
+        .array_open_with_attr(
+            oid(&c, ObjectType::ArrayByte),
+            OpenMode::ReadWrite,
+            1,
+            1 << 20,
+        )
+        .unwrap();
+    a.write_at(None, 0, b"abcdefgh").unwrap();
+    // A smaller size and a punch in an aborted transaction change nothing.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    a.set_size(Some(&tx), 3).unwrap();
+    a.punch(Some(&tx), &[ArrayRange::new(0, 1)]).unwrap();
+    assert_eq!(a.size(Some(&tx)).unwrap(), 8);
+    assert_eq!(a.size(None).unwrap(), 8);
+    tx.abort().unwrap();
+    tx.close().unwrap();
+    let mut buf = [0u8; 8];
+    a.read_at(None, 0, &mut buf).unwrap();
+    assert_eq!(&buf, b"abcdefgh");
+    // Committed: the size set, then a write past it in the same
+    // transaction.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    a.set_size(Some(&tx), 3).unwrap();
+    a.write_at(Some(&tx), 4, b"z").unwrap();
+    assert_eq!(a.size(Some(&tx)).unwrap(), 8);
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(a.size(None).unwrap(), 5);
+    let mut buf = [0xEEu8; 5];
+    a.read_at(None, 0, &mut buf).unwrap();
+    assert_eq!(&buf, b"abc\0z");
+    // The punch of the last cell: the size ends before it at the commit,
+    // as libdaos reads it from the extents that are left.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    a.punch(Some(&tx), &[ArrayRange::new(4, 1)]).unwrap();
+    assert_eq!(a.size(Some(&tx)).unwrap(), 5);
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(a.size(None).unwrap(), 3);
+    // A punch inside the array keeps the size; a smaller size whose last
+    // cell was punched gets a zero cell there.
+    a.punch(None, &[ArrayRange::new(1, 1)]).unwrap();
+    assert_eq!(a.size(None).unwrap(), 3);
+    a.set_size(None, 2).unwrap();
+    assert_eq!(a.size(None).unwrap(), 2);
+    let mut buf = [0xEEu8; 2];
+    a.read_at(None, 0, &mut buf).unwrap();
+    assert_eq!(&buf, b"a\0");
+    // Chunks of 4 cells: size 0 in a transaction leaves a chunk that only
+    // the transaction wrote, as libdaos lists the chunks a read sees.
+    let b = c
+        .array_open_with_attr(oid(&c, ObjectType::ArrayByte), OpenMode::ReadWrite, 1, 4)
+        .unwrap();
+    b.write_at(None, 0, b"a").unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    b.write_at(Some(&tx), 7, b"x").unwrap();
+    b.set_size(Some(&tx), 0).unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(b.size(None).unwrap(), 8);
+    let mut buf = [0xEEu8; 8];
+    assert_eq!(b.read_at_to_end(None, 0, &mut buf).unwrap(), 8);
+    assert_eq!(&buf, b"\0\0\0\0\0\0\0x");
+    // The end falls inside a listed chunk: the cells after it go, also
+    // those the transaction wrote there.
+    let byte_array = || {
+        c.array_open_with_attr(oid(&c, ObjectType::ArrayByte), OpenMode::ReadWrite, 1, 4)
+            .unwrap()
+    };
+    let d = byte_array();
+    d.write_at(None, 0, b"ab").unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    d.write_at(Some(&tx), 3, b"x").unwrap();
+    d.set_size(Some(&tx), 2).unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(d.size(None).unwrap(), 2);
+    // A first chunk emptied by size 0 stays listed and is emptied again.
+    let e = byte_array();
+    e.write_at(None, 0, b"ab").unwrap();
+    e.set_size(None, 0).unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    e.write_at(Some(&tx), 3, b"x").unwrap();
+    e.set_size(Some(&tx), 0).unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(e.size(None).unwrap(), 0);
+    // A chunk punched as a whole at a commit is no longer listed: a later
+    // write there in a transaction stays.
+    let p = byte_array();
+    p.write_at(None, 0, b"abcdefgh").unwrap();
+    for late in [false, true] {
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        if late {
+            p.write_at(Some(&tx), 5, b"y").unwrap();
+        }
+        p.set_size(Some(&tx), 2).unwrap();
+        tx.commit().unwrap();
+        tx.close().unwrap();
+    }
+    assert_eq!(p.size(None).unwrap(), 6);
+    // A zero cell that cannot be made: nothing changes.
+    let huge = c
+        .array_open_with_attr(
+            oid(&c, ObjectType::ArrayAttr),
+            OpenMode::ReadWrite,
+            1 << 60,
+            64,
+        )
+        .unwrap();
+    let r = huge.set_size(None, 5);
+    assert!(
+        matches!(&r, Err(Error::Daos { code, .. }) if code.value() == 1009),
+        "{r:?}"
+    );
+    assert_eq!(huge.size(None).unwrap(), 0);
 }
 
 #[test]

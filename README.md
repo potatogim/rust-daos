@@ -1020,6 +1020,13 @@ The `mock` feature exposes `daos::mock::MemDfs` (also named `MemDaos`),
 `Dfs::connect_mock`, `Pool::connect_mock` and `Container::open_mock` so that
 dependent crates can test their DAOS code paths without DAOS.
 
+In a transaction the backend reads committed data (or the snapshot of a
+snapshot transaction), as DAOS does: a fetch, a listing, a KV get, an array
+read or size and a key query do not see the changes staged in the same
+transaction, and the size of an array changes at the commit. The size of
+an array ends with its last cell, as libdaos reads it, and `set_size`
+shrinks only the chunks a read lists.
+
 Against a real DAOS system (each case in its own subprocess, working below
 `/daos-crate-test` in the container, removed at the end):
 

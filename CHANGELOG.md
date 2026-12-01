@@ -211,8 +211,26 @@ minor-version change and are listed here.
   run joins records written by separate calls next to each other, where
   DAOS returns the extent of one write as it was stored: a start and a
   length seen on the backend are not what a real system returns for
-  extents written one by one. In a
-  transaction it answers from committed data, as DAOS does.
+  extents written one by one.
+- In a transaction the in-memory backend reads committed data, or the
+  snapshot of a snapshot transaction, as DAOS does: a fetch, a key listing,
+  a KV get, an array read or size, a key query and the existence check of a
+  conditional update or punch no longer see the changes staged in the same
+  transaction. A write, `set_size` or punch of an array in a transaction
+  changes its size at the commit, and not at all when the transaction is
+  aborted.
+- The in-memory backend keeps the size of an array as libdaos reads it:
+  the end of the last cell that is left, so a punch of the last cells
+  makes it smaller. `set_size` works as libdaos does: it shrinks only the
+  chunks a read lists, which leaves a chunk that only the same
+  transaction wrote, and writes a zero cell at the new end unless a read
+  finds one there. A chunk is listed from its first write until a smaller
+  size punches it as a whole; the first chunk and the chunk of the new
+  end only lose cells and stay listed. When the zero cell cannot be
+  allocated the call fails with `DER_NOMEM` and changes nothing. A punch
+  does not make a chunk listed: libdaos lists a chunk whose only change
+  was a punch, so a later `set_size` there also drops cells that a
+  transaction wrote into it, which the backend keeps.
 - `Object::punch_dkeys` with several keys makes one call of the library per
   key, after it checked every key. libdaos punches one dkey per call, so the
   call failed with `DER_INVAL` on a real library before. It is not atomic
