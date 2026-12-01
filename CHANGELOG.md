@@ -248,6 +248,13 @@ minor-version change and are listed here.
 - `Array::write_ranges`, `read_ranges` and `punch` hand the caller's range
   list to the library as it is when no entry is empty, and copy it only to
   drop empty entries.
+- `Array::set_size` to a size one cell past the start of a chunk (`1`, and
+  `k * chunk_size + 1` for the chunk size of the handle) returns
+  `Error::Unsupported` after the handle and transaction checks, without a
+  call, on every library, as `File::set_len` does. libdaos before 2.8.1
+  keeps the rest of that chunk and writes a zero over the cell that was to
+  stay; the call passed such a size on before. Size 0 and every other size
+  are passed on as before.
 - A request that joins a container probe of another thread while that
   thread is already asking the pool, and that holds a result for the same
   pool itself, concludes from that result and no longer waits for a second
@@ -293,8 +300,8 @@ minor-version change and are listed here.
   starts at such an offset, return `Unsupported` on every library: libdaos
   before 2.8.1 keeps the rest of that chunk and zeroes the byte that was to
   stay, and the crate cannot tell a corrected library from the others.
-  `Array::set_size` to `k * chunk_size + 1` cells is wrong in the same way
-  on libdaos before 2.8.1 and is not guarded.
+  `Array::set_size` refuses `k * chunk_size + 1` cells (and 1) for the same
+  reason.
 - `read_dir_plus` returns `Unsupported` for a directory whose own object
   class is an erasure-code class.
 - The MR cache state describes the request this process saw before its own

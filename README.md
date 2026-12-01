@@ -375,9 +375,9 @@ a corrected library from the others, so `set_len` refuses these sizes with
 `offset` is such a size, because libdfs decides inside the call whether the
 range truncates. Every other size, and size 0, is offered. The chunk size
 of a file is in its `layout()`; with the default of 1 MiB the refused sizes
-are 1, 1048577, 2097153 and so on. `Array::set_size` passes its size to the
-same libdaos function and is not guarded yet: avoid `k * chunk_size + 1`
-cells there on those releases.
+are 1, 1048577, 2097153 and so on. `Array::set_size` refuses
+`k * chunk_size + 1` cells (and 1) in the same way, for the chunk size of
+its handle.
 
 An empty range is not sent because libdaos 2.8.1 does not return from a
 punch of zero bytes inside a file.

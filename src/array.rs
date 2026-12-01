@@ -437,20 +437,40 @@ impl Array {
     /// Set the size in cells (`daos_array_set_size`): shrinking punches,
     /// growing extends with a hole.
     ///
-    /// On libdaos before 2.8.1 (2.6.4, 2.6.5 and 2.8.0) a size that is one
-    /// cell past the start of a chunk (`k * chunk_size + 1` cells, also 1)
-    /// is not set correctly: the rest of that chunk stays and the cell that
-    /// was to be kept reads as zero. Shrink to another size, or to 0, on
-    /// those libraries.
+    /// libdaos keeps the size in the cells themselves: it writes the new
+    /// last cell with zeros unless a cell is already there, and the cells
+    /// between the old end and that one are holes. A read of an
+    /// [`ObjectType::Array`] or [`ObjectType::ArrayAttr`] leaves the buffer
+    /// as it was for a hole and fills zeros for the new last cell; a byte
+    /// array reads zeros for both.
+    ///
+    /// A size that is one cell past the start of a chunk (`1`, and
+    /// `k * chunk_size + 1` cells for the chunk size of this handle) is
+    /// refused with [`Error::Unsupported`] after the handle and transaction
+    /// checks, without a call. libdaos before 2.8.1 (2.6.4, 2.6.5 and
+    /// 2.8.0) does not set such a size correctly: it keeps the rest of that
+    /// chunk and writes a zero over the cell that was to stay. The crate
+    /// cannot tell whether the loaded library has the correction, so it
+    /// refuses these sizes on every library, as
+    /// [`File::set_len`](crate::dfs::File::set_len) does. Size 0 and every
+    /// other size are offered.
     pub fn set_size(&self, tx: Option<&Tx<'_>>, cells: u64) -> Result<()> {
+        let (th, _pass) = self.begin(tx, true)?;
+        if one_past_chunk_start(cells, self.chunk_size) {
+            return Err(Error::Unsupported {
+                what: "an array size one cell past the start of a chunk \
+                       (libdaos before 2.8.1 does not set it correctly)",
+            });
+        }
         let inner = &self.inner;
-        // SAFETY: live handle; ev NULL.
-        let rc = self.call(tx, true, |th| unsafe {
+        // SAFETY: live handle (gate held by `_pass`); ev NULL.
+        let rc = unsafe {
             inner
                 .cont
                 .backend
                 .daos_array_set_size(inner.oh, th, cells, std::ptr::null_mut())
-        })?;
+        };
+        tx::note(tx, rc);
         ok(&inner.cont, "daos_array_set_size", rc)
     }
 
@@ -526,6 +546,12 @@ fn ok(cont: &ContConn, op: &'static str, rc: i32) -> Result<()> {
         return Err(cont.noted(Error::daos(op, rc)));
     }
     Ok(())
+}
+
+/// True when an array of `cells` cells would keep, as its last cell, the
+/// first cell of a chunk.
+fn one_past_chunk_start(cells: u64, chunk_size: u64) -> bool {
+    cells != 0 && (cells - 1).checked_rem(chunk_size) == Some(0)
 }
 
 fn check_cell_chunk(cell: u64, chunk: u64) -> Result<()> {
@@ -657,6 +683,29 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_one_past_a_chunk_start() {
+        for (cells, chunk, refused) in [
+            (0, 4, false),
+            (1, 4, true),
+            (2, 4, false),
+            (4, 4, false),
+            (5, 4, true),
+            (6, 4, false),
+            (9, 4, true),
+            (0, 1, false),
+            (1, 1, true),
+            (3, 1, true),
+            (5, 0, false),
+        ] {
+            assert_eq!(
+                one_past_chunk_start(cells, chunk),
+                refused,
+                "{cells} cells with chunks of {chunk}"
+            );
+        }
+    }
 
     #[test]
     fn zero_cell_rule_and_limits() {

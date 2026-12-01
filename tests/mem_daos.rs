@@ -1580,6 +1580,40 @@ fn restart_after_a_partial_failure() {
 }
 
 #[test]
+fn array_sizes_one_past_a_chunk_start_are_refused() {
+    let mem = backend();
+    let c = cont(&mem, "onepast");
+    let a = c.array_create(oid(&c, ObjectType::Array), 1, 4).unwrap();
+    a.write_at(None, 0, b"ABCDEFGHIJ").unwrap();
+    let calls = mem.calls("daos_array_set_size");
+    let unsupported = |r: daos::Result<()>| matches!(r, Err(Error::Unsupported { .. }));
+    for cells in [1, 5, 9] {
+        assert!(unsupported(a.set_size(None, cells)), "{cells}");
+    }
+    let tx = c.tx(TxMode::ReadWrite).unwrap();
+    assert!(unsupported(a.set_size(Some(&tx), 5)));
+    drop(tx);
+    // The transaction is checked first.
+    let ro = c.tx(TxMode::ReadOnly).unwrap();
+    assert!(matches!(
+        a.set_size(Some(&ro), 5),
+        Err(Error::InvalidArgument(_))
+    ));
+    drop(ro);
+    assert_eq!(mem.calls("daos_array_set_size"), calls);
+    assert_eq!(a.size(None).unwrap(), 10);
+    let mut buf = [0u8; 10];
+    a.read_at(None, 0, &mut buf).unwrap();
+    assert_eq!(&buf, b"ABCDEFGHIJ");
+    // Every other size is passed on.
+    for cells in [8, 6, 4, 0] {
+        a.set_size(None, cells).unwrap();
+        assert_eq!(a.size(None).unwrap(), cells);
+    }
+    assert_eq!(mem.calls("daos_array_set_size"), calls + 4);
+}
+
+#[test]
 fn cells_of_another_size_are_refused() {
     let mem = backend();
     let c = cont(&mem, "cells");

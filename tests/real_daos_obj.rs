@@ -621,9 +621,24 @@ fn exact_release() -> Option<String> {
     (v.split('.').count() == 3).then_some(v)
 }
 
-/// What `daos_array_set_size` does for a size one cell past the start of a
-/// chunk. libdaos before 2.8.1 keeps the rest of that chunk and zeroes the
-/// cell that was to stay; this is why `File::set_len` and `File::punch`
+/// `daos_array_set_size` of the loaded library, for raw calls.
+fn library_set_size_fn() -> unsafe extern "C" fn(RawHandle, RawHandle, u64, *mut libc::c_void) -> i32
+{
+    // SAFETY: the prototype of daos_array_set_size.
+    unsafe {
+        *loaded_library()
+            .get::<unsafe extern "C" fn(RawHandle, RawHandle, u64, *mut libc::c_void) -> i32>(
+                b"daos_array_set_size",
+            )
+            .expect("daos_array_set_size")
+    }
+}
+
+/// A size one cell past the start of a chunk. `Array::set_size` refuses
+/// it on every release and changes nothing. What `daos_array_set_size` of
+/// the library does with it is checked by a direct call: libdaos before
+/// 2.8.1 keeps the rest of that chunk and zeroes the cell that was to
+/// stay, which is why `Array::set_size`, `File::set_len` and `File::punch`
 /// refuse such sizes.
 fn array_set_size_one_past_chunk_start() {
     let (_e, pool) = setup();
@@ -656,21 +671,39 @@ fn array_set_size_one_past_chunk_start() {
     );
     assert_eq!((size, bytes.as_slice()), (6, &b"ABCDEF"[..]));
     a.close().unwrap();
-    // One cell past the start of the second chunk.
+    // One cell past the start of the second chunk: refused, nothing changed.
     let a = fresh();
-    a.set_size(None, 5).unwrap();
+    let r = a.set_size(None, 5);
+    println!("set_size(5) on chunks of 4: {r:?}");
+    assert!(matches!(r, Err(Error::Unsupported { .. })), "{r:?}");
+    let (size, bytes) = read_all(&a);
+    assert_eq!((size, bytes.as_slice()), (10, &content[..]));
+    // The same size through the library itself.
+    // SAFETY: the prototype of daos_array_set_size; a live array handle;
+    // no transaction; ev NULL.
+    let rc = unsafe {
+        library_set_size_fn()(
+            RawHandle { cookie: a.as_raw() },
+            RawHandle { cookie: 0 },
+            5,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "daos_array_set_size");
     let (size, bytes) = read_all(&a);
     println!(
-        "set_size(5) on chunks of 4: size {size}, bytes {:?}",
+        "daos_array_set_size(5) on chunks of 4: size {size}, bytes {:?}",
         bytes.iter().map(|b| *b as char).collect::<String>()
     );
-    let correct = (size, bytes.as_slice()) == (5, &b"ABCDE"[..]);
+    let got = (size, bytes.as_slice());
     match exact_release().as_deref() {
-        Some("2.8.1") => assert!(correct, "DAOS 2.8.1 sets this size correctly"),
-        Some("2.6.4") | Some("2.6.5") | Some("2.8.0") => assert!(
-            !correct,
-            "this release was expected to keep the rest of the chunk; \
-             the sizes File::set_len refuses need another look"
+        Some("2.8.1") => assert_eq!(got, (5, &b"ABCDE"[..]), "DAOS 2.8.1 sets this size"),
+        // The rest of the second chunk stays and the cell that was to be
+        // kept reads as zero.
+        Some("2.6.4") | Some("2.6.5") | Some("2.8.0") => assert_eq!(
+            got,
+            (8, &b"ABCD\0FGH"[..]),
+            "the result the sizes the crate refuses rest on"
         ),
         _ => println!("no exact release in RUST_DAOS_EXPECT_DAOS: only recorded"),
     }
