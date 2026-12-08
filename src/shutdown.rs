@@ -24,7 +24,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::conn::{cleanup, life, ContConn, Native, PoolConn, Registry, Weakly};
+use crate::conn::{cleanup, life, ContConn, Deferred, Native, PoolConn, Registry, Weakly};
 use crate::error::{Error, Result, HELPER_THREAD};
 use crate::fork::{OwnerView, Stamp, OWNER};
 use crate::gate::Deadline;
@@ -102,8 +102,15 @@ pub struct Remaining {
 /// call with nothing to close, or whose job no thread can run, returns at
 /// once.
 ///
-/// The helper thread ("daos-helper") is started at the first call. When it
-/// cannot be started, the result is `Ok` with
+/// Releases of files that were closed while still in use, and unmounts
+/// handed to the helper thread, that have not run yet run in the job of a
+/// call with time left, after every handle was tried once; such work alone
+/// is reason enough for a job. It is not part of the report:
+/// [`Stats::deferred_pending`](crate::Stats::deferred_pending) shows what is
+/// left.
+///
+/// The helper thread ("daos-helper") is started at the first call that has
+/// work for it. When it cannot be started, the result is `Ok` with
 /// [`CloseReport::first_error`] set and nothing closed.
 ///
 /// Not for signal handlers. Nothing is forced: no handle is closed under a
@@ -287,7 +294,8 @@ pub(crate) fn close_all_on(
     }
 
     let mut start_error = None;
-    if !items.is_empty() && !deadline.expired() {
+    // With no item the job runs only its work step.
+    if !deadline.expired() && (!items.is_empty() || registry.deferred.has_work()) {
         match registry.helper(stamp) {
             Some(helper) => {
                 let call = Arc::new(Call {
@@ -304,6 +312,7 @@ pub(crate) fn close_all_on(
                     Arc::clone(&call),
                     deadline,
                     Arc::clone(helper.stats()),
+                    Arc::clone(&registry.deferred),
                     #[cfg(all(test, feature = "mock"))]
                     Arc::clone(&registry.hooks),
                 );
@@ -369,6 +378,7 @@ fn make_job(
     call: Arc<Call>,
     deadline: Deadline,
     stats: Arc<HelperStats>,
+    deferred: Arc<Deferred>,
     #[cfg(all(test, feature = "mock"))] hooks: Arc<crate::conn::Hooks>,
 ) -> crate::helper::Job {
     #[cfg(all(test, feature = "mock"))]
@@ -391,6 +401,7 @@ fn make_job(
             hand: &hand,
             deadline,
             stats: &stats,
+            deferred: &deferred,
             #[cfg(all(test, feature = "mock"))]
             hooks: &hooks,
         };
@@ -417,6 +428,7 @@ struct Job<'a> {
     hand: &'a [(Weakly, Arc<Native>)],
     deadline: Deadline,
     stats: &'a HelperStats,
+    deferred: &'a Deferred,
     #[cfg(all(test, feature = "mock"))]
     hooks: &'a crate::conn::Hooks,
 }
@@ -429,6 +441,10 @@ impl Job<'_> {
             if !self.try_item(i, Deadline::passed(), 1) {
                 return;
             }
+        }
+        // Listed work, before any waiting.
+        if !self.run_work() {
+            return;
         }
         // Pass 2: containers that were busy, waiting until the deadline.
         let is_pool = |i: usize| matches!(self.hand[i].0, Weakly::Pool(_));
@@ -459,6 +475,31 @@ impl Job<'_> {
             if !self.try_item(i, d, 2) {
                 return;
             }
+        }
+    }
+
+    /// Run the listed work of the helper, one item at a time. Before each
+    /// item the call's state lock is taken and the job stops for good when
+    /// the call was given up or its deadline has passed; the item is taken
+    /// inside that lock and run after it was released. False when the job
+    /// stops for good.
+    fn run_work(&self) -> bool {
+        loop {
+            let item = {
+                let st = self.call.lock();
+                #[cfg(all(test, feature = "mock"))]
+                self.hooks.run("BeforeWork", &());
+                if st.cancelled || self.deadline.expired() {
+                    return false;
+                }
+                self.deferred.take_work()
+            };
+            let Some(item) = item else {
+                return true;
+            };
+            #[cfg(all(test, feature = "mock"))]
+            self.hooks.run("WorkTaken", &());
+            self.deferred.run(item);
         }
     }
 
@@ -619,8 +660,9 @@ fn report(
 #[cfg(all(test, feature = "mock"))]
 mod tests {
     use super::*;
-    use crate::conn::support::{busy, core, signal, wait, LIMIT, ZERO};
+    use crate::conn::support::{busy, core, signal, wait, work_listed, LIMIT, ZERO};
     use crate::cont::{Container, ContainerOptions};
+    use crate::dfs::{Consistency, MountOptions};
     use crate::gate::testing::{self, Note};
     use crate::mock::{MemDfs, PauseHandle};
     use crate::pool::PoolOptions;
@@ -1239,6 +1281,283 @@ mod tests {
         assert_eq!(remaining(&r), (0, 0, 0));
         assert!(!r.timed_out && r.first_error.is_none());
         assert_eq!(submitted(&m), 0);
+    }
+
+    /// `n` releases of files of `d` that were closed in use, listed after
+    /// `n` failed starts of the helper; with `extra` failed starts left.
+    /// Returns the object pointers of the files.
+    fn listed_releases(m: &MemDfs, d: &Dfs, n: usize, extra: usize) -> Vec<u64> {
+        m.registry().helper_fails.store(n + extra, Ordering::SeqCst);
+        let mut cookies = Vec::new();
+        for i in 0..n {
+            let f = d.create(&format!("/listed{i}")).unwrap();
+            cookies.push(f.obj_cookie());
+            let u = f.begin_use().unwrap();
+            f.close().unwrap();
+            drop(u);
+        }
+        assert_eq!(m.registry().helper_fails.load(Ordering::SeqCst), extra);
+        assert_eq!(m.stats().deferred_pending, n);
+        cookies
+    }
+
+    fn start_calls(m: &MemDfs) -> u64 {
+        m.registry()
+            .helper_made()
+            .map_or(0, |h| h.stats().start_calls.load(Ordering::SeqCst))
+    }
+
+    /// Container `c` with a call parked on its first mount and two listed
+    /// releases on its second, and an unrelated container in pool `q`.
+    #[allow(clippy::type_complexity)]
+    fn parked_and_listed(
+        m: &Arc<MemDfs>,
+    ) -> (
+        Container,
+        Container,
+        (Dfs, Dfs),
+        (PauseHandle, JoinHandle<Result<u64>>, File),
+        Vec<u64>,
+    ) {
+        let c = cont(m, "p", "c");
+        let other = cont(m, "q", "d");
+        let d1 = c.mount_dfs().unwrap();
+        let d2 = c
+            .mount_dfs_with(&MountOptions::new().consistency(Consistency::Relaxed))
+            .unwrap();
+        let cookies = listed_releases(m, &d2, 2, 0);
+        let parked = park_size(m, &d1, "/f");
+        (c, other, (d1, d2), parked, cookies)
+    }
+
+    #[test]
+    fn close_all_runs_listed_work_after_its_first_pass() {
+        let m = backend();
+        let (c, other, (_d1, d2), (pause, size, _file), cookies) = parked_and_listed(&m);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let helper_thread = Arc::new(Mutex::new(None));
+        let log_at_first_work = Arc::new(Mutex::new(None));
+        let seen_at_retry = Arc::new(Mutex::new(None));
+        let weak = Arc::downgrade(&m);
+        {
+            let events = events.clone();
+            let seen = seen_at_retry.clone();
+            let mount = core(&d2);
+            let weak = weak.clone();
+            let target = c.generation();
+            hooks(&m).record("HelperItemStarted", move |a| {
+                let (g, pass) = *a.downcast_ref::<(u64, u8)>().unwrap();
+                events.lock().unwrap().push(("start", g, pass));
+                if (g, pass) == (target, 2) {
+                    let m = weak.upgrade().unwrap();
+                    *seen.lock().unwrap() =
+                        Some((mount.slot_numbers(), m.log(), m.stats().deferred_pending));
+                }
+            });
+        }
+        {
+            let events = events.clone();
+            let thread = helper_thread.clone();
+            let at = log_at_first_work.clone();
+            let weak = weak.clone();
+            let mut pause = Some(pause);
+            hooks(&m).record("WorkTaken", move |_| {
+                events.lock().unwrap().push(("work", 0, 0));
+                let n = events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e.0 == "work")
+                    .count();
+                if n == 1 {
+                    *thread.lock().unwrap() = Some(std::thread::current().id());
+                    *at.lock().unwrap() = Some(weak.upgrade().unwrap().log().len());
+                } else if let Some(p) = pause.take() {
+                    p.release();
+                }
+            });
+        }
+        let r = m.close_all(T5);
+        size.join().unwrap().unwrap();
+        assert!(c.is_closed() && other.is_closed(), "{r:?}");
+        assert!(r.first_error.is_none() && !r.timed_out, "{r:?}");
+        let events = events.lock().unwrap().clone();
+        let first_work = events.iter().position(|e| e.0 == "work").unwrap();
+        assert!(events[..first_work].iter().all(|e| e.2 == 1), "{events:?}");
+        let starts: Vec<u64> = events[..first_work].iter().map(|e| e.1).collect();
+        assert!(starts.contains(&c.generation()) && starts.contains(&other.generation()));
+        assert_eq!(starts.len(), 4, "{events:?}");
+        assert_eq!(events[first_work + 1].0, "work", "{events:?}");
+        assert_eq!(events[first_work + 2], ("start", c.generation(), 2));
+        let (slots, log, pending) = seen_at_retry.lock().unwrap().take().unwrap();
+        assert!(slots.is_empty(), "{slots:?}");
+        assert_eq!(pending, 0);
+        let helper = helper_thread.lock().unwrap().unwrap();
+        let at = log_at_first_work.lock().unwrap().unwrap();
+        for cookie in cookies {
+            let entered: Vec<usize> = log
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| l.op == "dfs_release" && l.cookie == cookie)
+                .filter(|(_, l)| l.returned.is_none())
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(entered.len(), 1, "{cookie:#x}");
+            assert!(entered[0] >= at);
+            assert_eq!(log[entered[0]].thread, helper);
+        }
+        assert_eq!(m.stats().deferred_pending, 0);
+    }
+
+    #[test]
+    fn deferred_pending_never_goes_below_zero() {
+        let m = backend();
+        let c = cont(&m, "p", "c");
+        let d = c.mount_dfs().unwrap();
+        // The helper is inside the release of a first listed item.
+        let pause = m.pause_next("dfs_release");
+        let f1 = d.create("/a").unwrap();
+        let u1 = f1.begin_use().unwrap();
+        f1.close().unwrap();
+        drop(u1);
+        assert!(pause.wait_entered(LIMIT));
+        // A second item is listed while that job runs. Once listed, the
+        // job is let go: it ends the first item and takes the second.
+        let seen = Arc::new(Mutex::new(None));
+        {
+            let seen = seen.clone();
+            let w = Arc::downgrade(&m);
+            let mut pause = Some(pause);
+            hooks(&m).set("WorkListed", move |_| {
+                let m = w.upgrade().unwrap();
+                pause.take().unwrap().release();
+                let end = Instant::now() + LIMIT;
+                let mut n = m.stats().deferred_pending;
+                while n != 0 && n != usize::MAX && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(1));
+                    n = m.stats().deferred_pending;
+                }
+                *seen.lock().unwrap() = Some(n);
+            });
+        }
+        let f2 = d.create("/b").unwrap();
+        let u2 = f2.begin_use().unwrap();
+        f2.close().unwrap();
+        drop(u2);
+        assert_eq!(*seen.lock().unwrap(), Some(0));
+        assert_eq!(m.stats().deferred_pending, 0);
+        assert_eq!(m.calls("dfs_release"), 2);
+    }
+
+    #[test]
+    fn zero_timeout_leaves_listed_work() {
+        let m = backend();
+        let c = cont(&m, "p", "c");
+        let d = c.mount_dfs().unwrap();
+        listed_releases(&m, &d, 2, 0);
+        let looks = Arc::new(Mutex::new(0usize));
+        {
+            let looks = looks.clone();
+            hooks(&m).record("BeforeWork", move |_| *looks.lock().unwrap() += 1);
+        }
+        let calls = m.calls_total();
+        let starts = start_calls(&m);
+        let r = m.close_all(ZERO);
+        assert!(r.timed_out, "{r:?}");
+        assert_eq!(*looks.lock().unwrap(), 0);
+        assert_eq!(m.calls_total(), calls);
+        assert_eq!(start_calls(&m), starts);
+        assert_eq!(m.stats().deferred_pending, 2);
+        assert_eq!(work_listed(&m), ["release", "release"]);
+    }
+
+    #[test]
+    fn listed_work_is_not_started_after_the_deadline() {
+        let m = backend();
+        let base = still();
+        let (c, _other, _mounts, (pause, size, _file), _) = parked_and_listed(&m);
+        let looks = Arc::new(Mutex::new(0usize));
+        {
+            let looks = looks.clone();
+            hooks(&m).record("BeforeWork", move |_| {
+                let mut n = looks.lock().unwrap();
+                *n += 1;
+                if *n == 2 {
+                    testing::set_clock(Some(base + HOUR));
+                }
+            });
+        }
+        let taken = Arc::new(Mutex::new(0usize));
+        {
+            let taken = taken.clone();
+            hooks(&m).record("WorkTaken", move |_| *taken.lock().unwrap() += 1);
+        }
+        let releases = m.calls("dfs_release");
+        let r = m.close_all(T5);
+        assert!(r.timed_out, "{r:?}");
+        assert_eq!(*taken.lock().unwrap(), 1);
+        assert_eq!(m.calls("dfs_release"), releases + 1);
+        assert_eq!(work_listed(&m), ["release"]);
+        assert_eq!(m.stats().deferred_pending, 1);
+        pause.release();
+        size.join().unwrap().unwrap();
+        let r = m.close_all(T5);
+        assert!(r.first_error.is_none(), "{r:?}");
+        assert_eq!(*taken.lock().unwrap(), 2);
+        assert!(work_listed(&m).is_empty());
+        assert_eq!(m.stats().deferred_pending, 0);
+        assert!(c.is_closed());
+    }
+
+    #[test]
+    fn close_all_collects_listed_work_when_nothing_is_open() {
+        for refused in [false, true] {
+            let m = backend();
+            let p = pool(&m, "p");
+            let c = cont(&m, "p", "c");
+            let d = c.mount_dfs().unwrap();
+            listed_releases(&m, &d, 2, usize::from(refused));
+            drop(d);
+            c.close(T5).unwrap();
+            p.close(T5).unwrap();
+            assert_eq!(m.calls("dfs_release"), 2);
+            let taken = Arc::new(Mutex::new(0usize));
+            {
+                let taken = taken.clone();
+                hooks(&m).record("WorkTaken", move |_| *taken.lock().unwrap() += 1);
+            }
+            let calls = m.calls_total();
+            let jobs = submitted(&m);
+            let r = m.close_all(T5);
+            assert_eq!(m.calls_total(), calls);
+            assert!(!r.timed_out, "{r:?}");
+            if refused {
+                assert!(
+                    matches!(r.first_error, Some(Error::Unsupported { .. })),
+                    "{r:?}"
+                );
+                assert_eq!(submitted(&m), jobs);
+                assert_eq!(*taken.lock().unwrap(), 0);
+                assert_eq!(work_listed(&m), ["release", "release"]);
+                assert_eq!(m.stats().deferred_pending, 2);
+                let r = m.close_all(T5);
+                assert!(r.first_error.is_none(), "{r:?}");
+            } else {
+                assert!(r.first_error.is_none(), "{r:?}");
+                assert_eq!(submitted(&m), jobs + 1);
+            }
+            assert_eq!(*taken.lock().unwrap(), 2);
+            assert_eq!(m.stats().deferred_pending, 0);
+            assert_eq!(m.calls_total(), calls);
+            // With no item and no listed work no job is submitted.
+            let jobs = submitted(&m);
+            let r = m.close_all(T5);
+            assert!(r.first_error.is_none() && !r.timed_out, "{r:?}");
+            assert_eq!(submitted(&m), jobs);
+            let weak = Arc::downgrade(&m);
+            drop((c, p, m));
+            assert!(weak.upgrade().is_none());
+        }
     }
 
     #[test]

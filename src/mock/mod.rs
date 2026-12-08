@@ -458,6 +458,9 @@ struct PauseState {
     /// The thread that entered the paused call.
     #[cfg(all(test, feature = "mock"))]
     thread: Option<std::thread::ThreadId>,
+    /// The name of that thread.
+    #[cfg(all(test, feature = "mock"))]
+    thread_name: Option<String>,
 }
 
 type PauseCell = Arc<(Mutex<PauseState>, Condvar)>;
@@ -488,6 +491,12 @@ impl PauseHandle {
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn thread(&self) -> Option<std::thread::ThreadId> {
         self.state.0.lock().unwrap().thread
+    }
+
+    /// The name of the thread that entered the paused call.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn thread_name(&self) -> Option<String> {
+        self.state.0.lock().unwrap().thread_name.clone()
     }
 
     /// Let the paused call continue.
@@ -589,7 +598,7 @@ pub(crate) struct Logged {
     /// The C name of the call.
     pub(crate) op: &'static str,
     /// The handle the call was made with (for `dfs_umount` the `dfs_t`
-    /// pointer).
+    /// pointer, for `dfs_release` the object pointer).
     pub(crate) cookie: u64,
     pub(crate) thread: std::thread::ThreadId,
     /// `None` when the call was entered, its result when it returned.
@@ -869,6 +878,36 @@ impl MemDfs {
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn evict_container(&self, label: &str) {
         self.daos.evict_cont(label);
+    }
+
+    /// The body of `dfs_release`.
+    ///
+    /// # Safety
+    ///
+    /// `obj` is null or an object of this backend that was not released.
+    unsafe fn release_obj(&self, obj: *mut dfs_obj_t) -> c_int {
+        if let Some(rc) = self.enter("dfs_release") {
+            return rc;
+        }
+        if obj.is_null() {
+            return libc::EINVAL;
+        }
+        self.objects.fetch_sub(1, Ordering::SeqCst);
+        // SAFETY: created by new_obj, released once by the crate.
+        let released = unsafe { Box::from_raw(obj as *mut MemObj) };
+        {
+            let mut handles = self.handles.lock().unwrap();
+            if let Some(n) = handles.get_mut(&released.oid) {
+                *n -= 1;
+                if *n == 0 {
+                    handles.remove(&released.oid);
+                }
+            }
+        }
+        // The last handle of an object without a name: the object goes.
+        let mut st = self.state.lock().unwrap();
+        self.reclaim(&mut st, vec![released.oid]);
+        0
     }
 
     /// Run the body of a call, noting its entry and its result in the log
@@ -1305,6 +1344,7 @@ impl MemDfs {
             #[cfg(all(test, feature = "mock"))]
             {
                 g.thread = Some(std::thread::current().id());
+                g.thread_name = std::thread::current().name().map(str::to_string);
             }
             cv.notify_all();
             while !g.released {
@@ -2871,28 +2911,10 @@ unsafe impl Raw for MemDfs {
     }
 
     unsafe fn dfs_release(&self, obj: *mut dfs_obj_t) -> c_int {
-        if let Some(rc) = self.enter("dfs_release") {
-            return rc;
-        }
-        if obj.is_null() {
-            return libc::EINVAL;
-        }
-        self.objects.fetch_sub(1, Ordering::SeqCst);
-        // SAFETY: created by new_obj, released once by the crate.
-        let released = unsafe { Box::from_raw(obj as *mut MemObj) };
-        {
-            let mut handles = self.handles.lock().unwrap();
-            if let Some(n) = handles.get_mut(&released.oid) {
-                *n -= 1;
-                if *n == 0 {
-                    handles.remove(&released.oid);
-                }
-            }
-        }
-        // The last handle of an object without a name: the object goes.
-        let mut st = self.state.lock().unwrap();
-        self.reclaim(&mut st, vec![released.oid]);
-        0
+        self.logged("dfs_release", obj as u64, || {
+            // SAFETY: the caller's promise, passed on.
+            unsafe { self.release_obj(obj) }
+        })
     }
 
     unsafe fn dfs_read(

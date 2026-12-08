@@ -223,7 +223,9 @@ pub(crate) trait Gated: Send + Sync + 'static {
 /// behind it stay alive while the lease lives.
 #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
 pub(crate) struct Lease<O: Gated> {
-    owner: Arc<O>,
+    /// Taken out only by [`Lease::into_owner`], which lowers the count
+    /// itself.
+    owner: Option<Arc<O>>,
 }
 
 #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
@@ -239,20 +241,37 @@ impl<O: Gated> Lease<O> {
         }
         gate.leases.fetch_add(1, Ordering::SeqCst);
         Some(Lease {
-            owner: Arc::clone(owner),
+            owner: Some(Arc::clone(owner)),
         })
     }
 
     /// The owner of the gate.
     pub(crate) fn owner(&self) -> &Arc<O> {
-        &self.owner
+        self.owner
+            .as_ref()
+            .expect("a lease has its owner until it ends")
+    }
+
+    /// End the lease and keep its owner: the count is lowered before the
+    /// owner is returned, so a close that runs after this call does not
+    /// see the lease, while the caller decides where the owner is
+    /// dropped.
+    pub(crate) fn into_owner(mut self) -> Arc<O> {
+        let owner = self
+            .owner
+            .take()
+            .expect("a lease has its owner until it ends");
+        owner.gate().leases.fetch_sub(1, Ordering::SeqCst);
+        owner
     }
 }
 
 impl<O: Gated> Drop for Lease<O> {
     fn drop(&mut self) {
         // The count first; the owner goes with the field afterwards.
-        self.owner.gate().leases.fetch_sub(1, Ordering::SeqCst);
+        if let Some(owner) = &self.owner {
+            owner.gate().leases.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -795,6 +814,22 @@ mod tests {
         drop(o.gate.enter(false).unwrap());
         assert!(Arc::ptr_eq(lease.owner(), &o));
         drop(lease);
+        assert_eq!(o.gate.leases(), 0);
+        assert!(matches!(o.gate.try_begin(), TryBegin::Begun(_)));
+    }
+
+    #[test]
+    fn lease_into_owner_lowers_the_count_once() {
+        let o = owner();
+        let pass = o.gate.enter(false).unwrap();
+        let lease = Lease::new(&o, &pass).unwrap();
+        drop(pass);
+        assert_eq!(Arc::strong_count(&o), 2);
+        let back = lease.into_owner();
+        assert_eq!(o.gate.leases(), 0);
+        assert!(Arc::ptr_eq(&back, &o));
+        assert_eq!(Arc::strong_count(&o), 2);
+        drop(back);
         assert_eq!(o.gate.leases(), 0);
         assert!(matches!(o.gate.try_begin(), TryBegin::Begun(_)));
     }

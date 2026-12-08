@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use crate::conn::{state, Access, ContConn, Key, Link, Native, Parent, Registry, Request};
+use crate::conn::{state, Access, ContConn, Key, Link, Native, Parent, Registry, Request, Work};
 use crate::error::{Error, Result};
 use crate::fork::Stamp;
 use crate::gate::{Begun, Check, Deadline, Final, Gate, Gated, Pass, TryBegin};
@@ -210,6 +210,117 @@ impl Op<'_> {
     }
     pub(crate) fn backend(&self) -> &dyn Raw {
         self.mount.backend.as_ref()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open objects
+
+/// An open object of a mount (a file or a directory handle) in the handle
+/// table, with the uses that keep its release away.
+///
+/// A use is an operation that the library may still run on the object
+/// after the call that started it returned. A close of the object with
+/// uses left marks the slot closing and deferred and releases nothing; the
+/// end of the last use hands the release to the helper thread. Taking the
+/// entry out of the table is the one claim for `dfs_release`.
+pub(crate) struct Slot {
+    obj: ObjPtr,
+    uses: Mutex<SlotUses>,
+}
+
+#[derive(Default)]
+struct SlotUses {
+    /// Uses that have not ended.
+    count: usize,
+    /// Set by the first close: no use begins after it.
+    closing: bool,
+    /// The close found uses left: the release is deferred, and a failure
+    /// of it is counted, not returned.
+    deferred: bool,
+}
+
+impl Slot {
+    fn new(obj: ObjPtr) -> Slot {
+        Slot {
+            obj,
+            uses: Mutex::new(SlotUses::default()),
+        }
+    }
+
+    fn uses(&self) -> std::sync::MutexGuard<'_, SlotUses> {
+        self.uses.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Begin a use of slot `number` of the mount behind `mount`, made in
+    /// the process of `stamp`. `None` once a close of the slot began.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) fn begin_use(
+        self: &Arc<Self>,
+        mount: Weak<MountRef>,
+        number: u64,
+        stamp: Stamp,
+    ) -> Option<SlotUse> {
+        let mut u = self.uses();
+        if u.closing {
+            return None;
+        }
+        u.count += 1;
+        drop(u);
+        Some(SlotUse {
+            slot: Arc::clone(self),
+            mount,
+            number,
+            stamp,
+        })
+    }
+}
+
+/// One use of a [`Slot`]; the use ends when this is dropped. The end of the
+/// last use of a slot that a close marked gives its release to the helper
+/// thread.
+#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+pub(crate) struct SlotUse {
+    slot: Arc<Slot>,
+    /// Weak: a use does not keep the mount from being unmounted when its
+    /// last handle goes (the teardown releases every slot then).
+    mount: Weak<MountRef>,
+    number: u64,
+    stamp: Stamp,
+}
+
+impl Drop for SlotUse {
+    fn drop(&mut self) {
+        if self.stamp.is_foreign() {
+            return; // fork child: no lock, no release
+        }
+        let release = {
+            let mut u = self.slot.uses();
+            u.count -= 1;
+            u.count == 0 && u.closing
+        };
+        if !release {
+            return;
+        }
+        // Without a handle the mount is being unmounted, and the teardown
+        // releases the slot.
+        if let Some(mount) = self.mount.upgrade() {
+            let backend = Arc::clone(&mount.backend);
+            backend
+                .registry()
+                .give(self.stamp, Work::Release(mount, self.number));
+        }
+    }
+}
+
+/// Let go of a handle of a mount on a thread that must not unmount: when it
+/// is the last handle, the helper thread drops it, and so unmounts.
+#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+pub(crate) fn hand_off(mount: Arc<MountRef>) {
+    let backend = Arc::clone(&mount.backend);
+    let stamp = mount.stamp;
+    if let Some(last) = Arc::into_inner(mount) {
+        backend.registry().give(stamp, Work::Unmount(last));
     }
 }
 
@@ -422,7 +533,7 @@ pub(crate) struct Mount {
     effective: EffectiveConsistency,
     pub(crate) stamp: Stamp,
     gate: Gate,
-    handles: Mutex<HashMap<u64, ObjPtr>>,
+    handles: Mutex<HashMap<u64, Arc<Slot>>>,
     next_slot: AtomicU64,
     dir_cache: Mutex<HashMap<String, Arc<DirHandle>>>,
     dir_cache_capacity: usize,
@@ -517,45 +628,105 @@ impl Mount {
         &self.gate
     }
 
-    /// Register an open object pointer; returns its slot.
-    pub(crate) fn track(&self, obj: ObjPtr) -> u64 {
-        let slot = self.next_slot.fetch_add(1, Ordering::Relaxed);
+    /// Register an open object pointer; returns its slot number and the
+    /// slot.
+    pub(crate) fn track(&self, obj: ObjPtr) -> (u64, Arc<Slot>) {
+        let number = self.next_slot.fetch_add(1, Ordering::Relaxed);
+        let slot = Arc::new(Slot::new(obj));
         self.handles
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(slot, obj);
-        slot
+            .insert(number, Arc::clone(&slot));
+        (number, slot)
     }
 
-    /// Release the object in `slot` (dfs_release) if the mount is still open
-    /// and the slot still exists. While a close holds the mount gate this
-    /// waits for it, so the call returns only after that close released the
-    /// slot. After close the slot is gone: nothing to do.
-    pub(crate) fn release_slot(&self, slot: u64) -> Result<()> {
+    /// Release the object in slot `number` (dfs_release) if the mount is
+    /// still open and the slot still exists. While a close holds the mount
+    /// gate this waits for it, so the call returns only after that close
+    /// released the slot. After close the slot is gone: nothing to do.
+    ///
+    /// With uses of the slot left, the slot is marked closing and deferred
+    /// and `Ok` is returned at once; the end of the last use releases it
+    /// on the helper thread.
+    pub(crate) fn release_slot(&self, number: u64) -> Result<()> {
         // Releasing is allowed while a close waits.
         let _pass = match self.gate.enter(true) {
             Ok(p) => p,
             Err(_) => return Ok(()),
         };
-        let obj = self
+        let slot = self
             .handles
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&slot);
-        if let Some(obj) = obj {
-            // SAFETY: the pointer came from dfs_open/dfs_lookup on this mount,
-            // was removed from the table just now (so it is released once),
-            // and the gate is held, so close cannot release it concurrently.
-            let rc = unsafe { self.backend.dfs_release(obj.0) };
-            if rc != 0 {
-                return Err(Error::Dfs {
-                    op: "dfs_release",
-                    errno: rc,
-                    path: None,
-                });
+            .get(&number)
+            .cloned();
+        let Some(slot) = slot else {
+            return Ok(());
+        };
+        {
+            let mut u = slot.uses();
+            u.closing = true;
+            if u.count > 0 {
+                u.deferred = true;
+                return Ok(());
             }
         }
-        Ok(())
+        drop(slot);
+        let taken = self
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&number);
+        match taken {
+            // The gate is held, so no teardown releases it concurrently.
+            Some(slot) => self.release_taken(&slot),
+            None => Ok(()),
+        }
+    }
+
+    /// `dfs_release` of a slot taken out of the table. A failure is the
+    /// caller's error, except for a deferred release: that one is counted
+    /// in `Stats::deferred_release_errors` and reported to nobody, since
+    /// the close that asked for it has returned long ago.
+    fn release_taken(&self, slot: &Slot) -> Result<()> {
+        let deferred = {
+            let mut u = slot.uses();
+            u.closing = true;
+            u.deferred
+        };
+        // SAFETY: the pointer came from dfs_open/dfs_lookup on this mount
+        // and was taken out of the table by the caller (so it is released
+        // once); the caller holds the gate or is the one teardown, so no
+        // other release or unmount runs with it.
+        let rc = unsafe { self.backend.dfs_release(slot.obj.0) };
+        if rc == 0 {
+            return Ok(());
+        }
+        if deferred {
+            self.gauges
+                .deferred_release_errors
+                .fetch_add(1, Ordering::SeqCst);
+            return Ok(());
+        }
+        Err(Error::Dfs {
+            op: "dfs_release",
+            errno: rc,
+            path: None,
+        })
+    }
+
+    /// The slot numbers in the handle table.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn slot_numbers(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .copied()
+            .collect();
+        v.sort_unstable();
+        v
     }
 
     /// [`Mount::release_slot`] for a dropped directory handle, which reports
@@ -610,24 +781,20 @@ impl Mount {
     /// A failed `dfs_umount` is never tried again: the mount stays listed
     /// with its lease.
     fn teardown(&self) -> Result<()> {
-        let objs: Vec<ObjPtr> = self
+        let slots: Vec<Arc<Slot>> = self
             .handles
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain()
-            .map(|(_, o)| o)
+            .map(|(_, s)| s)
             .collect();
         let mut first_err = None;
-        for obj in objs {
-            // SAFETY: the one teardown (see above); each pointer was taken
-            // out of the table, so it is released once.
-            let rc = unsafe { self.backend.dfs_release(obj.0) };
-            if rc != 0 && first_err.is_none() {
-                first_err = Some(Error::Dfs {
-                    op: "dfs_release",
-                    errno: rc,
-                    path: None,
-                });
+        for slot in slots {
+            // The one teardown (see above); each slot was taken out of the
+            // table, so it is released once. It runs with no lease left,
+            // so no use of a slot is left either.
+            if let Err(e) = self.release_taken(&slot) {
+                first_err.get_or_insert(e);
             }
         }
         // SAFETY: every object of this mount was released above; the dfs_t is
@@ -833,7 +1000,7 @@ impl Mount {
         if rc != 0 {
             return Err(Error::dfs("dfs_lookup", rc, dir));
         }
-        let slot = self.track(ObjPtr(obj));
+        let (slot, _) = self.track(ObjPtr(obj));
         let handle = Arc::new(DirHandle {
             mount: self.view.clone(),
             obj: ObjPtr(obj),
@@ -850,7 +1017,7 @@ impl Mount {
     /// Take over a directory handle that a walk opened: it is tracked and
     /// released like one from [`Mount::lookup_dir`].
     pub(crate) fn adopt_dir(&self, obj: ObjPtr) -> Arc<DirHandle> {
-        let slot = self.track(obj);
+        let (slot, _) = self.track(obj);
         Arc::new(DirHandle {
             mount: self.view.clone(),
             obj,
@@ -2221,6 +2388,214 @@ mod mount_tests {
     use std::cell::RefCell;
 
     const T1: Duration = Duration::from_secs(1);
+
+    /// A mount whose last handle is held by a lease only.
+    fn leased(dfs: Dfs) -> crate::gate::Lease<MountRef> {
+        let pass = dfs.mount.gate().enter(false).unwrap();
+        let lease = crate::gate::Lease::new(&dfs.mount, &pass).unwrap();
+        drop(pass);
+        drop(dfs);
+        lease
+    }
+
+    #[test]
+    fn file_close_with_a_use_defers_the_release() {
+        for by_drop in [false, true] {
+            testing::clear();
+            let mem = Arc::new(MemDfs::new());
+            let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+            let file = dfs.create("/f").unwrap();
+            let u = file.begin_use().unwrap();
+            if by_drop {
+                drop(file);
+            } else {
+                file.close().unwrap();
+            }
+            assert_eq!(mem.calls("dfs_release"), 0);
+            assert_eq!(mem.stats().deferred_pending, 0);
+            let pause = mem.pause_next("dfs_release");
+            drop(u);
+            assert!(pause.wait_entered(LIMIT));
+            assert_eq!(pause.thread_name().as_deref(), Some("daos-helper"));
+            pause.release();
+            assert!(settled(&mem));
+            assert_eq!(mem.calls("dfs_release"), 1);
+            assert_eq!(mem.stats().deferred_release_errors, 0);
+            drop(dfs);
+            assert_eq!(mem.calls("dfs_release"), 1);
+            assert_eq!(mem.calls("dfs_umount"), 1);
+            assert_eq!(mem.open_objects(), 0);
+        }
+    }
+
+    #[test]
+    fn deferred_release_error_is_counted() {
+        testing::clear();
+        let mem = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        let file = dfs.create("/f").unwrap();
+        let u = file.begin_use().unwrap();
+        file.close().unwrap();
+        mem.fail_next("dfs_release", libc::EIO);
+        drop(u);
+        assert!(settled(&mem));
+        assert_eq!(mem.calls("dfs_release"), 1);
+        assert_eq!(mem.stats().deferred_release_errors, 1);
+        dfs.close(T1).unwrap();
+        assert_eq!(mem.calls("dfs_release"), 1);
+    }
+
+    #[test]
+    fn unmount_takes_a_deferred_slot_under_the_same_rule() {
+        testing::clear();
+        let mem = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        let file = dfs.create("/f").unwrap();
+        let u = file.begin_use().unwrap();
+        file.close().unwrap();
+        let helper = mem.registry().helper(mem.stamp()).unwrap();
+        let held = helper.hold_queue_elsewhere();
+        // The end of the use lists the release, then waits for the queue.
+        let ender = std::thread::spawn(move || drop(u));
+        let end = std::time::Instant::now() + LIMIT;
+        while mem.stats().deferred_pending != 1 {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        mem.fail_next("dfs_release", libc::EIO);
+        dfs.close(T1).unwrap();
+        assert_eq!(mem.stats().deferred_release_errors, 1);
+        assert_eq!(mem.calls("dfs_release"), 1);
+        assert_eq!(mem.calls("dfs_umount"), 1);
+        drop(held);
+        ender.join().unwrap();
+        assert!(settled(&mem));
+        assert_eq!(mem.calls("dfs_release"), 1);
+        drop(dfs);
+
+        // A slot that is not deferred: its failure is the error of the
+        // close, and nothing is counted.
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        let _file = dfs.create("/g").unwrap();
+        mem.fail_next("dfs_release", libc::EIO);
+        match dfs.close(T1) {
+            Err(Error::Dfs {
+                op: "dfs_release",
+                errno,
+                ..
+            }) => assert_eq!(errno, libc::EIO),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(mem.stats().deferred_release_errors, 1);
+        assert_eq!(mem.calls("dfs_release"), 2);
+    }
+
+    #[test]
+    fn closing_slot_admits_no_new_use() {
+        for with_use in [false, true] {
+            testing::clear();
+            let mem = Arc::new(MemDfs::new());
+            let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+            let file = dfs.create("/f").unwrap();
+            let entry = file.entry();
+            let number = file.slot_number();
+            let u = with_use.then(|| file.begin_use().unwrap());
+            file.close().unwrap();
+            assert!(entry
+                .begin_use(Arc::downgrade(&dfs.mount), number, mem.stamp())
+                .is_none());
+            assert_eq!(mem.calls("dfs_release"), u64::from(!with_use));
+            drop(u);
+            assert!(settled(&mem));
+            assert_eq!(mem.calls("dfs_release"), 1);
+            assert!(dfs.mount.slot_numbers().is_empty());
+        }
+    }
+
+    #[test]
+    fn last_mount_handle_goes_to_the_helper() {
+        testing::clear();
+        let mem = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        let file = dfs.create("/f").unwrap();
+        let core = dfs.mount.core();
+        let lease = leased(dfs);
+        drop(file);
+        assert_eq!(core.gate().leases(), 1);
+        assert_eq!(mem.calls("dfs_umount"), 0);
+        let pause = mem.pause_next("dfs_umount");
+        hand_off(lease.into_owner());
+        assert!(pause.wait_entered(LIMIT));
+        assert_eq!(core.gate().leases(), 0);
+        assert_eq!(pause.thread_name().as_deref(), Some("daos-helper"));
+        pause.release();
+        assert!(settled(&mem));
+        assert_eq!(mem.calls("dfs_umount"), 1);
+        assert_eq!(mem.stats().open.mounts, 0);
+    }
+
+    /// A deferred release on a mount of `c` and the last handle of another
+    /// mount of `c`, both listed after two failed starts of the helper.
+    /// Returns the mount with the release and its handle.
+    fn two_refused(mem: &Arc<MemDfs>, c: &Container) -> Dfs {
+        mem.registry().helper_fails.store(2, Ordering::SeqCst);
+        let a = c.mount_dfs().unwrap();
+        let file = a.create("/a").unwrap();
+        let u = file.begin_use().unwrap();
+        file.close().unwrap();
+        drop(u);
+        let b = c
+            .mount_dfs_with(&MountOptions::new().consistency(Consistency::Relaxed))
+            .unwrap();
+        hand_off(leased(b).into_owner());
+        assert_eq!(mem.registry().helper_fails.load(Ordering::SeqCst), 0);
+        a
+    }
+
+    #[test]
+    fn refused_work_stays_listed_and_is_tried_again() {
+        testing::clear();
+        let mem = Arc::new(MemDfs::new());
+        let c = Container::open_mock(mem.clone(), &ContainerOptions::new("p", "c")).unwrap();
+        let a = two_refused(&mem, &c);
+        assert_eq!(mem.calls("dfs_release"), 0);
+        assert_eq!(mem.calls("dfs_umount"), 0);
+        assert_eq!(mem.stats().deferred_pending, 2);
+        assert_eq!(work_listed(&mem), ["release", "unmount"]);
+        // The next item starts the helper, which runs all three.
+        let file = a.create("/b").unwrap();
+        let u = file.begin_use().unwrap();
+        file.close().unwrap();
+        drop(u);
+        assert!(settled(&mem));
+        assert!(work_listed(&mem).is_empty());
+        assert_eq!(mem.calls("dfs_release"), 2);
+        assert_eq!(mem.calls("dfs_umount"), 1);
+        let me = std::thread::current().id();
+        for l in mem.log() {
+            if l.op == "dfs_release" || l.op == "dfs_umount" {
+                assert_ne!(l.thread, me, "{l:?}");
+            }
+        }
+        drop(a);
+        drop(c);
+
+        // Listed work that a close of the container got to first.
+        testing::clear();
+        let mem = Arc::new(MemDfs::new());
+        let c = Container::open_mock(mem.clone(), &ContainerOptions::new("p", "c")).unwrap();
+        let a = two_refused(&mem, &c);
+        c.close(T1).unwrap();
+        assert_eq!(mem.calls("dfs_release"), 1);
+        assert_eq!(mem.calls("dfs_umount"), 2);
+        let calls = mem.calls_total();
+        mem.registry().ask(mem.stamp());
+        assert!(settled(&mem));
+        assert!(work_listed(&mem).is_empty());
+        assert_eq!(mem.calls_total(), calls);
+        drop(a);
+        assert_eq!(mem.calls_total(), calls);
+    }
 
     #[test]
     fn directory_release_holds_off_the_unmount() {

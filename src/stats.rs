@@ -41,6 +41,14 @@ pub struct Stats {
     pub helper_busy: Option<Duration>,
     /// Closes of [`close_all`](crate::close_all) that panicked.
     pub helper_panics: u64,
+    /// Failed `dfs_release` calls of files whose release was deferred
+    /// because the file was still in use when it was closed. Such a
+    /// failure is reported to no caller; it is counted here only.
+    pub deferred_release_errors: u64,
+    /// Deferred work that waits for the helper thread: releases of files
+    /// that were closed while in use, and mounts whose last handle went
+    /// away where no unmount may run. Lowered when an item has run.
+    pub deferred_pending: usize,
 }
 
 /// Numbers of pool handles, container handles and DFS mounts.
@@ -120,6 +128,8 @@ pub(crate) fn stats_of(registry: &Registry, stamp: Stamp) -> Stats {
         },
         probes: g.probes.load(Ordering::SeqCst),
         probes_gone: g.probes_gone.load(Ordering::SeqCst),
+        deferred_release_errors: g.deferred_release_errors.load(Ordering::SeqCst),
+        deferred_pending: load(&g.deferred_pending),
         io: IoStats {
             file_read: g.file_read.load(),
             file_write: g.file_write.load(),
@@ -153,6 +163,8 @@ pub(crate) struct Gauges {
     pub(crate) file_write: IoGauge,
     pub(crate) array_read: IoGauge,
     pub(crate) array_write: IoGauge,
+    pub(crate) deferred_release_errors: AtomicU64,
+    pub(crate) deferred_pending: AtomicUsize,
 }
 
 /// The counters behind one [`IoCounts`].

@@ -773,6 +773,14 @@ other three the bytes of the buffer. A failed call adds no bytes, and a
 request that makes no call counts nothing. These are calls of the crate into
 the library, not RPCs.
 
+The same thread runs work that may not run where it arises: the release
+of a file that was closed while an operation that outlives its call still
+used it, and the unmount of a mount whose last handle went away on such a
+thread. A `close_all` with time left runs such work that has not run yet,
+after it tried every handle once; `stats().deferred_pending` counts what
+waits, and `stats().deferred_release_errors` the failed deferred releases,
+which are reported to no caller.
+
 The closes run on one helper thread per backend ("daos-helper"), started at
 the first call. When it cannot be started, the call returns at once with
 `first_error` set to `Error::Unsupported { what: "the helper thread" }`,

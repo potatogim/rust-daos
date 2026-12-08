@@ -2257,9 +2257,95 @@ impl Hooks {
     }
 }
 
+/// Work for the helper thread, listed before a job for it exists: a job
+/// that the helper refuses comes back only as a closure, so the work is
+/// typed and kept here until a job takes it.
+///
+/// Running an item means dropping it on the helper thread.
+#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+pub(crate) enum Work {
+    /// The last handle of a mount; its drop unmounts. Held for that drop
+    /// only.
+    Unmount(#[allow(dead_code)] MountRef),
+    /// The deferred release of a slot of the mount (the slot number); its
+    /// drop calls `Mount::release_slot`, which finds nothing once an
+    /// unmount released the slot.
+    Release(Arc<MountRef>, u64),
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        if let Work::Release(mount, number) = self {
+            if mount.stamp.is_foreign() {
+                return; // fork child: leak, no lock, no libdfs call
+            }
+            // A failure of a deferred release is counted by the release.
+            let _ = mount.release_slot(*number);
+        }
+    }
+}
+
+/// What helper jobs of a registry share with it: a job is `'static` and
+/// cannot borrow the registry, so it holds a clone of the `Arc` and nothing
+/// else of the registry.
+pub(crate) struct Deferred {
+    /// Taken alone, or under the state lock of a `close_all` call; nothing
+    /// is taken under it, and no item is dropped while it is held.
+    work: Mutex<Vec<Work>>,
+    gauges: Arc<Gauges>,
+}
+
+impl Deferred {
+    fn new(gauges: Arc<Gauges>) -> Deferred {
+        Deferred {
+            work: Mutex::new(Vec::new()),
+            gauges,
+        }
+    }
+
+    fn work(&self) -> MutexGuard<'_, Vec<Work>> {
+        self.work.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Take one listed item; `None` when the list is empty.
+    pub(crate) fn take_work(&self) -> Option<Work> {
+        self.work().pop()
+    }
+
+    /// Whether work is listed.
+    pub(crate) fn has_work(&self) -> bool {
+        !self.work().is_empty()
+    }
+
+    /// Run a taken item on this thread (the helper's) and count it as
+    /// done once its drop returned. A panic of the drop ends the item.
+    pub(crate) fn run(&self, item: Work) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(item)));
+        Gauges::down(&self.gauges.deferred_pending);
+    }
+
+    /// The cleanup job: run listed items until the list is empty.
+    fn run_all(&self) {
+        while let Some(item) = self.take_work() {
+            self.run(item);
+        }
+    }
+
+    /// The kinds of the listed items, in list order.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn listed(&self) -> Vec<&'static str> {
+        self.work()
+            .iter()
+            .map(|w| match w {
+                Work::Unmount(_) => "unmount",
+                Work::Release(..) => "release",
+            })
+            .collect()
+    }
+}
+
 /// Connection registry of one backend (the loaded library, or one in-memory
 /// backend).
-#[derive(Default)]
 pub(crate) struct Registry {
     /// The helper thread of this backend, made at the first `close_all`
     /// of the process it belongs to. First field: in a fork child nothing
@@ -2269,6 +2355,8 @@ pub(crate) struct Registry {
     pub(crate) changed: Condvar,
     /// The counters of `crate::stats`.
     pub(crate) gauges: Arc<Gauges>,
+    /// Work for the helper thread, shared with its jobs.
+    pub(crate) deferred: Arc<Deferred>,
     /// Raised by every change that can leave a cached directory handle of
     /// a mount of this backend under a path it no longer has: a directory
     /// move. A mount whose own copy is older drops its cache (see
@@ -2279,6 +2367,24 @@ pub(crate) struct Registry {
     pub(crate) helper_fails: Arc<AtomicUsize>,
     #[cfg(all(test, feature = "mock"))]
     pub(crate) hooks: Arc<Hooks>,
+}
+
+impl Default for Registry {
+    fn default() -> Registry {
+        let gauges = Arc::new(Gauges::default());
+        Registry {
+            helper: OnceLock::new(),
+            inner: Mutex::default(),
+            changed: Condvar::new(),
+            deferred: Arc::new(Deferred::new(Arc::clone(&gauges))),
+            gauges,
+            dir_epoch: AtomicU64::new(0),
+            #[cfg(all(test, feature = "mock"))]
+            helper_fails: Arc::default(),
+            #[cfg(all(test, feature = "mock"))]
+            hooks: Arc::default(),
+        }
+    }
 }
 
 /// System key of an optional system name.
@@ -2317,6 +2423,37 @@ impl Registry {
             )
         });
         (!h.stamp().is_foreign()).then_some(h)
+    }
+
+    /// List `work` for the helper thread and ask for a job that runs it.
+    /// In another process than that of `stamp` the work is dropped, and
+    /// its drop does nothing there.
+    pub(crate) fn give(&self, stamp: Stamp, work: Work) {
+        if stamp.is_foreign() {
+            drop(work);
+            return;
+        }
+        {
+            // Counted under the lock that lists it: the helper takes the
+            // item only after the count includes it.
+            let mut list = self.deferred.work();
+            list.push(work);
+            Gauges::up(&self.gauges.deferred_pending);
+        }
+        #[cfg(all(test, feature = "mock"))]
+        self.hook("WorkListed", &());
+        self.ask(stamp);
+    }
+
+    /// Ask the helper for a cleanup job. When the helper refuses (its
+    /// thread cannot start), the listed work stays where it is: the next
+    /// request, or a `close_all` with time left, runs it.
+    pub(crate) fn ask(&self, stamp: Stamp) {
+        let Some(helper) = self.helper(stamp) else {
+            return;
+        };
+        let deferred = Arc::clone(&self.deferred);
+        let _ = helper.submit(Box::new(move || deferred.run_all()));
     }
 
     /// The helper, if one was made; never makes one and never waits.
@@ -2904,6 +3041,25 @@ pub(crate) mod support {
     /// Wait for a signal, bounded by [`LIMIT`].
     pub(crate) fn wait(rx: &std::sync::mpsc::Receiver<()>) {
         rx.recv_timeout(LIMIT).expect("no signal");
+    }
+
+    /// Wait until no deferred work of `m` is left, up to `LIMIT`.
+    pub(crate) fn settled(m: &MemDfs) -> bool {
+        let end = std::time::Instant::now() + LIMIT;
+        while m.stats().deferred_pending != 0 {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// The kinds of the listed work of `m`, sorted.
+    pub(crate) fn work_listed(m: &MemDfs) -> Vec<&'static str> {
+        let mut v = m.registry().deferred.listed();
+        v.sort_unstable();
+        v
     }
 }
 

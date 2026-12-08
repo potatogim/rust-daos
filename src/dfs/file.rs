@@ -6,7 +6,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use super::{MountRef, ObjPtr};
+use super::{MountRef, ObjPtr, Slot, SlotUse};
 use crate::dfs::metadata::Metadata;
 use crate::error::{Error, Result};
 use crate::path;
@@ -140,6 +140,9 @@ pub struct File {
     pub(super) mount: Arc<MountRef>,
     pub(super) obj: ObjPtr,
     slot: u64,
+    /// The entry of `slot`, which counts the uses of the file.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    entry: Arc<Slot>,
     pub(super) path: String,
     released: bool,
 }
@@ -204,15 +207,42 @@ impl File {
             }
             r => r?,
         };
-        let slot = mount.track(obj);
+        let (slot, entry) = mount.track(obj);
         drop(op);
         Ok(File {
             mount: mount.clone(),
             obj,
             slot,
+            entry,
             path: p,
             released: false,
         })
+    }
+
+    /// Begin a use of this file by an operation that can outlive the call
+    /// that starts it. `None` once the file was closed or dropped.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    pub(crate) fn begin_use(&self) -> Option<SlotUse> {
+        self.entry
+            .begin_use(Arc::downgrade(&self.mount), self.slot, self.mount.stamp)
+    }
+
+    /// The object pointer, as the in-memory backend logs it.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn obj_cookie(&self) -> u64 {
+        self.obj.0 as u64
+    }
+
+    /// The slot number of this file in its mount's table.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn slot_number(&self) -> u64 {
+        self.slot
+    }
+
+    /// The slot of this file.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn entry(&self) -> Arc<Slot> {
+        Arc::clone(&self.entry)
     }
 
     /// Normalised path this file was opened with.
@@ -436,6 +466,12 @@ impl File {
     /// the object stays allocated in libdfs, so a later close of the
     /// container may fail with the `daos_cont_close` error and leave the
     /// container handle open.
+    ///
+    /// While an operation that outlives its call still uses the file, the
+    /// close returns `Ok` and the release is deferred: it runs on the helper
+    /// thread when the last such operation ended, and a failure of it is
+    /// counted in [`Stats::deferred_release_errors`](crate::Stats::deferred_release_errors) only.
+    /// Dropping the file does the same.
     pub fn close(mut self) -> Result<()> {
         self.mount.stamp.check_cold()?;
         self.released = true;

@@ -49,6 +49,10 @@ pub(crate) struct HelperStats {
     /// Jobs given to the thread.
     #[cfg(all(test, feature = "mock"))]
     pub(crate) submitted: AtomicU64,
+    /// Calls that made sure the thread runs (one per submit), also those
+    /// that failed to start it.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) start_calls: AtomicU64,
 }
 
 impl HelperStats {
@@ -114,6 +118,8 @@ impl Helper {
                 panics: AtomicU64::new(0),
                 #[cfg(all(test, feature = "mock"))]
                 submitted: AtomicU64::new(0),
+                #[cfg(all(test, feature = "mock"))]
+                start_calls: AtomicU64::new(0),
             }),
             started: Mutex::new(false),
             next: AtomicU64::new(1),
@@ -171,6 +177,8 @@ impl Helper {
 
     /// Start the thread unless it runs; false when that failed.
     fn start(&self) -> bool {
+        #[cfg(all(test, feature = "mock"))]
+        self.stats.start_calls.fetch_add(1, Ordering::SeqCst);
         let mut started = lock(&self.started);
         if *started {
             return true;

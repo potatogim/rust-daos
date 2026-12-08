@@ -153,10 +153,18 @@ minor-version change and are listed here.
 - `Dfs::read_dir_plus(path)` returns a `ReadDirPlus`, an iterator of
   `(DirEntry, Metadata)` over `dfs_readdirplus` in batches of 128. A failure
   inside a batch is returned once and ends the iterator.
+- `Stats::deferred_release_errors` and `Stats::deferred_pending`: failed
+  releases of files whose release was deferred, and deferred work that waits
+  for the helper thread.
 
 ### Changed
 - The crate may start one helper thread ("daos-helper") per backend, at the
-  first `close_all` or `shutdown`.
+  first `close_all` or `shutdown`, or when it has deferred work for it.
+- A file that is closed or dropped while an operation that outlives its call
+  still uses it is released later, on the helper thread, when the last such
+  operation ended; a failure of that release is counted in
+  `Stats::deferred_release_errors` only. A `close_all` with time left also
+  runs deferred work that has not run yet, after it tried every handle once.
 - The default mount (`Consistency::Auto`) calls `dfs_mount` once more with
   `DFS_BALANCED` when the first call returns `EPERM`, so a container created
   in the balanced mode mounts. A read-write request that libdfs refuses with
