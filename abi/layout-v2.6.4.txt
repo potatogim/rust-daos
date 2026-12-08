@@ -183,6 +183,16 @@ const DAOS_TF_RDONLY 1
 const DAOS_TF_ZERO_COPY 2
 const DFS_BALANCED 4
 const DFS_MAX_FSIZE -1
+sizeof daos_event_t 176
+offsetof daos_event_t ev_error 0
+offsetof daos_event_t ev_private 8
+offsetof daos_event_t ev_debug 168
+alignof daos_event_t 8
+const DAOS_EQ_WAIT -1
+const DAOS_EQ_NOWAIT 0
+const DAOS_EQR_COMPLETED 1
+const DAOS_EQR_WAITING 2
+const DAOS_EQR_ALL 3
 const DAOS_OT_MULTI_HASHED 0
 const DAOS_OT_DKEY_UINT64 2
 const DAOS_OT_AKEY_UINT64 3

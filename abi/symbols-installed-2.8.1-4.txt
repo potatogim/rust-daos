@@ -75,6 +75,13 @@ daos_tx_abort found
 daos_tx_close found
 daos_tx_restart found
 daos_tx_hdl2epoch found
+daos_eq_create found
+daos_eq_destroy found
+daos_eq_poll found
+daos_eq_query found
+daos_event_init found
+daos_event_fini found
+daos_event_test found
 dfs_query found
 dfs_lookup_rel found
 dfs_obj2id found

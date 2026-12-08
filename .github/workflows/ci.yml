@@ -39,6 +39,7 @@ jobs:
           toolchain: stable
           components: clippy
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy --all-targets --features eq -- -D warnings
 
   test:
     runs-on: ubuntu-latest
@@ -71,6 +72,7 @@ jobs:
         with:
           toolchain: stable
       - run: cargo test --no-default-features
+      - run: cargo test --features eq
 
   msrv:
     runs-on: ubuntu-latest
@@ -84,6 +86,7 @@ jobs:
       # rust-toolchain.toml selects stable; `+1.77.0` overrides it, so this
       # really builds with the MSRV toolchain.
       - run: cargo +1.77.0 check --all-features --all-targets
+      - run: cargo +1.77.0 check --features eq --all-targets
 
   docs:
     runs-on: ubuntu-latest
@@ -100,6 +103,7 @@ jobs:
       # Without features the mock module is absent; its links must still
       # resolve.
       - run: cargo doc --no-deps
+      - run: cargo doc --no-deps --features eq
 
   deny:
     runs-on: ubuntu-latest

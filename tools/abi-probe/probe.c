@@ -29,6 +29,7 @@
 #include <daos_kv.h>
 #include <daos_array.h>
 #include <daos_api.h>
+#include <daos_event.h>
 #include <daos_fs.h>
 
 /*
@@ -255,6 +256,17 @@ main(void)
 	CONST(DAOS_TF_ZERO_COPY);
 	CONST(DFS_BALANCED);
 	CONST(DFS_MAX_FSIZE);
+	/* Events and event queues. */
+	SIZEOF(daos_event_t);
+	OFFSETOF(daos_event_t, ev_error);
+	OFFSETOF(daos_event_t, ev_private);
+	OFFSETOF(daos_event_t, ev_debug);
+	printf("alignof daos_event_t %zu\n", _Alignof(daos_event_t));
+	CONST(DAOS_EQ_WAIT);
+	CONST(DAOS_EQ_NOWAIT);
+	CONST(DAOS_EQR_COMPLETED);
+	CONST(DAOS_EQR_WAITING);
+	CONST(DAOS_EQR_ALL);
 
 	/* Object types and the compiled-in class ids (crate::obj). */
 	OBJ_TYPE(DAOS_OT_MULTI_HASHED);

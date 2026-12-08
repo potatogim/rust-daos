@@ -55,7 +55,10 @@ daos_array.h:daos_array_get_size daos_array.h:daos_array_set_size daos_array.h:d
 daos_array.h:daos_array_punch daos_array.h:daos_array_destroy
 daos_api.h:daos_tx_open daos_api.h:daos_tx_open_snap daos_api.h:daos_tx_commit
 daos_api.h:daos_tx_abort daos_api.h:daos_tx_close daos_api.h:daos_tx_restart
-daos_api.h:daos_tx_hdl2epoch"
+daos_api.h:daos_tx_hdl2epoch
+daos_event.h:daos_eq_create daos_event.h:daos_eq_destroy daos_event.h:daos_eq_poll
+daos_event.h:daos_eq_query daos_event.h:daos_event_init daos_event.h:daos_event_fini
+daos_event.h:daos_event_test"
 # Structures whose text is identical in every supported tag. Structures
 # whose fields were renamed at the same offset are checked by the ABI probe.
 STRUCTS="gurt/types.h:d_iov_t gurt/types.h:d_sg_list_t daos_types.h:daos_anchor_t

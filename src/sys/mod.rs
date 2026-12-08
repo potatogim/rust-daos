@@ -439,6 +439,48 @@ pub(crate) const DAOS_TF_ZERO_COPY: u64 = 1 << 1;
 /// `DAOS_TX_NONE` (`daos_types.h`).
 pub(crate) const DAOS_TX_NONE: daos_handle_t = daos_handle_t { cookie: 0 };
 
+/// The private part of `daos_event_t` (`daos_types.h`): space the library
+/// uses for its own state of the event.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct daos_event_private {
+    pub space: [u64; 20],
+}
+
+/// `daos_event_t` (`daos_types.h`): the same in DAOS 2.6 and 2.8.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct daos_event_t {
+    /// Return code of the operation, written when it completed.
+    pub ev_error: c_int,
+    pub ev_private: daos_event_private,
+    pub ev_debug: u64,
+}
+
+impl daos_event_t {
+    /// An event with every byte zero.
+    pub(crate) const fn zeroed() -> Self {
+        daos_event_t {
+            ev_error: 0,
+            ev_private: daos_event_private { space: [0; 20] },
+            ev_debug: 0,
+        }
+    }
+}
+
+/// `DAOS_EQ_WAIT` (`daos_types.h`): wait without a limit.
+pub(crate) const DAOS_EQ_WAIT: i64 = -1;
+/// `DAOS_EQ_NOWAIT` (`daos_types.h`): return at once.
+pub(crate) const DAOS_EQ_NOWAIT: i64 = 0;
+/// `daos_eq_query_t` (`daos_types.h`).
+pub(crate) type daos_eq_query_t = u32;
+/// `DAOS_EQR_COMPLETED`: completed events not polled yet.
+pub(crate) const DAOS_EQR_COMPLETED: daos_eq_query_t = 1;
+/// `DAOS_EQR_WAITING`: launched events not completed yet.
+pub(crate) const DAOS_EQR_WAITING: daos_eq_query_t = 1 << 1;
+/// `DAOS_EQR_ALL`: both.
+pub(crate) const DAOS_EQR_ALL: daos_eq_query_t = DAOS_EQR_COMPLETED | DAOS_EQR_WAITING;
+
 /// `OC_UNKNOWN` (`daos_obj_class.h`): inherit the object class.
 pub(crate) const OC_UNKNOWN: daos_oclass_id_t = 0;
 /// The release line of the loaded library, as far as the crate can tell it
@@ -614,6 +656,10 @@ const _: () = {
     assert!(offset_of!(dfs_obj_info_t, doi_file_oclass_id) == 20);
     assert!(offset_of!(dfs_obj_info_t, doi_oid) == 24);
     assert!(size_of::<mode_t>() == 4);
+    assert!(size_of::<daos_event_t>() == 176);
+    assert!(std::mem::align_of::<daos_event_t>() == 8);
+    assert!(offset_of!(daos_event_t, ev_private) == 8);
+    assert!(offset_of!(daos_event_t, ev_debug) == 168);
 };
 
 #[cfg(test)]
@@ -918,6 +964,20 @@ mod tests {
         v.push(format!("const DAOS_TF_ZERO_COPY {}", DAOS_TF_ZERO_COPY));
         v.push(format!("const DFS_BALANCED {}", DFS_BALANCED));
         v.push(format!("const DFS_MAX_FSIZE {}", DFS_MAX_FSIZE as i64));
+        // Events and event queues.
+        sz!(daos_event_t, "daos_event_t");
+        off!(daos_event_t, "daos_event_t", ev_error);
+        off!(daos_event_t, "daos_event_t", ev_private);
+        off!(daos_event_t, "daos_event_t", ev_debug);
+        v.push(format!(
+            "alignof daos_event_t {}",
+            std::mem::align_of::<daos_event_t>()
+        ));
+        v.push(format!("const DAOS_EQ_WAIT {DAOS_EQ_WAIT}"));
+        v.push(format!("const DAOS_EQ_NOWAIT {DAOS_EQ_NOWAIT}"));
+        v.push(format!("const DAOS_EQR_COMPLETED {DAOS_EQR_COMPLETED}"));
+        v.push(format!("const DAOS_EQR_WAITING {DAOS_EQR_WAITING}"));
+        v.push(format!("const DAOS_EQR_ALL {DAOS_EQR_ALL}"));
         // Object types, compiled-in class ids, class hints and object id
         // vectors of crate::obj.
         v.extend(crate::obj::probe_lines());

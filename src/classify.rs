@@ -99,7 +99,8 @@ pub enum ErrorClass {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorScope {
-    /// Library load, `init` and the process state.
+    /// Library load, `init`, the process state, and event queues and
+    /// events (`daos_eq_*`, `daos_event_*`).
     Runtime,
     /// A pool call (`daos_pool_*`).
     Pool,
@@ -122,7 +123,11 @@ pub enum ErrorScope {
 
 /// Scope of a C function name.
 pub(crate) fn op_scope(op: &str) -> ErrorScope {
-    if op == "daos_init" || op == "dfs_init" {
+    if op == "daos_init"
+        || op == "dfs_init"
+        || op.starts_with("daos_eq_")
+        || op.starts_with("daos_event_")
+    {
         ErrorScope::Runtime
     } else if op == "daos_obj_generate_oid"
         || op.starts_with("daos_cont_")
@@ -910,6 +915,21 @@ mod tests {
         "daos_pool_connect2",
         "daos_server",
     ];
+
+    #[test]
+    fn queue_functions_have_the_runtime_scope() {
+        for op in [
+            "daos_eq_create",
+            "daos_eq_destroy",
+            "daos_eq_poll",
+            "daos_eq_query",
+            "daos_event_init",
+            "daos_event_fini",
+            "daos_event_test",
+        ] {
+            assert_eq!(op_scope(op), ErrorScope::Runtime, "{op}");
+        }
+    }
 
     #[test]
     fn op_scope_table() {

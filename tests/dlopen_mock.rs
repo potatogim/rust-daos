@@ -688,7 +688,11 @@ fn plain_names_variant() {
 /// loads and serves every call that does not need them.
 fn optional_functions_are_resolved_one_by_one() {
     let r = init_mock(MockVariant::FewerOptional);
-    assert!(r.library.missing_symbols.is_empty(), "{:?}", r.library);
+    assert!(
+        r.library.missing_symbols == ["daos_eq_create"],
+        "{:?}",
+        r.library
+    );
     let dfs = Dfs::connect("pool", "cont").unwrap();
     dfs.write("/d/f", b"bytes").unwrap();
     assert_eq!(dfs.read("/d/f").unwrap(), b"bytes");

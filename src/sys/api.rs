@@ -38,10 +38,10 @@ use std::ffi::{c_char, c_int, c_uint, c_void};
 
 use super::{
     d_rank_t, d_sg_list_t, daos_anchor_t, daos_array_iod_t, daos_array_stbuf_t, daos_cont_info_t,
-    daos_epoch_range_t, daos_epoch_t, daos_handle_t, daos_iod_t, daos_key_desc_t, daos_key_t,
-    daos_obj_id_t, daos_oclass_hints_t, daos_otype_t, daos_pool_cont_info, daos_pool_info_t,
-    daos_prop_t, daos_recx_t, daos_target_info_t, dfs_attr_t, dfs_filler_cb_t, dfs_obj_info_t,
-    dfs_obj_t, dfs_t, dirent, mode_t, stat_t, uuid_t,
+    daos_epoch_range_t, daos_epoch_t, daos_eq_query_t, daos_event_t, daos_handle_t, daos_iod_t,
+    daos_key_desc_t, daos_key_t, daos_obj_id_t, daos_oclass_hints_t, daos_otype_t,
+    daos_pool_cont_info, daos_pool_info_t, daos_prop_t, daos_recx_t, daos_target_info_t,
+    dfs_attr_t, dfs_filler_cb_t, dfs_obj_info_t, dfs_obj_t, dfs_t, dirent, mode_t, stat_t, uuid_t,
 };
 
 /// Symbol groups of the dlopen backend.
@@ -61,10 +61,12 @@ pub(crate) enum Group {
     Array = 5,
     /// Transactions (`daos_tx_*`).
     Tx = 6,
+    /// Event queues and events (`daos_eq_*`, `daos_event_*`).
+    Eq = 7,
 }
 
 /// Number of `Group` values.
-pub(crate) const GROUPS: usize = 7;
+pub(crate) const GROUPS: usize = 8;
 
 impl Group {
     /// Human-readable name for errors.
@@ -77,6 +79,7 @@ impl Group {
             Group::Kv => "key-value",
             Group::Array => "array",
             Group::Tx => "transaction",
+            Group::Eq => "event queue",
         }
     }
 }
@@ -709,6 +712,26 @@ raw_api! {
         daos_tx_restart(th: daos_handle_t, ev: *mut c_void) -> c_int;
         daos_tx_hdl2epoch(th: daos_handle_t, epoch: *mut daos_epoch_t) -> c_int;
     }
+    Eq {
+        daos_eq_create(eqh: *mut daos_handle_t) -> c_int;
+        daos_eq_destroy(eqh: daos_handle_t, flags: c_int) -> c_int;
+        daos_eq_poll(
+            eqh: daos_handle_t,
+            wait_running: c_int,
+            timeout: i64,
+            nevents: c_uint,
+            events: *mut *mut daos_event_t,
+        ) -> c_int;
+        daos_eq_query(
+            eqh: daos_handle_t,
+            query: daos_eq_query_t,
+            nevents: c_uint,
+            events: *mut *mut daos_event_t,
+        ) -> c_int;
+        daos_event_init(ev: *mut daos_event_t, eqh: daos_handle_t, parent: *mut daos_event_t) -> c_int;
+        daos_event_fini(ev: *mut daos_event_t) -> c_int;
+        daos_event_test(ev: *mut daos_event_t, timeout: i64, flag: *mut bool) -> c_int;
+    }
     @optional {
         dfs_query(dfs: *mut dfs_t, attr: *mut dfs_attr_t) -> c_int;
         dfs_lookup_rel(
@@ -742,5 +765,38 @@ raw_api! {
         dfs_obj_set_oclass(dfs: *mut dfs_t, obj: *mut dfs_obj_t, flags: c_int, cid: u32) -> c_int;
         dfs_obj_set_chunk_size(dfs: *mut dfs_t, obj: *mut dfs_obj_t, flags: c_int, csize: u64) -> c_int;
         dfs_punch(dfs: *mut dfs_t, obj: *mut dfs_obj_t, offset: u64, len: u64) -> c_int;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_group_names_its_first_function() {
+        let queue_functions = [
+            "daos_eq_create",
+            "daos_eq_destroy",
+            "daos_eq_poll",
+            "daos_eq_query",
+            "daos_event_init",
+            "daos_event_fini",
+            "daos_event_test",
+        ];
+        // Any non-null address resolves a name; nothing is called.
+        let fns = RawFns::resolve(|name| {
+            if queue_functions.contains(&name) {
+                std::ptr::null_mut()
+            } else {
+                std::ptr::NonNull::<c_void>::dangling().as_ptr()
+            }
+        });
+        assert_eq!(fns.missing[Group::Eq as usize], Some("daos_eq_create"));
+        for (i, m) in fns.missing.iter().enumerate() {
+            if i != Group::Eq as usize {
+                assert_eq!(*m, None, "group {i}");
+            }
+        }
+        assert_eq!(Group::Eq.name(), "event queue");
     }
 }

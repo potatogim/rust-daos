@@ -27,6 +27,8 @@ default = []
 # In-memory stand-in backend (daos::mock::MemDfs, alias MemDaos) for tests
 # without DAOS.
 mock = []
+# Event queues and asynchronous file reads and writes (daos::eq); experimental.
+eq = []
 
 [dependencies]
 libc = "0.2"

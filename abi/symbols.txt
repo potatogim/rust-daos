@@ -79,6 +79,13 @@ daos_tx_abort
 daos_tx_close
 daos_tx_restart
 daos_tx_hdl2epoch
+daos_eq_create
+daos_eq_destroy
+daos_eq_poll
+daos_eq_query
+daos_event_init
+daos_event_fini
+daos_event_test
 dfs_query
 dfs_lookup_rel
 dfs_obj2id
