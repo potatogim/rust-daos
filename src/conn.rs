@@ -2035,7 +2035,13 @@ impl RegistryInner {
 
     /// Admission is open now and has not closed since `a` was taken.
     fn admits(&self, a: Admit) -> bool {
-        self.admission_open() && a.epoch == self.admission_epoch
+        self.admits_epoch(a.epoch)
+    }
+
+    /// Admission is open now and has not closed since its epoch was
+    /// `epoch`.
+    pub(crate) fn admits_epoch(&self, epoch: u64) -> bool {
+        self.admission_open() && epoch == self.admission_epoch
     }
 
     fn check_system(&self, sys_key: &str) -> Result<()> {
@@ -2292,15 +2298,42 @@ pub(crate) struct Deferred {
     /// Taken alone, or under the state lock of a `close_all` call; nothing
     /// is taken under it, and no item is dropped while it is held.
     work: Mutex<Vec<Work>>,
+    /// The event queues the registry must find. Taken after the registry
+    /// lock and before the admission mutex of a queue.
+    #[cfg(feature = "eq")]
+    queues: Mutex<QueueLists>,
     gauges: Arc<Gauges>,
+}
+
+/// The event queues of a registry.
+#[cfg(feature = "eq")]
+#[derive(Default)]
+pub(crate) struct QueueLists {
+    /// `close_all` and `shutdown` calls that run: the value of
+    /// `closing_all`, written with the registry lock held as well.
+    pub(crate) calls: usize,
+    /// Every queue whose creation succeeded; pruned at every push.
+    pub(crate) live: Vec<Weak<crate::eq::EqInner>>,
+    /// Queues without a handle whose destroy is still to come.
+    pub(crate) held: Vec<Arc<crate::eq::EqInner>>,
+    /// Queues closed by a failed creation.
+    pub(crate) orphans: Vec<Arc<crate::eq::EqInner>>,
 }
 
 impl Deferred {
     fn new(gauges: Arc<Gauges>) -> Deferred {
         Deferred {
             work: Mutex::new(Vec::new()),
+            #[cfg(feature = "eq")]
+            queues: Mutex::default(),
             gauges,
         }
+    }
+
+    /// The queue lists.
+    #[cfg(feature = "eq")]
+    pub(crate) fn queues(&self) -> MutexGuard<'_, QueueLists> {
+        self.queues.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn work(&self) -> MutexGuard<'_, Vec<Work>> {
@@ -2324,10 +2357,100 @@ impl Deferred {
         Gauges::down(&self.gauges.deferred_pending);
     }
 
-    /// The cleanup job: run listed items until the list is empty.
-    fn run_all(&self) {
+    /// The cleanup job: run listed items until the list is empty; then
+    /// start the destroy of every queue that can be destroyed now, and run
+    /// the orphan step.
+    fn cleanup(&self) {
         while let Some(item) = self.take_work() {
             self.run(item);
+        }
+        #[cfg(feature = "eq")]
+        {
+            self.destroy_queues();
+            self.orphan_step();
+        }
+    }
+
+    /// Destroy every queue on `held` or reached through `live` whose
+    /// destroy can start now.
+    #[cfg(feature = "eq")]
+    fn destroy_queues(&self) {
+        let queues: Vec<Arc<crate::eq::EqInner>> = {
+            let lists = self.queues();
+            lists
+                .held
+                .iter()
+                .cloned()
+                .chain(lists.live.iter().filter_map(Weak::upgrade))
+                .collect()
+        };
+        for q in &queues {
+            if q.start_destroy() {
+                q.destroy_now();
+                self.unhold(q);
+            }
+        }
+        // The references go with no lock held.
+        drop(queues);
+    }
+
+    /// Take a destroyed queue off `held` and `orphans`.
+    #[cfg(feature = "eq")]
+    fn unhold(&self, q: &Arc<crate::eq::EqInner>) {
+        let taken: Vec<Arc<crate::eq::EqInner>> = {
+            let mut lists = self.queues();
+            let mut taken = Vec::new();
+            let lists = &mut *lists;
+            for list in [&mut lists.held, &mut lists.orphans] {
+                let mut i = 0;
+                while i < list.len() {
+                    if Arc::ptr_eq(&list[i], q) {
+                        taken.push(list.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            taken
+        };
+        drop(taken);
+    }
+
+    /// The orphan step: destroy the queues of failed creations, one at a
+    /// time, while no `close_all` or `shutdown` runs. Each destroy starts
+    /// after its own look at the number of running calls, under the lock of
+    /// the lists.
+    #[cfg(feature = "eq")]
+    pub(crate) fn orphan_step(&self) {
+        let mut looked: Vec<*const crate::eq::EqInner> = Vec::new();
+        loop {
+            let next = {
+                let lists = self.queues();
+                if lists.calls > 0 {
+                    return;
+                }
+                let mut next = None;
+                for q in &lists.orphans {
+                    let p = Arc::as_ptr(q);
+                    if looked.contains(&p) {
+                        continue;
+                    }
+                    looked.push(p);
+                    let mut s = q.lock();
+                    if s.destroy_ready() {
+                        q.mark_started(&mut s);
+                        next = Some(Arc::clone(q));
+                        break;
+                    }
+                }
+                next
+            };
+            let Some(q) = next else {
+                return;
+            };
+            q.destroy_now();
+            self.unhold(&q);
+            drop(q);
         }
     }
 
@@ -2445,20 +2568,44 @@ impl Registry {
         self.ask(stamp);
     }
 
-    /// Ask the helper for a cleanup job. When the helper refuses (its
-    /// thread cannot start), the listed work stays where it is: the next
-    /// request, or a `close_all` with time left, runs it.
-    pub(crate) fn ask(&self, stamp: Stamp) {
+    /// Ask the helper for a cleanup job; false when it refused. When the
+    /// helper refuses (its thread cannot start), the listed work stays where
+    /// it is: the next request, or a `close_all` with time left, runs it.
+    pub(crate) fn ask(&self, stamp: Stamp) -> bool {
+        let Some(helper) = self.helper(stamp) else {
+            return false;
+        };
+        let deferred = Arc::clone(&self.deferred);
+        helper.submit(Box::new(move || deferred.cleanup())).is_ok()
+    }
+
+    /// Ask the helper for the orphan job, unless a `close_all` or
+    /// `shutdown` runs or no queue of a failed creation is listed. A
+    /// refusal changes nothing: the list itself is the pending request.
+    #[cfg(feature = "eq")]
+    pub(crate) fn ask_orphans(&self, stamp: Stamp) {
+        {
+            let lists = self.deferred.queues();
+            if lists.calls > 0 || lists.orphans.is_empty() {
+                return;
+            }
+        }
         let Some(helper) = self.helper(stamp) else {
             return;
         };
         let deferred = Arc::clone(&self.deferred);
-        let _ = helper.submit(Box::new(move || deferred.run_all()));
+        let _ = helper.submit(Box::new(move || deferred.orphan_step()));
     }
 
     /// The helper, if one was made; never makes one and never waits.
     pub(crate) fn helper_if_made(&self) -> Option<&Helper> {
         self.helper.get()
+    }
+
+    /// Whether the registry lock is free now (a `try_lock` succeeds).
+    #[cfg(all(test, feature = "mock", feature = "eq"))]
+    pub(crate) fn lock_is_free(&self) -> bool {
+        self.inner.try_lock().is_ok()
     }
 
     /// The helper, if one was made.

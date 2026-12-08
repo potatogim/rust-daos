@@ -684,6 +684,28 @@ fn plain_names_variant() {
     assert!(info.plain_names.contains(&"daos_pool_connect"), "{info:?}");
 }
 
+/// The event queue functions are resolved at first use: a library without
+/// them loads and serves DFS calls, and a queue reports the first missing
+/// function with the library the loader found `daos_init` through.
+#[cfg(feature = "eq")]
+fn queue_functions_are_optional_at_load() {
+    init_mock(MockVariant::Full);
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    dfs.write("/q", b"bytes").unwrap();
+    assert_eq!(dfs.read("/q").unwrap(), b"bytes");
+    match daos::eq::Eq::new(&daos::eq::EqOptions::new()) {
+        Err(Error::MissingSymbol { name, library, .. }) => {
+            assert_eq!(name, "daos_eq_create");
+            assert_eq!(
+                std::path::Path::new(&library),
+                mock_lib(MockVariant::Full).as_path()
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    dfs.write("/q", b"again").unwrap();
+}
+
 /// A library without some of the functions that are resolved one by one
 /// loads and serves every call that does not need them.
 fn optional_functions_are_resolved_one_by_one() {
@@ -3232,6 +3254,11 @@ fn main() {
         ),
     ];
     let mut cases = Vec::from(cases);
+    #[cfg(feature = "eq")]
+    cases.push(case(
+        "queue_functions_are_optional_at_load",
+        queue_functions_are_optional_at_load,
+    ));
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")

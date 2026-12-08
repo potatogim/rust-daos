@@ -317,7 +317,7 @@ const MADV_WIPEONFORK: libc::c_int = 18;
 /// A private page the kernel clears in every child, or `None`.
 fn map_wiped_page() -> Option<Page> {
     #[cfg(test)]
-    if testing::MAP_DISABLED.load(Ordering::SeqCst) {
+    if testing::MAP_DISABLED.load(Ordering::SeqCst) || testing::plain_by_env() {
         return None;
     }
     #[cfg(target_os = "linux")]
@@ -400,8 +400,14 @@ pub(crate) fn pid() -> u32 {
 
 fn raw_pid() -> libc::c_long {
     #[cfg(test)]
-    if let Some(v) = testing::injected_raw_pid() {
-        return v;
+    {
+        if let Some(v) = testing::injected_raw_pid() {
+            return v;
+        }
+        if testing::plain_by_env() {
+            // SAFETY: getpid has no preconditions.
+            return libc::c_long::from(unsafe { libc::getpid() });
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -753,6 +759,15 @@ pub(crate) mod testing {
         if let Some(mut f) = f {
             f();
         }
+    }
+
+    /// The plain process-id mode was asked for with
+    /// `RUST_DAOS_TEST_PLAIN_PID=1`: no page is mapped, and the process id
+    /// is read with `getpid`. Read once.
+    pub(crate) fn plain_by_env() -> bool {
+        static PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *PLAIN
+            .get_or_init(|| std::env::var_os("RUST_DAOS_TEST_PLAIN_PID").is_some_and(|v| v == "1"))
     }
 
     /// Replace `install_handler` with `f` (`None`: the real one).

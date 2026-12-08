@@ -198,6 +198,7 @@ impl Error {
             Error::Closed | Error::ShuttingDown => ErrorClass::Closed,
             Error::Busy { .. } => ErrorClass::Busy,
             Error::NotInitialized => ErrorClass::NotInitialized,
+            Error::TimedOut { .. } => ErrorClass::TimedOut,
         }
     }
 
@@ -258,9 +259,10 @@ impl Error {
     /// `dfs_mount` is `Mount`.
     pub fn scope(&self) -> ErrorScope {
         match self {
-            Error::Daos { op, .. } | Error::Dfs { op, .. } | Error::BufferTooSmall { op, .. } => {
-                op_scope(op)
-            }
+            Error::Daos { op, .. }
+            | Error::Dfs { op, .. }
+            | Error::BufferTooSmall { op, .. }
+            | Error::TimedOut { op } => op_scope(op),
             Error::ShortRead { .. } => ErrorScope::Entry,
             Error::LibraryNotFound { .. }
             | Error::MissingSymbol { .. }
@@ -843,6 +845,9 @@ mod tests {
         ("daos_cont_list_snap", ErrorScope::Container),
         ("daos_cont_open", ErrorScope::Container),
         ("daos_cont_query", ErrorScope::Container),
+        ("daos_eq_create", ErrorScope::Runtime),
+        ("daos_eq_destroy", ErrorScope::Runtime),
+        ("daos_eq_poll", ErrorScope::Runtime),
         ("daos_init", ErrorScope::Runtime),
         ("daos_kv_close", ErrorScope::Object),
         ("daos_kv_destroy", ErrorScope::Object),
@@ -1042,6 +1047,16 @@ mod tests {
         assert_eq!(dfs(libc::ENOENT).scope(), Local, "operation \"x\"");
         assert_eq!(Error::dfs("dfs_open", 2, "/").scope(), Entry);
         assert_eq!(Error::daos("daos_tx_commit", -2025).scope(), Transaction);
+    }
+
+    #[test]
+    fn queue_errors_classes_and_scopes() {
+        use crate::error::tests::local_variant;
+        let class = |name: &str| local_variant(name).unwrap().class();
+        let scope = |name: &str| local_variant(name).unwrap().scope();
+        assert_eq!(class("TimedOut"), ErrorClass::TimedOut);
+        // TimedOut takes the scope of its operation.
+        assert_eq!(scope("TimedOut"), ErrorScope::Runtime);
     }
 
     #[test]

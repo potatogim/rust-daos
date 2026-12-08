@@ -1,0 +1,571 @@
+// Copyright (c) 2026 Jihyeon Gim
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! [`Eq`](struct@Eq): one native event queue, its creation, close and destroy.
+//!
+//! A queue is closed (it takes no submit again) by [`Eq::close`] after its
+//! drain, by the drop of its last handle, or by a creation that failed
+//! after the native queue existed. Its destroy is a second step, always on
+//! the helper thread of the backend: one private function moves the
+//! destroy state from "not started" to "started" when the whole destroy
+//! condition holds, and the helper then calls `daos_eq_destroy` once,
+//! never with the force flag.
+
+use std::fmt;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
+
+use super::options::{EqOptions, Reaper};
+use crate::conn::require;
+use crate::error::{Error, Result, HELPER_THREAD};
+use crate::fork::Stamp;
+use crate::gate::Deadline;
+use crate::stats::Gauges;
+use crate::sys::api::{Group, Raw};
+use crate::sys::daos_handle_t;
+
+/// `what` of the [`Error::Unsupported`] for a reaper thread that could not
+/// be started.
+const QUEUE_THREAD: &str = "the event queue thread";
+
+/// Whether a queue takes submits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Life {
+    /// Submits are taken.
+    Open,
+    /// Closes wait for the work in flight to end (their number); submits
+    /// get `Closed`.
+    Draining(usize),
+    /// No submit is taken again.
+    Closed,
+}
+
+/// Where the destroy of a queue stands.
+#[derive(Debug, Clone)]
+pub(crate) enum Destroy {
+    NotStarted,
+    /// `daos_eq_destroy` was called and has not returned.
+    Started,
+    /// Its result.
+    Done(Result<()>),
+}
+
+/// The state under the admission mutex of a queue.
+pub(crate) struct QueueState {
+    pub(crate) life: Life,
+    /// Admitted work that is not yet, or no longer, in flight; it holds the
+    /// queue open like work in flight.
+    pub(crate) reservations: usize,
+    /// The reaper thread runs (thread mode).
+    pub(crate) reaper_running: bool,
+    pub(crate) destroy: Destroy,
+    /// Raised every time a request to the helper for this queue was
+    /// refused.
+    pub(crate) ask_refused: u64,
+    /// Set once, by a creation that failed after the native queue existed:
+    /// only the orphan step destroys such a queue.
+    pub(crate) orphan: bool,
+}
+
+impl QueueState {
+    /// Nothing of the queue is admitted or in flight.
+    pub(crate) fn idle(&self) -> bool {
+        self.reservations == 0
+    }
+
+    /// The destroy condition: closed for good, nothing admitted or in
+    /// flight, no reaper, and no destroy started.
+    pub(crate) fn destroy_ready(&self) -> bool {
+        self.life == Life::Closed
+            && self.idle()
+            && !self.reaper_running
+            && matches!(self.destroy, Destroy::NotStarted)
+    }
+}
+
+/// One native event queue, shared by its handles, its reaper thread and,
+/// while its destroy is still to come without a handle, the registry.
+pub(crate) struct EqInner {
+    pub(crate) backend: Arc<dyn Raw>,
+    eqh: daos_handle_t,
+    pub(crate) options: EqOptions,
+    pub(crate) stamp: Stamp,
+    /// Live `Eq` values.
+    handles: AtomicUsize,
+    /// The queue takes no submit again.
+    closed: AtomicBool,
+    /// Operations in flight, for the accessor.
+    in_flight: AtomicUsize,
+    /// Operations whose `Op` was dropped before they completed.
+    abandoned: AtomicUsize,
+    state: Mutex<QueueState>,
+    pub(crate) cv: Condvar,
+}
+
+impl EqInner {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn gauges(&self) -> &Gauges {
+        &self.backend.registry().gauges
+    }
+
+    /// Close for good under the admission mutex `s`.
+    pub(crate) fn close_now(&self, s: &mut QueueState) {
+        s.life = Life::Closed;
+        self.closed.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+
+    /// Mark a queue whose creation failed: closed and orphan.
+    pub(crate) fn mark_orphan(&self) {
+        let mut s = self.lock();
+        s.orphan = true;
+        self.close_now(&mut s);
+    }
+
+    /// Ask for the destroy of this queue, whose destroy condition held
+    /// under its mutex: the cleanup job, or for an orphan the orphan job.
+    /// A refused cleanup request is noted under the mutex, so a close that
+    /// waits learns of it whoever asked.
+    pub(crate) fn ask_destroy(&self) {
+        let registry = self.backend.registry();
+        if self.lock().orphan {
+            registry.ask_orphans(self.stamp);
+            return;
+        }
+        if !registry.ask(self.stamp) {
+            self.lock().ask_refused += 1;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Move the destroy to `Started` when the whole condition holds and the
+    /// queue is not an orphan. True: the caller (the helper thread) calls
+    /// [`EqInner::destroy_now`] once.
+    pub(crate) fn start_destroy(&self) -> bool {
+        let mut s = self.lock();
+        if s.orphan || !s.destroy_ready() {
+            return false;
+        }
+        self.mark_started(&mut s);
+        true
+    }
+
+    /// `Started` under the admission mutex `s`, whose destroy condition
+    /// holds.
+    pub(crate) fn mark_started(&self, s: &mut QueueState) {
+        s.destroy = Destroy::Started;
+        Gauges::up(&self.gauges().queue_destroys_pending);
+    }
+
+    /// The native destroy of a queue marked `Started`, its counts and its
+    /// result. On the helper thread, with no lock held.
+    pub(crate) fn destroy_now(&self) {
+        #[cfg(all(test, feature = "mock"))]
+        self.backend.registry().hook("QueueDestroyCall", &());
+        // SAFETY: the handle came from daos_eq_create; the destroy condition
+        // held when it was marked started, so no event of the queue is
+        // initialised, and it is destroyed at most once (only the one
+        // thread that set Started gets here).
+        let rc = unsafe { self.backend.daos_eq_destroy(self.eqh, 0) };
+        let g = self.gauges();
+        let result = if rc == 0 {
+            Gauges::down(&g.queues_open);
+            Ok(())
+        } else {
+            g.queues_leaked.fetch_add(1, Ordering::SeqCst);
+            Err(Error::daos("daos_eq_destroy", rc))
+        };
+        Gauges::down(&g.queue_destroys_pending);
+        self.lock().destroy = Destroy::Done(result);
+        self.cv.notify_all();
+    }
+
+    /// The last handle was dropped: close for good, list the queue on
+    /// `held` until its destroy is done, and ask for it when it can start.
+    fn last_drop(self: &Arc<Self>) {
+        let registry = self.backend.registry();
+        let ready = {
+            let mut lists = registry.deferred.queues();
+            let mut s = self.lock();
+            self.close_now(&mut s);
+            if !matches!(s.destroy, Destroy::Done(_)) {
+                lists.held.push(Arc::clone(self));
+            }
+            s.destroy_ready()
+        };
+        if ready {
+            self.ask_destroy();
+        }
+    }
+
+    /// The reaper thread leaves: clear its flag and ask for the destroy
+    /// when the condition holds now.
+    pub(crate) fn reaper_left(&self) {
+        let ready = {
+            let mut s = self.lock();
+            s.reaper_running = false;
+            self.cv.notify_all();
+            s.destroy_ready()
+        };
+        if ready {
+            self.ask_destroy();
+        }
+        #[cfg(all(test, feature = "mock"))]
+        self.backend.registry().hook("ReaperLeft", &());
+    }
+}
+
+/// Counts down the registry's creations in progress on every path where
+/// the registration did not do it.
+struct Creating<'a> {
+    registry: &'a crate::conn::Registry,
+    done: bool,
+}
+
+impl Drop for Creating<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        self.registry.lock().creating -= 1;
+        self.registry.changed.notify_all();
+    }
+}
+
+/// Make a queue on `backend` in the process of `stamp`.
+pub(crate) fn create(backend: Arc<dyn Raw>, stamp: Stamp, options: &EqOptions) -> Result<Eq> {
+    options.check()?;
+    require(backend.as_ref(), Group::Eq)?;
+    let registry = backend.registry();
+    // Decided and reserved under one guard of the registry lock.
+    let epoch = {
+        let mut inner = registry.lock();
+        if !inner.admission_open() {
+            return Err(Error::ShuttingDown);
+        }
+        #[cfg(all(test, feature = "mock"))]
+        registry.hook("QueueAdmitted", &());
+        inner.creating += 1;
+        inner.admission_epoch
+    };
+    let mut creating = Creating {
+        registry,
+        done: false,
+    };
+    let mut eqh = daos_handle_t::default();
+    // SAFETY: out-pointer to a local; the handle is used only on success.
+    let rc = unsafe { backend.daos_eq_create(&mut eqh) };
+    if rc != 0 {
+        return Err(Error::daos("daos_eq_create", rc));
+    }
+    let thread = options.reaper == Reaper::Thread;
+    let inner = Arc::new(EqInner {
+        backend: Arc::clone(&backend),
+        eqh,
+        options: options.clone(),
+        stamp,
+        handles: AtomicUsize::new(1),
+        closed: AtomicBool::new(false),
+        in_flight: AtomicUsize::new(0),
+        abandoned: AtomicUsize::new(0),
+        state: Mutex::new(QueueState {
+            life: Life::Open,
+            reservations: 0,
+            reaper_running: thread,
+            destroy: Destroy::NotStarted,
+            ask_refused: 0,
+            orphan: false,
+        }),
+        cv: Condvar::new(),
+    });
+    let started = !thread || super::reap::start(&inner);
+    if !started {
+        inner.lock().reaper_running = false;
+    }
+    // `ask`: no `close_all` runs, so none will ask for the orphan job when
+    // it leaves. Decided under the registry lock, where `calls` changes.
+    let (failure, ask) = {
+        let mut reg = registry.lock();
+        let failure = if !reg.admits_epoch(epoch) {
+            Some(Error::ShuttingDown)
+        } else if !started {
+            Some(Error::Unsupported { what: QUEUE_THREAD })
+        } else {
+            None
+        };
+        let ask = {
+            let mut lists = registry.deferred.queues();
+            match failure {
+                None => {
+                    lists.live.retain(|w| w.strong_count() > 0);
+                    lists.live.push(Arc::downgrade(&inner));
+                    false
+                }
+                Some(_) => {
+                    inner.mark_orphan();
+                    lists.orphans.push(Arc::clone(&inner));
+                    lists.calls == 0
+                }
+            }
+        };
+        Gauges::up(&registry.gauges.queues_open);
+        #[cfg(all(test, feature = "mock"))]
+        registry.hook("QueueCountDown", &());
+        reg.creating -= 1;
+        creating.done = true;
+        (failure, ask)
+    };
+    registry.changed.notify_all();
+    match failure {
+        None => Ok(Eq {
+            inner: ManuallyDrop::new(inner),
+            stamp,
+        }),
+        Some(e) => {
+            if ask {
+                registry.ask_orphans(stamp);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// An event queue of DAOS (`daos_eq_create`) and the operations submitted
+/// to it.
+///
+/// Clones share the queue. The queue is closed by [`Eq::close`] or when its
+/// last clone is dropped; its native destroy runs on the helper thread of
+/// the backend (see [`close_all`](crate::close_all)).
+///
+/// In a fork child every method that can fail returns [`Error::Forked`],
+/// and clones and drops touch nothing.
+pub struct Eq {
+    /// Not dropped in a fork child.
+    inner: ManuallyDrop<Arc<EqInner>>,
+    stamp: Stamp,
+}
+
+impl Eq {
+    /// A queue of the loaded library.
+    ///
+    /// The options are checked first ([`Error::InvalidArgument`]). A library
+    /// without the event queue functions returns [`Error::MissingSymbol`].
+    /// While [`close_all`](crate::close_all) runs and after
+    /// [`shutdown`](crate::shutdown) the result is
+    /// [`Error::ShuttingDown`]; a creation that was in progress when such a
+    /// call began is refused when it ends, and its native queue is destroyed
+    /// once the call has left. In thread mode a reaper thread that cannot be
+    /// started is [`Error::Unsupported`].
+    ///
+    /// The use with a loaded DAOS library is not supported yet in this
+    /// version.
+    pub fn new(options: &EqOptions) -> Result<Eq> {
+        let rt = crate::runtime::runtime()?;
+        create(rt.backend.clone(), rt.stamp, options)
+    }
+
+    /// A queue of an in-memory backend (feature `mock`). Needs no
+    /// [`init`](crate::init).
+    #[cfg(feature = "mock")]
+    pub fn new_mock(backend: Arc<crate::mock::MemDfs>, options: &EqOptions) -> Result<Eq> {
+        backend.stamp().check_cold()?;
+        // Before anything of the backend is set up.
+        options.check()?;
+        backend.ensure_init()?;
+        let stamp = backend.stamp();
+        let raw: Arc<dyn Raw> = backend;
+        create(raw, stamp, options)
+    }
+
+    /// Reap completed operations on this thread ([`Reaper::Caller`] only),
+    /// waiting at most `wait` for the first one; returns how many were
+    /// reaped. With nothing in flight it returns `Ok(0)` at once.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] in thread mode, [`Error::Forked`] in a
+    /// fork child.
+    pub fn poll(&self, wait: Duration) -> Result<usize> {
+        self.stamp.check_cold()?;
+        if self.inner.options.reaper == Reaper::Thread {
+            return Err(Error::InvalidArgument("Eq::poll needs Reaper::Caller"));
+        }
+        let _ = wait;
+        Ok(0)
+    }
+
+    /// Close the queue and destroy it, waiting at most `timeout`.
+    ///
+    /// First the queue stops taking submits and waits for the work in
+    /// flight. When work is still in flight at the deadline, the queue takes
+    /// submits again (unless another close or the drop of the last handle
+    /// closed it for good meanwhile) and the result is [`Error::Busy`] with
+    /// the number in `async_in_flight`. Otherwise the queue is closed for
+    /// good, and the close asks the helper thread for the native destroy and
+    /// waits for it:
+    ///
+    /// - `Ok(())`: the queue is destroyed;
+    /// - [`Error::Daos`] with `op` `"daos_eq_destroy"`: the destroy failed;
+    ///   it is not tried again, and the native queue is counted in
+    ///   [`Stats::queues_leaked`](crate::Stats::queues_leaked);
+    /// - [`Error::Unsupported`] with `what` "the helper thread": a request
+    ///   for the helper thread was refused while this close waited; the next
+    ///   close asks again;
+    /// - [`Error::TimedOut`]: the destroy had not ended at the deadline; it
+    ///   is counted in
+    ///   [`Stats::queue_destroys_pending`](crate::Stats::queue_destroys_pending)
+    ///   and a later close returns its outcome.
+    ///
+    /// A close of a queue that is closed for good waits for the destroy
+    /// again and returns its outcome; it makes no second native call. Any
+    /// clone may close the queue.
+    pub fn close(&self, timeout: Duration) -> Result<()> {
+        self.stamp.check_cold()?;
+        let q = &**self.inner;
+        let deadline = Deadline::after(timeout);
+        let mut s = q.lock();
+        // Drain.
+        if let Life::Open | Life::Draining(_) = s.life {
+            s.life = match s.life {
+                Life::Draining(n) => Life::Draining(n + 1),
+                _ => Life::Draining(1),
+            };
+            s = deadline.wait(&q.cv, s, |s| s.life == Life::Closed || s.idle());
+            if s.life != Life::Closed {
+                if !s.idle() {
+                    let left = s.reservations;
+                    s.life = match s.life {
+                        Life::Draining(n) if n > 1 => Life::Draining(n - 1),
+                        _ => Life::Open,
+                    };
+                    q.cv.notify_all();
+                    return Err(Error::Busy {
+                        in_flight: 0,
+                        transactions: 0,
+                        open_connections: 0,
+                        async_in_flight: left,
+                    });
+                }
+                q.close_now(&mut s);
+            }
+        }
+        // Destroy.
+        let refused = s.ask_refused;
+        if s.destroy_ready() {
+            drop(s);
+            q.ask_destroy();
+            s = q.lock();
+        }
+        s = deadline.wait(&q.cv, s, |s| {
+            matches!(s.destroy, Destroy::Done(_)) || s.ask_refused != refused
+        });
+        match &s.destroy {
+            Destroy::Done(r) => r.clone(),
+            _ if s.ask_refused != refused => Err(Error::Unsupported {
+                what: HELPER_THREAD,
+            }),
+            _ => Err(Error::TimedOut {
+                op: "daos_eq_destroy",
+            }),
+        }
+    }
+
+    /// The queue takes no submit again.
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::SeqCst)
+    }
+
+    /// Operations of this queue in flight: submitted and not yet reaped.
+    pub fn in_flight(&self) -> usize {
+        self.inner.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Operations in flight whose `Op` was dropped or abandoned.
+    pub fn abandoned(&self) -> usize {
+        self.inner.abandoned.load(Ordering::SeqCst)
+    }
+
+    /// The queue.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn inner(&self) -> &Arc<EqInner> {
+        &self.inner
+    }
+}
+
+#[cfg(all(test, feature = "mock"))]
+impl EqInner {
+    /// Where the queue stands.
+    pub(crate) fn life(&self) -> Life {
+        self.lock().life
+    }
+
+    /// Whether the destroy has not started.
+    pub(crate) fn destroy_not_started(&self) -> bool {
+        matches!(self.lock().destroy, Destroy::NotStarted)
+    }
+
+    /// Whether the queue is an orphan.
+    pub(crate) fn is_orphan(&self) -> bool {
+        self.lock().orphan
+    }
+
+    /// Admit work that stands in for an operation.
+    pub(crate) fn reserve(&self) {
+        self.lock().reservations += 1;
+    }
+
+    /// Give such work back.
+    pub(crate) fn unreserve(&self) {
+        self.lock().reservations -= 1;
+        self.cv.notify_all();
+    }
+}
+
+impl Clone for Eq {
+    fn clone(&self) -> Eq {
+        if self.stamp.is_foreign() {
+            let p = Arc::as_ptr(&self.inner);
+            // SAFETY: `p` comes from a live `Arc` (this value holds it). The
+            // count is not raised, and the copy is never dropped: in a fork
+            // child the drop of an `Eq` returns before it touches `inner`.
+            let copy = unsafe { Arc::from_raw(p) };
+            return Eq {
+                inner: ManuallyDrop::new(copy),
+                stamp: self.stamp,
+            };
+        }
+        self.inner.handles.fetch_add(1, Ordering::SeqCst);
+        Eq {
+            inner: ManuallyDrop::new(Arc::clone(&self.inner)),
+            stamp: self.stamp,
+        }
+    }
+}
+
+impl Drop for Eq {
+    fn drop(&mut self) {
+        if self.stamp.is_foreign() {
+            return; // fork child: no lock, no reference count
+        }
+        if self.inner.handles.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.inner.last_drop();
+        }
+        // SAFETY: dropped once, here, in the process that made it.
+        unsafe { ManuallyDrop::drop(&mut self.inner) };
+    }
+}
+
+impl fmt::Debug for Eq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Eq")
+            .field("reaper", &self.inner.options.reaper)
+            .field("closed", &self.is_closed())
+            .field("in_flight", &self.in_flight())
+            .finish()
+    }
+}

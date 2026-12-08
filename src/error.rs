@@ -313,6 +313,16 @@ pub enum Error {
         /// The value of this request.
         requested: String,
     },
+    /// The deadline of a wait passed before the native call `op` that the
+    /// wait was for had returned. Unlike [`Error::Busy`] the state has
+    /// changed: the call runs on and its outcome is kept; a later call of the
+    /// same method returns it. Returned by `Eq::close` (feature `eq`) with
+    /// `op` `"daos_eq_destroy"`.
+    #[non_exhaustive]
+    TimedOut {
+        /// The native call that had not returned.
+        op: &'static str,
+    },
 }
 
 /// `what` of the [`Error::Unsupported`] that reports a helper thread that
@@ -404,6 +414,7 @@ impl Error {
             | Error::NotInitialized
             | Error::AlreadyInitialized
             | Error::Conflict { .. } => io::ErrorKind::Other,
+            Error::TimedOut { .. } => io::ErrorKind::TimedOut,
         }
     }
 
@@ -649,6 +660,11 @@ impl fmt::Display for Error {
                 f,
                 "{what} conflict: this process already uses {existing:?}, request asks for \
                  {requested:?} (one DAOS system and one client library per process)"
+            ),
+            Error::TimedOut { op } => write!(
+                f,
+                "{op} had not returned at the deadline; it goes on and a later call returns its \
+                 outcome"
             ),
         }
     }
@@ -907,7 +923,8 @@ pub(crate) mod tests {
     const ADDED_AFTER_0_1: &[(i32, &str)] = &[];
 
     /// Variants added after 0.1.0, with their expected bits written by hand.
-    const VARIANTS_ADDED_AFTER_0_1: &[(&str, &str)] = &[("ShuttingDown", "000000")];
+    const VARIANTS_ADDED_AFTER_0_1: &[(&str, &str)] =
+        &[("ShuttingDown", "000000"), ("TimedOut", "000000")];
 
     /// One subject of the predicate fixture.
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -996,6 +1013,9 @@ pub(crate) mod tests {
             what: "system",
             existing: "a".into(),
             requested: "b".into(),
+        };
+        TimedOut: Error::TimedOut { .. } => Error::TimedOut {
+            op: "daos_eq_destroy",
         };
     }
 

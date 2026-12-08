@@ -73,6 +73,13 @@ pub struct Remaining {
     pub containers: usize,
     /// Pool handles still open, closing or kept open for good.
     pub pools: usize,
+    /// Native event queues the crate tracks that are not destroyed, read
+    /// once when the report is made (the counter
+    /// [`Stats::queues_open`](crate::Stats::queues_open)): open queues,
+    /// queues with work in flight, queues whose destroy is still to come or
+    /// failed, and queues of a failed creation that are not cleaned up yet.
+    /// A call neither closes nor destroys a queue. 0 without feature `eq`.
+    pub queues: usize,
 }
 
 /// Close every pool and container handle of the loaded library that can be
@@ -215,17 +222,31 @@ struct Start {
     unmounted: u64,
 }
 
-/// Gives this call's own admission count back, on every path.
-struct GiveBack<'a>(&'a Registry);
+/// Gives this call's own admission count back, on every path. The last
+/// call to leave asks for the orphan job when queues of failed creations
+/// are listed.
+struct GiveBack<'a>(&'a Registry, Stamp);
 
 impl Drop for GiveBack<'_> {
     fn drop(&mut self) {
         let mut inner = self.0.lock();
         inner.closing_all -= 1;
+        #[cfg(feature = "eq")]
+        let orphans = {
+            let mut lists = self.0.deferred.queues();
+            lists.calls -= 1;
+            lists.calls == 0 && !lists.orphans.is_empty()
+        };
         drop(inner);
         self.0.changed.notify_all();
         #[cfg(all(test, feature = "mock"))]
         self.0.hook("AdmissionReopened", &());
+        #[cfg(feature = "eq")]
+        if orphans {
+            self.0.ask_orphans(self.1);
+        }
+        #[cfg(not(feature = "eq"))]
+        let _ = self.1;
     }
 }
 
@@ -243,13 +264,19 @@ pub(crate) fn close_all_on(
     {
         let mut inner = registry.lock();
         inner.closing_all += 1;
+        // From here until the call leaves no queue of a failed creation is
+        // destroyed.
+        #[cfg(feature = "eq")]
+        {
+            registry.deferred.queues().calls += 1;
+        }
         if terminal {
             inner.shut_down = true;
         }
         inner.admission_epoch += 1;
     }
     registry.changed.notify_all();
-    let _give_back = GiveBack(registry);
+    let _give_back = GiveBack(registry, stamp);
 
     #[cfg(all(test, feature = "mock"))]
     registry.hook("WaitingForCreations", &());
@@ -335,7 +362,14 @@ pub(crate) fn close_all_on(
             None => not_run(&mut items, &mut start_error),
         }
     }
-    report(&starts, &items, pending_creations, start_error, &deadline)
+    report(
+        &starts,
+        &items,
+        pending_creations,
+        start_error,
+        &deadline,
+        registry,
+    )
 }
 
 /// No thread can run the job: every item is marked as not run.
@@ -610,11 +644,13 @@ fn report(
     pending_creations: usize,
     start_error: Option<Error>,
     deadline: &Deadline,
+    registry: &Registry,
 ) -> CloseReport {
     let mut r = CloseReport {
         pending_creations,
         ..CloseReport::default()
     };
+    r.remaining.queues = registry.gauges.queues_open.load(Ordering::SeqCst);
     for s in starts {
         let end = s.native.life.load(Ordering::SeqCst);
         let closed = s.life != life::CLOSED && end == life::CLOSED;

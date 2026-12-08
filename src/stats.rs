@@ -41,6 +41,16 @@ pub struct Stats {
     pub helper_busy: Option<Duration>,
     /// Closes of [`close_all`](crate::close_all) that panicked.
     pub helper_panics: u64,
+    /// Native event queues the crate tracks that are not destroyed: open
+    /// ones, those whose destroy is still to come or failed, and those of a
+    /// failed creation that are not cleaned up yet (feature `eq`; 0
+    /// without it).
+    pub queues_open: usize,
+    /// Event queues whose `daos_eq_destroy` failed, counted once each;
+    /// they stay in `queues_open`.
+    pub queues_leaked: u64,
+    /// Event queues whose `daos_eq_destroy` has started and not returned.
+    pub queue_destroys_pending: usize,
     /// Failed `dfs_release` calls of files whose release was deferred
     /// because the file was still in use when it was closed. Such a
     /// failure is reported to no caller; it is counted here only.
@@ -128,6 +138,9 @@ pub(crate) fn stats_of(registry: &Registry, stamp: Stamp) -> Stats {
         },
         probes: g.probes.load(Ordering::SeqCst),
         probes_gone: g.probes_gone.load(Ordering::SeqCst),
+        queues_open: load(&g.queues_open),
+        queues_leaked: g.queues_leaked.load(Ordering::SeqCst),
+        queue_destroys_pending: load(&g.queue_destroys_pending),
         deferred_release_errors: g.deferred_release_errors.load(Ordering::SeqCst),
         deferred_pending: load(&g.deferred_pending),
         io: IoStats {
@@ -165,6 +178,9 @@ pub(crate) struct Gauges {
     pub(crate) array_write: IoGauge,
     pub(crate) deferred_release_errors: AtomicU64,
     pub(crate) deferred_pending: AtomicUsize,
+    pub(crate) queues_open: AtomicUsize,
+    pub(crate) queues_leaked: AtomicU64,
+    pub(crate) queue_destroys_pending: AtomicUsize,
 }
 
 /// The counters behind one [`IoCounts`].

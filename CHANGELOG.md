@@ -156,6 +156,14 @@ minor-version change and are listed here.
 - `Stats::deferred_release_errors` and `Stats::deferred_pending`: failed
   releases of files whose release was deferred, and deferred work that waits
   for the helper thread.
+- Feature `eq` (experimental): `daos::eq::Eq`, `EqOptions` and `Reaper`, an
+  event queue that is created, closed and destroyed; the native destroy runs
+  on the helper thread. Only with the in-memory backend for now.
+- `Error::TimedOut { op }`: a native call that had not returned at the
+  deadline goes on, and a later call returns its outcome. Class `TimedOut`.
+- `Stats::queues_open`, `Stats::queues_leaked` and
+  `Stats::queue_destroys_pending`, and `Remaining::queues`; they read 0
+  without feature `eq`. In-memory backend: `MemDfs::open_queues`.
 
 ### Changed
 - The crate may start one helper thread ("daos-helper") per backend, at the
@@ -165,6 +173,9 @@ minor-version change and are listed here.
   operation ended; a failure of that release is counted in
   `Stats::deferred_release_errors` only. A `close_all` with time left also
   runs deferred work that has not run yet, after it tried every handle once.
+- `close_all` and `shutdown` refuse new event queues while they run (after
+  `shutdown`: for good) and report the queues that still exist; they do not
+  close or destroy them.
 - The default mount (`Consistency::Auto`) calls `dfs_mount` once more with
   `DFS_BALANCED` when the first call returns `EPERM`, so a container created
   in the balanced mode mounts. A read-write request that libdfs refuses with

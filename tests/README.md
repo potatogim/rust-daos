@@ -198,6 +198,9 @@ need the page print a note and return where it is not available;
 affect the namespace skip. Unit tests that change process-wide state (plain
 mode, a failed pid read) run again alone in a child process of the test
 binary.
+`RUST_DAOS_TEST_PLAIN_PID=1` puts the unit tests in plain mode from the
+start, with the process id read through `getpid`, for runs that can map
+no page and have no raw system call for the process id.
 
 ## Cases that run only with `--ignored`
 

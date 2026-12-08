@@ -641,6 +641,37 @@ transaction from several threads. `Container::snapshot_tx(epoch)` reads a
 snapshot made with `create_snapshot`; named snapshots are not offered (the
 DAOS client returns `DER_NOSYS` for them).
 
+## Asynchronous file I/O (feature `eq`, experimental)
+
+With feature `eq`, `daos::eq::Eq` is a DAOS event queue (`daos_eq_create`).
+This version makes and destroys queues only, and only with the in-memory
+backend: use with a loaded DAOS library is not supported yet.
+
+`Eq::new_mock(backend, &EqOptions::new())` makes a queue. `EqOptions` sets
+who reaps (`Reaper::Thread`, the default: one thread per queue, named
+"daos-eq" unless `thread_name` says otherwise; or `Reaper::Caller`: no
+thread, the program calls `Eq::poll`), the most operations in flight
+(`max_in_flight`, 256), the operations one poll takes (`reap_batch`, 64)
+and the longest wait of one native poll (`poll_slice`, 1 ms). Values out of
+range are `Error::InvalidArgument` before any call. A library without the
+queue functions gives `Error::MissingSymbol`, and DFS keeps working.
+
+Clones share the queue. `Eq::close(timeout)` stops the queue, closes it for
+good and waits for its native destroy, which always runs on the helper
+thread; dropping the last clone does the same without waiting. A destroy
+that has not ended at the deadline is `Error::TimedOut`, and a later
+`close` returns its outcome; a failed destroy is not tried again and is
+counted in `stats().queues_leaked`. `stats().queues_open` counts the native
+queues that are not destroyed, and `stats().queue_destroys_pending` the
+destroys that run.
+
+`close_all` and `shutdown` refuse new queues while they run (after
+`shutdown`: for good), also a creation that began before the call, and
+count the queues that still exist in `remaining.queues`. They neither close
+nor destroy a queue: close every queue with `Eq::close` (or drop it) before
+`shutdown`. In a fork child every queue call that can fail returns
+`Error::Forked`, and clones and drops touch nothing.
+
 ## Initialisation
 
 `daos::init` is `unsafe` because `daos_init` writes the process environment
@@ -757,7 +788,9 @@ not cut short: a close that started goes on after the call returned
 starts, which keeps one busy handle from using the whole timeout; it does
 not help against a native call that hangs. A started close of a container
 includes the disconnect of its pool when it held the pool's last reference.
-`Duration::ZERO` closes nothing and only reports.
+`Duration::ZERO` closes nothing and only reports. With feature `eq`,
+`remaining.queues` counts the event queues that are not destroyed; the
+calls do not touch them.
 
 `daos::stats()` reads counters without a lock: open handles and mounts,
 retirements, probe rounds, and the helper thread (how long its job runs,

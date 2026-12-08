@@ -65,6 +65,8 @@ use crate::sys::{
 };
 
 mod daos;
+#[cfg(feature = "eq")]
+mod events;
 mod objects;
 #[cfg(all(test, feature = "mock"))]
 mod tests;
@@ -550,6 +552,9 @@ pub struct MemDfs {
     /// as one of them is open.
     handles: Mutex<HashMap<u64, usize>>,
     daos: daos::Daos,
+    /// Event queues.
+    #[cfg(feature = "eq")]
+    events: events::Events,
     iterate_stall: AtomicBool,
     iterate_null_name: AtomicBool,
     /// Every call, counted before any lock of the backend is taken.
@@ -672,6 +677,8 @@ impl MemDfs {
             mounts: AtomicUsize::new(0),
             handles: Mutex::new(HashMap::new()),
             daos: daos::Daos::default(),
+            #[cfg(feature = "eq")]
+            events: events::Events::default(),
             iterate_stall: AtomicBool::new(false),
             iterate_null_name: AtomicBool::new(false),
             #[cfg(all(test, feature = "mock"))]
@@ -1250,6 +1257,18 @@ impl MemDfs {
     /// Mounts (`dfs_mount`) not yet unmounted.
     pub fn open_mounts(&self) -> usize {
         self.mounts.load(Ordering::SeqCst)
+    }
+
+    /// Event queues (`daos_eq_create`) not yet destroyed (feature `eq`).
+    #[cfg(feature = "eq")]
+    pub fn open_queues(&self) -> usize {
+        self.events.open()
+    }
+
+    /// The flags of every `daos_eq_destroy`, in order.
+    #[cfg(all(test, feature = "eq"))]
+    pub(crate) fn destroy_flags(&self) -> Vec<u64> {
+        self.events.destroy_flags.lock().unwrap().clone()
     }
 
     /// Pool handles (`daos_pool_connect`) not yet disconnected.
@@ -2737,6 +2756,50 @@ unsafe impl Raw for MemDfs {
                 })) as *mut dfs_t
             };
             0
+        })
+    }
+
+    #[cfg(feature = "eq")]
+    unsafe fn daos_eq_create(&self, eqh: *mut sys::daos_handle_t) -> c_int {
+        self.logged("daos_eq_create", 0, || {
+            if let Some(rc) = self.enter("daos_eq_create") {
+                return rc;
+            }
+            if !self.daos_ready.load(Ordering::SeqCst) {
+                return -events::DER_UNINIT;
+            }
+            let cookie = self.events.create();
+            // SAFETY: the caller passes a writable handle.
+            unsafe { *eqh = sys::daos_handle_t { cookie } };
+            0
+        })
+    }
+
+    #[cfg(feature = "eq")]
+    unsafe fn daos_eq_destroy(&self, eqh: sys::daos_handle_t, flags: c_int) -> c_int {
+        self.logged("daos_eq_destroy", eqh.cookie, || {
+            if let Some(rc) = self.enter("daos_eq_destroy") {
+                return rc;
+            }
+            self.events.destroy(eqh.cookie, flags)
+        })
+    }
+
+    #[cfg(feature = "eq")]
+    unsafe fn daos_eq_poll(
+        &self,
+        eqh: sys::daos_handle_t,
+        wait_running: c_int,
+        timeout: i64,
+        nevents: std::os::raw::c_uint,
+        events: *mut *mut sys::daos_event_t,
+    ) -> c_int {
+        let _ = (wait_running, timeout, nevents, events);
+        self.logged("daos_eq_poll", eqh.cookie, || {
+            if let Some(rc) = self.enter("daos_eq_poll") {
+                return rc;
+            }
+            self.events.poll(eqh.cookie)
         })
     }
 

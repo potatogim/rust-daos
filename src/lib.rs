@@ -153,6 +153,11 @@
 )]
 //! backend, with `Dfs::connect_mock`, `Pool::connect_mock` and
 //! `Container::open_mock`.
+//!
+//! # Event queues
+//!
+//! Feature `eq` adds the module `eq` (experimental): DAOS event queues. In
+//! this version they work with the in-memory backend only.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
@@ -162,6 +167,8 @@ mod classify;
 mod conn;
 pub mod cont;
 mod dfs;
+#[cfg(feature = "eq")]
+pub mod eq;
 mod error;
 mod fork;
 mod gate;
