@@ -188,7 +188,20 @@ fn operation_in_a_child() {
         // SAFETY (all `ptr::read` below): bitwise copies in the child's own
         // memory; the values they were read from are never used or dropped
         // in the child, which ends with _exit.
-        unsafe { std::ptr::read(&op1) }.abandon();
+        // A timeout registers nothing (the admission mutex is held), and
+        // into_op removes nothing.
+        unsafe { std::ptr::read(&op1) }
+            .timeout(Duration::from_secs(10))
+            .into_op()
+            .abandon();
+        let mut t = unsafe { std::ptr::read(&op1) }.timeout(Duration::ZERO);
+        if !matches!(
+            poll_once(&mut t, &Counting::new()),
+            Poll::Ready(Waited::Lost(Error::Forked { .. }))
+        ) {
+            return 8;
+        }
+        drop(t);
         let copy = s.eq.clone();
         let mut op2 = unsafe { std::ptr::read(&op2) };
         if !matches!(

@@ -12,12 +12,13 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::block::{BlockRef, PUBLISHED};
 use super::options::Reaper;
 use super::queue::EqInner;
 use super::stats::Counters;
+use super::timer::Timeout;
 use crate::error::{Error, Result};
 use crate::fork::Stamp;
 use crate::gate::Deadline;
@@ -176,6 +177,15 @@ impl<T, B> Op<T, B> {
         }
     }
 
+    /// An operation whose result was taken.
+    pub(crate) fn spent(stamp: Stamp, id: u64) -> Op<T, B> {
+        Op {
+            stamp,
+            state: ManuallyDrop::new(OpState::Ready(id, None)),
+            _not_sync: PhantomData,
+        }
+    }
+
     pub(crate) fn of_block(stamp: Stamp, block: BlockRef, queue: Arc<EqInner>) -> Op<T, B> {
         Op {
             stamp,
@@ -274,9 +284,74 @@ impl<T, B> Op<T, B> {
         }
     }
 
+    /// Wait for the operation with a deadline `after` from now, fixed by
+    /// this call: the [`Timeout`] resolves to [`Waited::Done`], or to
+    /// [`Waited::Pending`] with this operation once the deadline passed.
+    /// A deadline too far to represent never passes.
+    pub fn timeout(self, after: Duration) -> Timeout<T, B> {
+        Timeout::new(self, after)
+    }
+
     /// Let the operation go: as dropping it.
     pub fn abandon(self) {
         drop(self);
+    }
+
+    pub(crate) fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+
+    /// The block and queue of an operation whose result was not taken.
+    fn live(&self) -> Option<(&BlockRef, &Arc<EqInner>)> {
+        match &*self.state {
+            OpState::Block {
+                block,
+                queue,
+                taken: false,
+            } => Some((block, queue)),
+            _ => None,
+        }
+    }
+
+    /// Register the deadline `at` in the queue's timers, unless the result
+    /// is published.
+    pub(crate) fn register(&self, at: Instant) {
+        if let Some((block, queue)) = self.live() {
+            let mut s = queue.lock();
+            let h = block.header();
+            let mut w = h.wait();
+            if !w.published && w.timer.is_none() {
+                s.timers.insert((at, h.id));
+                w.timer = Some(at);
+            }
+        }
+    }
+
+    /// Remove the deadline from the queue's timers, if it is there.
+    pub(crate) fn unregister(&self) {
+        if let Some((block, queue)) = self.live() {
+            let mut s = queue.lock();
+            let h = block.header();
+            if let Some(at) = h.wait().timer.take() {
+                s.timers.remove(&(at, h.id));
+            }
+        }
+    }
+
+    /// Whether a pass took the registered deadline as expired: the
+    /// result is not published and the timer is gone.
+    pub(crate) fn timer_taken(&self) -> bool {
+        self.live().is_some_and(|(block, _)| {
+            let w = block.header().wait();
+            !w.published && w.timer.is_none()
+        })
+    }
+
+    /// Count a wait that ended at its deadline.
+    pub(crate) fn expired(&self) {
+        if let Some((_, queue)) = self.live() {
+            Counters::add(&queue.counters.expired_waits);
+        }
     }
 
     /// The block of the operation.

@@ -8,7 +8,7 @@ use std::os::raw::c_uint;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, MutexGuard};
 use std::task::Waker;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::block::{At, BlockRef, Header, FINALIZED, NATIVE_DONE, PUBLISHED, SUBMIT_RETURNED};
 use super::queue::{EqInner, QueueState};
@@ -32,6 +32,8 @@ pub(crate) struct After {
     pub(crate) ask: bool,
     /// An entry became stuck: the registry keeps the queue.
     hold: bool,
+    /// Timer entries of published operations.
+    timers: Vec<(Instant, u64)>,
 }
 
 impl After {
@@ -45,7 +47,14 @@ impl After {
             wakers,
             ask,
             hold,
+            timers,
         } = self;
+        if !timers.is_empty() {
+            let mut s = q.lock();
+            for t in &timers {
+                s.timers.remove(t);
+            }
+        }
         for m in mounts {
             crate::dfs::hand_off(m);
         }
@@ -78,6 +87,9 @@ fn publish(q: &EqInner, h: &Header, stuck: bool, after: &mut After) {
     h.set(PUBLISHED);
     if let Some(waker) = w.waker.take() {
         after.wakers.push(waker);
+    }
+    if let Some(at) = w.timer.take() {
+        after.timers.push((at, h.id));
     }
     if w.abandoned && !stuck {
         q.abandoned
@@ -153,6 +165,25 @@ pub(crate) fn stuck(q: &EqInner, at: At, rc: i32, after: &mut After) {
     }
     publish(q, h, true, after);
     after.hold = true;
+}
+
+/// Take the timers whose deadline passed, and the wakers of their
+/// operations: a `Timeout` polled again sees its deadline.
+fn due(s: &mut QueueState, after: &mut After) {
+    let now = crate::gate::now();
+    while let Some(&(at, id)) = s.timers.first() {
+        if at > now {
+            break;
+        }
+        s.timers.remove(&(at, id));
+        if let Some(e) = s.table.get(&id) {
+            let mut w = e.block.header().wait();
+            w.timer = None;
+            if let Some(waker) = w.waker.take() {
+                after.wakers.push(waker);
+            }
+        }
+    }
 }
 
 /// Microseconds for a native timeout.
@@ -232,6 +263,7 @@ pub(crate) fn pass<'a>(
         }
     }
     let mut s = q.lock();
+    due(&mut s, after);
     s.polling = false;
     let kept = std::mem::take(&mut s.kept);
     after.blocks.extend(kept);

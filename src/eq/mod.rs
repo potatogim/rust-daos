@@ -11,7 +11,8 @@
 //! An [`Eq`](struct@Eq) is one DAOS event queue. [`Eq::read_at`] and
 //! [`Eq::write_at`] submit a file read or write to it and return an [`Op`]
 //! at once, which owns the buffer until the operation completed. An `Op` is
-//! a future that needs no runtime; [`Op::wait`] waits without an executor.
+//! a future that needs no runtime; [`Op::wait`] waits without an executor,
+//! and [`Op::timeout`] makes a future with a deadline ([`Timeout`]).
 //! The completed operations are reaped by a thread of the queue
 //! ([`Reaper::Thread`], the default) or by the program ([`Reaper::Caller`]
 //! and [`Eq::poll`]).
@@ -28,12 +29,14 @@ mod options;
 mod queue;
 mod reap;
 mod stats;
+mod timer;
 
 pub use buf::{IoBuf, IoBufMut};
 pub use op::{Done, Op, OpId, Rejected, Submit, Waited};
 pub use options::{EqOptions, Reaper};
 pub use queue::Eq;
 pub use stats::EqStats;
+pub use timer::Timeout;
 
 pub(crate) use queue::EqInner;
 

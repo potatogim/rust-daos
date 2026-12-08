@@ -1487,6 +1487,7 @@ fn operation_types_keep_their_auto_traits() {
     send_unpin::<Op<usize, Vec<u8>>>();
     send_unpin::<Done<usize, Vec<u8>>>();
     send_unpin::<Rejected<Vec<u8>>>();
+    send_unpin::<super::Timeout<usize, Vec<u8>>>();
     // Not Sync: a second `Op` method on another thread would race the
-    // waker slot. Checked by the doc test of `Op`.
+    // waker slot. Checked by the doc tests of `Op` and `Timeout`.
 }

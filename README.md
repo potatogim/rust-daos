@@ -684,6 +684,13 @@ the library may write the bytes of a read. `len` and the pointer method run
 once each on the submitting thread; a refused submit may not call the
 pointer method at all.
 
+`Op::timeout(after)` makes a `Timeout`, a future that resolves to
+`Waited::Done`, or to `Waited::Pending` with the same operation when the
+deadline (fixed by that call) passes first. In thread mode the queue's
+thread sees the deadline within one `poll_slice`; in caller mode it is seen
+when someone polls the queue (a zero wait is enough) or polls the future
+again, so it depends on progress.
+
 A timeout or a drop ends the wait, not the I/O: nothing can be cancelled.
 An operation keeps its buffer, its file, its mount and one slot of
 `max_in_flight` until the library completes it, also when its `Op` was

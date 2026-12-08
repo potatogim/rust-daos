@@ -46,6 +46,8 @@ pub(crate) struct Wait {
     /// `daos_event_fini` failed: the library still owns the event, and the
     /// buffer stays in the block for good.
     pub(crate) stuck: bool,
+    /// The deadline of a `Timeout` registered in the queue's timers.
+    pub(crate) timer: Option<Instant>,
 }
 
 /// What keeps the file of an operation open while the library uses it.

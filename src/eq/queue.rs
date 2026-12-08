@@ -11,7 +11,7 @@
 //! condition holds, and the helper then calls `daos_eq_destroy` once,
 //! never with the force flag.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -79,6 +79,8 @@ pub(crate) struct QueueState {
     pub(crate) kept: Vec<BlockRef>,
     /// A native poll is in progress (the poll ownership).
     pub(crate) polling: bool,
+    /// The deadlines of the `Timeout`s of operations in flight.
+    pub(crate) timers: BTreeSet<(Instant, u64)>,
     /// The reaper thread runs (thread mode).
     pub(crate) reaper_running: bool,
     pub(crate) destroy: Destroy,
@@ -417,6 +419,7 @@ pub(crate) fn create(backend: Arc<dyn Raw>, stamp: Stamp, options: &EqOptions) -
             untested: Vec::new(),
             kept: Vec::new(),
             polling: false,
+            timers: BTreeSet::new(),
             reaper_running: thread,
             destroy: Destroy::NotStarted,
             ask_refused: 0,
@@ -679,6 +682,11 @@ impl Eq {
 
 #[cfg(all(test, feature = "mock"))]
 impl EqInner {
+    /// Deadlines registered in the timers.
+    pub(crate) fn timer_entries(&self) -> usize {
+        self.lock().timers.len()
+    }
+
     /// Where the queue stands.
     pub(crate) fn life(&self) -> Life {
         self.lock().life

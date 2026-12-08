@@ -170,3 +170,33 @@ fn caller_queue_dropped_with_an_abandoned_operation() {
     assert_eq!(destroys(&m), 0);
     drop((f, dfs));
 }
+
+#[test]
+fn stuck_operation_ends_a_timeout_as_lost() {
+    let s = setup(&caller(), 16);
+    // A Timeout whose operation's fini fails is Lost.
+    let ba = TestBuf::new(vec![0u8; 8]);
+    let ca = ba.counts.clone();
+    let mut t = s.eq.read_at(&s.f, ba, 0).unwrap().timeout(T5);
+    let w = Counting::new();
+    assert!(poll_once(&mut t, &w).is_pending());
+    s.m.fail_next("daos_event_fini", -1012);
+    assert_eq!(s.eq.poll(T5).unwrap(), 1);
+    assert_eq!(w.wakes(), 1);
+    match poll_once(&mut t, &w) {
+        Poll::Ready(Waited::Lost(e)) => assert!(is_fini_error(&e), "{e:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(s.eq.inner().timer_entries(), 0);
+    drop(t);
+    // A Timeout dropped on a stuck operation runs no buffer destructor.
+    let bb = TestBuf::new(vec![0u8; 8]);
+    let cb = bb.counts.clone();
+    let t = s.eq.read_at(&s.f, bb, 0).unwrap().timeout(T5);
+    s.m.fail_next("daos_event_fini", -1012);
+    assert_eq!(s.eq.poll(T5).unwrap(), 1);
+    drop(t);
+    assert_eq!(s.eq.inner().timer_entries(), 0);
+    assert_eq!(s.eq.stats().stuck, 2);
+    assert_eq!((ca.drops(), cb.drops()), (0, 0));
+}

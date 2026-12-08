@@ -165,6 +165,10 @@ minor-version change and are listed here.
 - `Error::QueueFull { max_in_flight }`: a submit to a queue that holds its
   limit of operations. Class `TryAgain`, scope `Local`.
 - `Stats::async_in_flight` and `Stats::async_abandoned`.
+- `Op::timeout` and `Timeout` (feature `eq`): a future that resolves to
+  `Waited::Pending` with the same operation when its deadline passes
+  first. The deadline is fixed when `timeout` is called; the operation
+  goes on.
 - In-memory backend (feature `eq`): `MemDfs::hold_completions`,
   `complete_order`, `complete_inline`, `fail_completion`,
   `leave_unlaunched` and `queued_events`, `CompletionHold` and
