@@ -67,6 +67,8 @@ use crate::sys::{
 mod daos;
 #[cfg(feature = "eq")]
 mod events;
+#[cfg(feature = "eq")]
+pub use events::{CompletionHold, CompletionOrder};
 mod objects;
 #[cfg(all(test, feature = "mock"))]
 mod tests;
@@ -554,7 +556,7 @@ pub struct MemDfs {
     daos: daos::Daos,
     /// Event queues.
     #[cfg(feature = "eq")]
-    events: events::Events,
+    events: Arc<events::Events>,
     iterate_stall: AtomicBool,
     iterate_null_name: AtomicBool,
     /// Every call, counted before any lock of the backend is taken.
@@ -678,7 +680,7 @@ impl MemDfs {
             handles: Mutex::new(HashMap::new()),
             daos: daos::Daos::default(),
             #[cfg(feature = "eq")]
-            events: events::Events::default(),
+            events: Arc::default(),
             iterate_stall: AtomicBool::new(false),
             iterate_null_name: AtomicBool::new(false),
             #[cfg(all(test, feature = "mock"))]
@@ -1268,7 +1270,73 @@ impl MemDfs {
     /// The flags of every `daos_eq_destroy`, in order.
     #[cfg(all(test, feature = "eq"))]
     pub(crate) fn destroy_flags(&self) -> Vec<u64> {
-        self.events.destroy_flags.lock().unwrap().clone()
+        self.events.destroy_flags()
+    }
+
+    /// The `wait_running`, timeout and `n_events` arguments of every
+    /// `daos_eq_poll`, in order.
+    #[cfg(all(test, feature = "eq"))]
+    pub(crate) fn eq_polls(&self) -> Vec<(c_int, i64, std::os::raw::c_uint)> {
+        self.events.polls()
+    }
+
+    /// The greatest number of threads seen inside one `daos_eq_poll`.
+    #[cfg(all(test, feature = "eq"))]
+    pub(crate) fn eq_max_inside(&self) -> usize {
+        self.events.max_inside()
+    }
+
+    /// Hold the lock of the in-memory events until `go` is dropped or
+    /// sends; `held` is told once it is held.
+    #[cfg(all(test, feature = "eq"))]
+    pub(crate) fn hold_events_lock(
+        &self,
+        held: std::sync::mpsc::SyncSender<()>,
+        go: std::sync::mpsc::Receiver<()>,
+    ) {
+        self.events.hold_lock(held, go);
+    }
+
+    /// Hold the completions of the operations launched from now on until
+    /// the returned value lets them go or is dropped (feature `eq`).
+    #[cfg(feature = "eq")]
+    pub fn hold_completions(&self) -> CompletionHold {
+        CompletionHold::new(Arc::clone(&self.events), self.stamp())
+    }
+
+    /// The order in which operations complete at a poll (feature `eq`;
+    /// `Fifo` by default).
+    #[cfg(feature = "eq")]
+    pub fn complete_order(&self, order: CompletionOrder) {
+        self.events.set_order(order);
+    }
+
+    /// Complete an operation inside the call that launches it, unless it is
+    /// held (feature `eq`).
+    #[cfg(feature = "eq")]
+    pub fn complete_inline(&self, yes: bool) {
+        self.events.set_inline(yes);
+    }
+
+    /// The next call of `op` with an event is accepted and completes with
+    /// `rc`, without touching the file (feature `eq`).
+    #[cfg(feature = "eq")]
+    pub fn fail_completion(&self, op: &str, rc: i32) {
+        self.events.fail_completion(op, rc);
+    }
+
+    /// The next call of `op` with an event returns 0, stores `rc` in the
+    /// event and launches nothing (feature `eq`).
+    #[cfg(feature = "eq")]
+    pub fn leave_unlaunched(&self, op: &str, rc: i32) {
+        self.events.leave_unlaunched(op, rc);
+    }
+
+    /// Operations with an event that are running, and that completed and
+    /// were not reaped, over every queue (feature `eq`).
+    #[cfg(feature = "eq")]
+    pub fn queued_events(&self) -> (usize, usize) {
+        self.events.queued()
     }
 
     /// Pool handles (`daos_pool_connect`) not yet disconnected.
@@ -1676,6 +1744,168 @@ macro_rules! tri {
             Err(rc) => return rc,
         }
     };
+}
+
+impl MemDfs {
+    /// The I/O of a `dfs_read` whose checks passed: copy the file data at
+    /// `off` into the buffers of `sgl`. Byte counters and a taken partial
+    /// failure act here.
+    ///
+    /// # Safety
+    ///
+    /// `sgl` and `read_size` are those of a checked call and still valid.
+    unsafe fn read_io(
+        &self,
+        st: &mut State,
+        obj: *mut dfs_obj_t,
+        sgl: *mut d_sg_list_t,
+        off: u64,
+        read_size: *mut u64,
+        partial: Option<(u64, c_int)>,
+    ) -> c_int {
+        let (_, e) = tri!(unsafe { Self::obj_node(st, obj) });
+        // SAFETY: as the caller promises.
+        let sgl = unsafe { &*sgl };
+        // A partial failure: only the leading bytes of the request are
+        // handled.
+        let mut budget = partial.map_or(usize::MAX, |(bytes, _)| {
+            usize::try_from(bytes).unwrap_or(usize::MAX)
+        });
+        let mut pos = usize::try_from(off).unwrap_or(usize::MAX);
+        let mut total = 0u64;
+        for i in 0..sgl.sg_nr as usize {
+            // SAFETY: i < sg_nr.
+            let iov = unsafe { &*sgl.sg_iovs.add(i) };
+            let want = iov.iov_len.min(budget);
+            budget -= want;
+            let avail = e.data.len().saturating_sub(pos);
+            let n = avail.min(want);
+            if n > 0 {
+                // SAFETY: iov_buf has iov_len >= n writable bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        e.data.as_ptr().add(pos),
+                        iov.iov_buf as *mut u8,
+                        n,
+                    )
+                };
+            }
+            pos = pos.saturating_add(n);
+            total += n as u64;
+        }
+        self.bytes_read.fetch_add(total, Ordering::Relaxed);
+        if let Some((_, rc)) = partial {
+            // The count of a failed read is not reported.
+            return rc;
+        }
+        // SAFETY: as the caller promises.
+        unsafe { *read_size = total };
+        0
+    }
+
+    /// The I/O of a `dfs_write` whose checks passed: store the buffers of
+    /// `sgl` at `start`, the request ending at `end`. Capacity, byte
+    /// counters and a taken partial failure act here.
+    ///
+    /// # Safety
+    ///
+    /// `sgl` is that of a checked call and still valid.
+    unsafe fn write_io(
+        &self,
+        st: &mut State,
+        obj: *mut dfs_obj_t,
+        sgl: *mut d_sg_list_t,
+        start: usize,
+        mut end: usize,
+        partial: Option<(u64, c_int)>,
+    ) -> c_int {
+        let (o, e) = tri!(unsafe { Self::obj_node(st, obj) });
+        let oid = o.oid;
+        // SAFETY: as the caller promises.
+        let sgl = unsafe { &*sgl };
+        // A partial failure: only the leading bytes of the request are
+        // stored, and the file grows as a write of those bytes would.
+        let mut budget = usize::MAX;
+        if let Some((bytes, _)) = partial {
+            budget = usize::try_from(bytes).unwrap_or(usize::MAX);
+            end = end.min(start.saturating_add(budget));
+        }
+        // Nothing to store: as in libdfs the file is not changed, and the
+        // capacity is not looked at.
+        if end == start {
+            return partial.map_or(0, |(_, rc)| rc);
+        }
+        let old = e.data.len();
+        let new = old.max(end);
+        let mut pos = start;
+        if !st.fits(old, new) {
+            return libc::ENOSPC;
+        }
+        let e = st.nodes.get_mut(&oid).expect("looked up above");
+        e.data.resize(new, 0);
+        for i in 0..sgl.sg_nr as usize {
+            // SAFETY: i < sg_nr; iov_buf has iov_len readable bytes.
+            let src = unsafe {
+                let iov = &*sgl.sg_iovs.add(i);
+                std::slice::from_raw_parts(iov.iov_buf as *const u8, iov.iov_len)
+            };
+            let src = &src[..src.len().min(budget)];
+            budget -= src.len();
+            e.data[pos..pos + src.len()].copy_from_slice(src);
+            pos += src.len();
+        }
+        e.mtime = now_secs();
+        st.resized(old, new);
+        self.bytes_written
+            .fetch_add((pos - start) as u64, Ordering::Relaxed);
+        partial.map_or(0, |(_, rc)| rc)
+    }
+
+    /// The I/O of an operation with an event, run when it completes.
+    ///
+    /// # Safety
+    ///
+    /// The pointers of `p` are those of the checked call and still valid.
+    #[cfg(feature = "eq")]
+    unsafe fn run_io(&self, p: &events::Pending) -> c_int {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let obj = p.obj as *mut dfs_obj_t;
+        let sgl = p.sgl as *mut d_sg_list_t;
+        if p.read {
+            // SAFETY: as the caller promises.
+            return unsafe {
+                self.read_io(&mut st, obj, sgl, p.off, p.read_size as *mut u64, p.partial)
+            };
+        }
+        // SAFETY: as the caller promises.
+        let list = unsafe { &*sgl };
+        let start = p.off as usize;
+        let mut end = start;
+        for i in 0..list.sg_nr as usize {
+            // SAFETY: i < sg_nr.
+            end += unsafe { (*list.sg_iovs.add(i)).iov_len };
+        }
+        // SAFETY: as the caller promises.
+        unsafe { self.write_io(&mut st, obj, sgl, start, end, p.partial) }
+    }
+
+    /// A test pause point that is not a call: waits while a pause set with
+    /// `pause_next(key)` holds it.
+    #[cfg(all(test, feature = "mock", feature = "eq"))]
+    fn pause_at(&self, key: &str) {
+        let pause = self.pauses.lock().unwrap().remove(key);
+        if let Some(p) = pause {
+            let (m, cv) = &*p;
+            let mut g = m.lock().unwrap();
+            g.entered = true;
+            g.thread = Some(std::thread::current().id());
+            g.thread_name = std::thread::current().name().map(str::to_string);
+            cv.notify_all();
+            while !g.released {
+                g = cv.wait(g).unwrap();
+            }
+        }
+    }
 }
 
 // SAFETY: every method only dereferences pointers created by this backend
@@ -2794,12 +3024,80 @@ unsafe impl Raw for MemDfs {
         nevents: std::os::raw::c_uint,
         events: *mut *mut sys::daos_event_t,
     ) -> c_int {
-        let _ = (wait_running, timeout, nevents, events);
         self.logged("daos_eq_poll", eqh.cookie, || {
             if let Some(rc) = self.enter("daos_eq_poll") {
                 return rc;
             }
-            self.events.poll(eqh.cookie)
+            // SAFETY: the events of the queue are alive until the library
+            // finalised them, and so are their buffers.
+            self.events.poll(
+                eqh.cookie,
+                wait_running,
+                timeout,
+                nevents,
+                events,
+                &|p| unsafe { self.run_io(p) },
+            )
+        })
+    }
+
+    #[cfg(feature = "eq")]
+    unsafe fn daos_eq_query(
+        &self,
+        eqh: sys::daos_handle_t,
+        query: sys::daos_eq_query_t,
+        nevents: std::os::raw::c_uint,
+        events: *mut *mut sys::daos_event_t,
+    ) -> c_int {
+        self.logged("daos_eq_query", eqh.cookie, || {
+            if let Some(rc) = self.enter("daos_eq_query") {
+                return rc;
+            }
+            self.events.query(eqh.cookie, query, nevents, events)
+        })
+    }
+
+    #[cfg(feature = "eq")]
+    unsafe fn daos_event_init(
+        &self,
+        ev: *mut sys::daos_event_t,
+        eqh: sys::daos_handle_t,
+        parent: *mut sys::daos_event_t,
+    ) -> c_int {
+        self.logged("daos_event_init", ev as u64, || {
+            if let Some(rc) = self.enter("daos_event_init") {
+                return rc;
+            }
+            if ev.is_null() || !parent.is_null() {
+                return -daos::DER_INVAL;
+            }
+            self.events.init(ev, eqh.cookie)
+        })
+    }
+
+    #[cfg(feature = "eq")]
+    unsafe fn daos_event_fini(&self, ev: *mut sys::daos_event_t) -> c_int {
+        self.logged("daos_event_fini", ev as u64, || {
+            if let Some(rc) = self.enter("daos_event_fini") {
+                return rc;
+            }
+            self.events.fini(ev)
+        })
+    }
+
+    #[cfg(feature = "eq")]
+    unsafe fn daos_event_test(
+        &self,
+        ev: *mut sys::daos_event_t,
+        timeout: i64,
+        flag: *mut bool,
+    ) -> c_int {
+        let _ = timeout;
+        self.logged("daos_event_test", ev as u64, || {
+            if let Some(rc) = self.enter("daos_event_test") {
+                return rc;
+            }
+            self.events.test(ev, flag)
         })
     }
 
@@ -2987,7 +3285,7 @@ unsafe impl Raw for MemDfs {
         sgl: *mut d_sg_list_t,
         off: u64,
         read_size: *mut u64,
-        _ev: *mut c_void,
+        ev: *mut c_void,
     ) -> c_int {
         if let Some(rc) = self.enter("dfs_read") {
             return rc;
@@ -2997,7 +3295,7 @@ unsafe impl Raw for MemDfs {
             return libc::EINVAL;
         }
         let mut st = self.state.lock().unwrap();
-        let (o, e) = tri!(unsafe { Self::obj_node(&mut st, obj) });
+        let (o, _) = tri!(unsafe { Self::obj_node(&mut st, obj) });
         if o.mode & sys::S_IFMT != sys::S_IFREG {
             return libc::EINVAL;
         }
@@ -3005,50 +3303,30 @@ unsafe impl Raw for MemDfs {
             return libc::EPERM;
         }
         // SAFETY: sgl from the caller describes sg_nr iovs.
-        let sgl = unsafe { &*sgl };
-        for i in 0..sgl.sg_nr as usize {
+        let list = unsafe { &*sgl };
+        for i in 0..list.sg_nr as usize {
             // SAFETY: i < sg_nr.
-            let iov = unsafe { &*sgl.sg_iovs.add(i) };
+            let iov = unsafe { &*list.sg_iovs.add(i) };
             if iov.iov_len > iov.iov_buf_len {
                 return libc::EINVAL;
             }
         }
-        // A pending partial failure: only the leading bytes of the request
-        // are handled.
+        // A pending partial failure is taken here and applied by the I/O.
         let partial = self.partial.lock().unwrap().remove("dfs_read");
-        let mut budget = partial.map_or(usize::MAX, |(bytes, _)| {
-            usize::try_from(bytes).unwrap_or(usize::MAX)
-        });
-        let mut pos = off as usize;
-        let mut total = 0u64;
-        for i in 0..sgl.sg_nr as usize {
-            // SAFETY: i < sg_nr.
-            let iov = unsafe { &*sgl.sg_iovs.add(i) };
-            let want = iov.iov_len.min(budget);
-            budget -= want;
-            let avail = e.data.len().saturating_sub(pos);
-            let n = avail.min(want);
-            if n > 0 {
-                // SAFETY: iov_buf has iov_len >= n writable bytes.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        e.data.as_ptr().add(pos),
-                        iov.iov_buf as *mut u8,
-                        n,
-                    )
-                };
-            }
-            pos += n;
-            total += n as u64;
+        #[cfg(feature = "eq")]
+        if !ev.is_null() {
+            drop(st);
+            let p = events::Pending::new(true, obj, sgl, off, read_size, partial);
+            // SAFETY: the I/O runs while the library keeps the buffers and
+            // the object of the operation.
+            return self
+                .events
+                .launch(ev.cast(), "dfs_read", p, &|p| unsafe { self.run_io(p) });
         }
-        self.bytes_read.fetch_add(total, Ordering::Relaxed);
-        if let Some((_, rc)) = partial {
-            // The count of a failed read is not reported.
-            return rc;
-        }
-        // SAFETY: out-pointer from the caller.
-        unsafe { *read_size = total };
-        0
+        #[cfg(not(feature = "eq"))]
+        let _ = ev;
+        // SAFETY: the arguments of this call, checked above.
+        unsafe { self.read_io(&mut st, obj, sgl, off, read_size, partial) }
     }
 
     unsafe fn dfs_write(
@@ -3057,7 +3335,7 @@ unsafe impl Raw for MemDfs {
         obj: *mut dfs_obj_t,
         sgl: *mut d_sg_list_t,
         off: u64,
-        _ev: *mut c_void,
+        ev: *mut c_void,
     ) -> c_int {
         if let Some(rc) = self.enter("dfs_write") {
             return rc;
@@ -3069,25 +3347,24 @@ unsafe impl Raw for MemDfs {
             return libc::EINVAL;
         }
         let mut st = self.state.lock().unwrap();
-        let (o, e) = tri!(unsafe { Self::obj_node(&mut st, obj) });
+        let (o, _) = tri!(unsafe { Self::obj_node(&mut st, obj) });
         if o.mode & sys::S_IFMT != sys::S_IFREG {
             return libc::EINVAL;
         }
         if o.flags & libc::O_ACCMODE == libc::O_RDONLY {
             return libc::EPERM;
         }
-        let oid = o.oid;
         // SAFETY: sgl from the caller describes sg_nr iovs.
-        let sgl = unsafe { &*sgl };
+        let list = unsafe { &*sgl };
         let start = match usize::try_from(off) {
             Ok(p) if p <= MAX_FILE_SIZE => p,
             _ => return libc::EFBIG,
         };
         // The whole request is checked before a byte is stored.
         let mut end = start;
-        for i in 0..sgl.sg_nr as usize {
+        for i in 0..list.sg_nr as usize {
             // SAFETY: i < sg_nr.
-            let iov = unsafe { &*sgl.sg_iovs.add(i) };
+            let iov = unsafe { &*list.sg_iovs.add(i) };
             if iov.iov_len > iov.iov_buf_len {
                 return libc::EINVAL;
             }
@@ -3096,43 +3373,24 @@ unsafe impl Raw for MemDfs {
                 _ => return libc::EFBIG,
             };
         }
-        // A pending partial failure: only the leading bytes of the request
-        // are stored, and the file grows as a write of those bytes would.
+        // A pending partial failure is taken here and applied by the I/O.
         let partial = self.partial.lock().unwrap().remove("dfs_write");
-        let mut budget = usize::MAX;
-        if let Some((bytes, _)) = partial {
-            budget = usize::try_from(bytes).unwrap_or(usize::MAX);
-            end = end.min(start.saturating_add(budget));
+        #[cfg(feature = "eq")]
+        if !ev.is_null() {
+            drop(st);
+            let p = events::Pending::new(false, obj, sgl, off, std::ptr::null_mut(), partial);
+            // SAFETY: as in `dfs_read`.
+            let rc = self
+                .events
+                .launch(ev.cast(), "dfs_write", p, &|p| unsafe { self.run_io(p) });
+            #[cfg(all(test, feature = "mock"))]
+            self.pause_at("dfs_write after launch");
+            return rc;
         }
-        // Nothing to store: as in libdfs the file is not changed, and the
-        // capacity is not looked at.
-        if end == start {
-            return partial.map_or(0, |(_, rc)| rc);
-        }
-        let old = e.data.len();
-        let new = old.max(end);
-        let mut pos = start;
-        if !st.fits(old, new) {
-            return libc::ENOSPC;
-        }
-        let e = st.nodes.get_mut(&oid).expect("looked up above");
-        e.data.resize(new, 0);
-        for i in 0..sgl.sg_nr as usize {
-            // SAFETY: i < sg_nr; iov_buf has iov_len readable bytes.
-            let src = unsafe {
-                let iov = &*sgl.sg_iovs.add(i);
-                std::slice::from_raw_parts(iov.iov_buf as *const u8, iov.iov_len)
-            };
-            let src = &src[..src.len().min(budget)];
-            budget -= src.len();
-            e.data[pos..pos + src.len()].copy_from_slice(src);
-            pos += src.len();
-        }
-        e.mtime = now_secs();
-        st.resized(old, new);
-        self.bytes_written
-            .fetch_add((pos - start) as u64, Ordering::Relaxed);
-        partial.map_or(0, |(_, rc)| rc)
+        #[cfg(not(feature = "eq"))]
+        let _ = ev;
+        // SAFETY: the arguments of this call, checked above.
+        unsafe { self.write_io(&mut st, obj, sgl, start, end, partial) }
     }
 
     unsafe fn dfs_get_size(&self, dfs: *mut dfs_t, obj: *mut dfs_obj_t, size: *mut u64) -> c_int {

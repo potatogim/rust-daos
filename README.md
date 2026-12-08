@@ -644,33 +644,103 @@ DAOS client returns `DER_NOSYS` for them).
 ## Asynchronous file I/O (feature `eq`, experimental)
 
 With feature `eq`, `daos::eq::Eq` is a DAOS event queue (`daos_eq_create`).
-This version makes and destroys queues only, and only with the in-memory
-backend: use with a loaded DAOS library is not supported yet.
+`Eq::read_at` and `Eq::write_at` submit a file read or write to it and return
+an `Op` at once. An `Op` is a future that needs no runtime; `Op::wait`
+waits for it without an executor. File reads and writes are the only
+operations for now, and only with the in-memory backend: use with a loaded
+DAOS library is not supported yet.
+
+```rust,ignore
+use daos::eq::{Eq, EqOptions, Waited};
+let eq = Eq::new_mock(mem.clone(), &EqOptions::new())?;
+let op = eq.read_at(&file, vec![0u8; 4096], 0).map_err(|r| r.error)?;
+if let Waited::Done(done) = op.wait(std::time::Duration::from_secs(5)) {
+    let n = done.result?; // the bytes read, as File::read_at
+    let buf = done.buf; // the buffer, handed back
+}
+```
 
 `Eq::new_mock(backend, &EqOptions::new())` makes a queue. `EqOptions` sets
 who reaps (`Reaper::Thread`, the default: one thread per queue, named
 "daos-eq" unless `thread_name` says otherwise; or `Reaper::Caller`: no
-thread, the program calls `Eq::poll`), the most operations in flight
-(`max_in_flight`, 256), the operations one poll takes (`reap_batch`, 64)
-and the longest wait of one native poll (`poll_slice`, 1 ms). Values out of
-range are `Error::InvalidArgument` before any call. A library without the
-queue functions gives `Error::MissingSymbol`, and DFS keeps working.
+thread, the program calls `Eq::poll`, `Op::wait` or `Eq::close`, which reap
+on the calling thread), the most operations in flight (`max_in_flight`,
+256; more submits are refused with `Error::QueueFull`), the operations one
+poll takes (`reap_batch`, 64) and the longest wait of one native poll
+(`poll_slice`, 1 ms). A poll with a zero wait still reaps what is ready.
+Values out of range are `Error::InvalidArgument` before any call. A library
+without the queue functions gives `Error::MissingSymbol`, and DFS keeps
+working.
 
-Clones share the queue. `Eq::close(timeout)` stops the queue, closes it for
-good and waits for its native destroy, which always runs on the helper
-thread; dropping the last clone does the same without waiting. A destroy
-that has not ended at the deadline is `Error::TimedOut`, and a later
-`close` returns its outcome; a failed destroy is not tried again and is
-counted in `stats().queues_leaked`. `stats().queues_open` counts the native
-queues that are not destroyed, and `stats().queue_destroys_pending` the
-destroys that run.
+Buffers are owned: a submit moves the buffer into the operation, and the
+buffer comes back in `Done` with the result, or in `Rejected` with the
+error when the submit was refused (nothing was started then). `Vec<u8>` and
+`Box<[u8]>` can be read into and written from; `Arc<[u8]>` and
+`&'static [u8]` can be written from. Another type implements the unsafe
+traits `IoBuf` (writes) and `IoBufMut` (reads): from the one call of `len`
+until the buffer comes back or is dropped, the length and the address of
+the bytes must not change, also when the value itself is moved, and only
+the library may write the bytes of a read. `len` and the pointer method run
+once each on the submitting thread; a refused submit may not call the
+pointer method at all.
 
-`close_all` and `shutdown` refuse new queues while they run (after
-`shutdown`: for good), also a creation that began before the call, and
-count the queues that still exist in `remaining.queues`. They neither close
-nor destroy a queue: close every queue with `Eq::close` (or drop it) before
-`shutdown`. In a fork child every queue call that can fail returns
-`Error::Forked`, and clones and drops touch nothing.
+A timeout or a drop ends the wait, not the I/O: nothing can be cancelled.
+An operation keeps its buffer, its file, its mount and one slot of
+`max_in_flight` until the library completes it, also when its `Op` was
+dropped (`Op::abandon` says so in the code); `Eq::abandoned()`,
+`Eq::in_flight()` and `EqStats::oldest_in_flight` show such operations.
+
+Wakers run on the thread that reaps: the queue's thread, or in caller mode
+the caller of `Eq::poll`, `Op::wait` or `Eq::close`. A buffer is dropped by
+whoever lets go of it last: the caller that receives it in `Done` or
+`Rejected`; the reaping thread for an operation that was dropped before it
+completed; for an `Op` dropped with its result already there, the thread
+that drops it, or the reaping thread when that one still looks at the
+operation. Keep wakers and buffer destructors short. They may use the
+queue, but in thread mode a waker must not wait for another operation of
+the same queue: the queue's thread is the only one that reaps it.
+
+Clones share the queue. `Eq::close(timeout)` stops taking submits, waits for
+the operations in flight (in caller mode it reaps them itself) and then
+closes the queue for good and waits for its native destroy, which always
+runs on the helper thread; dropping the last clone does the same without
+waiting. Operations still in flight at the deadline give `Error::Busy` with
+`async_in_flight`, and the queue takes submits again. A destroy that has not
+ended at the deadline is `Error::TimedOut`, and a later `close` returns its
+outcome; a failed destroy is not tried again and is counted in
+`stats().queues_leaked`. `Dfs::close` and `Container::close` are `Busy` while
+operations of the mount run; `File::close` returns `Ok` and the file is
+released when its last operation completed. A queue dropped in caller mode
+with operations in flight and no `Op` left can never be reaped and stays
+open (`stats().queues_open`, `remaining.queues`). When `daos_event_fini`
+fails, the library still owns the event: the operation resolves to that
+error (`Waited::Lost` from `wait`), and its buffer, its mount and its queue
+are kept for the life of the process (`EqStats::stuck`).
+
+`close_all` and `shutdown` refuse new queues and new submits while they run
+(after `shutdown`: for good), also a creation that began before the call,
+and count the queues that still exist in `remaining.queues`. They do not
+wait for, poll, close or destroy a queue, and run no waker or buffer
+destructor: close every queue with `Eq::close` (or drop it) before
+`shutdown`. A mount with operations in flight stays mounted and is reported
+as busy.
+
+Threads: one per queue in thread mode; the helper thread also runs deferred
+releases and queue destroys. Processes: in a fork child every queue call and
+every submit returns `Error::Forked` (with the buffer, in `Rejected`), and
+clones and drops touch nothing. Contexts: DAOS tries to give each queue a
+network context of its own; when it cannot, it writes a warning to its log
+and uses the shared context, and no call of the Rust API reports which
+happened. One queue is enough for most programs.
+
+Statistics: `Eq::stats()` (`EqStats`, atomic reads) counts the operations
+of one queue; `stats().async_in_flight` and `stats().async_abandoned` count
+those of the process, and the file counters of `stats().io` count each
+asynchronous read and write once. The in-memory backend decides when an
+operation completes: at the next poll of its queue by default, in the order
+set with `MemDfs::complete_order`, inside the submit with
+`MemDfs::complete_inline`, or when a `MemDfs::hold_completions` lets it go;
+`fail_completion` and `leave_unlaunched` inject results.
 
 ## Initialisation
 

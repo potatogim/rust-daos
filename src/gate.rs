@@ -38,7 +38,7 @@ thread_local! {
 }
 
 /// The current time, as deadlines see it.
-fn now() -> Instant {
+pub(crate) fn now() -> Instant {
     #[cfg(all(test, feature = "mock"))]
     if let Some(t) = testing::clock() {
         return t;
@@ -83,7 +83,7 @@ impl Deadline {
     }
 
     /// Time left, at most `cap`.
-    fn left(&self, cap: Duration) -> Duration {
+    pub(crate) fn left(&self, cap: Duration) -> Duration {
         match self.at {
             None => cap,
             Some(at) => cap.min(at.saturating_duration_since(now())),
@@ -221,14 +221,20 @@ pub(crate) trait Gated: Send + Sync + 'static {
 /// Keeps a gate from being taken for a close after the pass that admitted
 /// the work was given back. Owns its owner, so the gate and the handle
 /// behind it stay alive while the lease lives.
-#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "eq", all(test, feature = "mock"))),
+    allow(dead_code)
+)]
 pub(crate) struct Lease<O: Gated> {
     /// Taken out only by [`Lease::into_owner`], which lowers the count
     /// itself.
     owner: Option<Arc<O>>,
 }
 
-#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "eq", all(test, feature = "mock"))),
+    allow(dead_code)
+)]
 impl<O: Gated> Lease<O> {
     /// A lease of `owner`'s gate. `None` unless `pass` is a pass of that
     /// gate that holds its own shared guard and admits new work: a nested
@@ -246,6 +252,7 @@ impl<O: Gated> Lease<O> {
     }
 
     /// The owner of the gate.
+    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
     pub(crate) fn owner(&self) -> &Arc<O> {
         self.owner
             .as_ref()

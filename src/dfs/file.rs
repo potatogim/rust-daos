@@ -141,7 +141,10 @@ pub struct File {
     pub(super) obj: ObjPtr,
     slot: u64,
     /// The entry of `slot`, which counts the uses of the file.
-    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "eq", all(test, feature = "mock"))),
+        allow(dead_code)
+    )]
     entry: Arc<Slot>,
     pub(super) path: String,
     released: bool,
@@ -221,10 +224,25 @@ impl File {
 
     /// Begin a use of this file by an operation that can outlive the call
     /// that starts it. `None` once the file was closed or dropped.
-    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "eq", all(test, feature = "mock"))),
+        allow(dead_code)
+    )]
     pub(crate) fn begin_use(&self) -> Option<SlotUse> {
         self.entry
             .begin_use(Arc::downgrade(&self.mount), self.slot, self.mount.stamp)
+    }
+
+    /// The mount handle of this file.
+    #[cfg(feature = "eq")]
+    pub(crate) fn mount(&self) -> &Arc<MountRef> {
+        &self.mount
+    }
+
+    /// The object pointer of this file.
+    #[cfg(feature = "eq")]
+    pub(crate) fn obj_raw(&self) -> *mut dfs_obj_t {
+        self.obj.0
     }
 
     /// The object pointer, as the in-memory backend logs it.

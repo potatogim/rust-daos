@@ -5,6 +5,7 @@
 | unit tests (`cargo test --lib`) | nothing | Error mapping, error classes (`abi/error-classes.txt`), 0.1 predicate answers (`abi/predicates-v0.1.0.txt`), ABI comparison with `abi/`, key encoding, builders, oid decoding |
 | `mem_backend` | feature `mock` | DFS API over the in-memory backend |
 | `mem_daos` | feature `mock` | Pool, container, object, KV, array and transaction API over the in-memory backend |
+| `mem_eq` | features `mock` and `eq` | Asynchronous file reads and writes over the in-memory backend; no DAOS needed |
 | `process` | feature `mock` | Fork rules, each case in a subprocess |
 | `dlopen_mock` | a C compiler | The dlopen path against the C mock pair in `tests/mock`, including the init state, the MR cache request and the strict option |
 | `real_daos` | `DAOS_POOL`, `DAOS_CONT` (POSIX) | DFS against a real DAOS system |

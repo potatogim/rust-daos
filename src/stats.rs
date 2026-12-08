@@ -51,6 +51,11 @@ pub struct Stats {
     pub queues_leaked: u64,
     /// Event queues whose `daos_eq_destroy` has started and not returned.
     pub queue_destroys_pending: usize,
+    /// Asynchronous operations of every event queue that are submitted and
+    /// not yet reaped, including those whose `daos_event_fini` failed.
+    pub async_in_flight: usize,
+    /// Of those, the operations whose `Op` was dropped or abandoned.
+    pub async_abandoned: usize,
     /// Failed `dfs_release` calls of files whose release was deferred
     /// because the file was still in use when it was closed. Such a
     /// failure is reported to no caller; it is counted here only.
@@ -141,6 +146,8 @@ pub(crate) fn stats_of(registry: &Registry, stamp: Stamp) -> Stats {
         queues_open: load(&g.queues_open),
         queues_leaked: g.queues_leaked.load(Ordering::SeqCst),
         queue_destroys_pending: load(&g.queue_destroys_pending),
+        async_in_flight: load(&g.async_in_flight),
+        async_abandoned: load(&g.async_abandoned),
         deferred_release_errors: g.deferred_release_errors.load(Ordering::SeqCst),
         deferred_pending: load(&g.deferred_pending),
         io: IoStats {
@@ -181,6 +188,8 @@ pub(crate) struct Gauges {
     pub(crate) queues_open: AtomicUsize,
     pub(crate) queues_leaked: AtomicU64,
     pub(crate) queue_destroys_pending: AtomicUsize,
+    pub(crate) async_in_flight: AtomicUsize,
+    pub(crate) async_abandoned: AtomicUsize,
 }
 
 /// The counters behind one [`IoCounts`].
@@ -197,9 +206,20 @@ impl IoGauge {
     /// bytes: `ok` is the number of bytes of a call that succeeded, `None`
     /// for one that failed. Called after the call returned.
     pub(crate) fn count(&self, requested: usize, ok: Option<usize>) {
+        self.io_called(requested);
+        self.io_done(ok);
+    }
+
+    /// The native call was made with a buffer of `requested` bytes.
+    pub(crate) fn io_called(&self, requested: usize) {
         self.calls.fetch_add(1, Ordering::Relaxed);
         self.bytes_requested
             .fetch_add(requested as u64, Ordering::Relaxed);
+    }
+
+    /// The outcome of that call, once: `ok` is the number of bytes of a call
+    /// that succeeded, `None` for one that failed.
+    pub(crate) fn io_done(&self, ok: Option<usize>) {
         match ok {
             Some(bytes) => self.bytes_ok.fetch_add(bytes as u64, Ordering::Relaxed),
             None => self.errors.fetch_add(1, Ordering::Relaxed),

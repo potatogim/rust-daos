@@ -323,6 +323,15 @@ pub enum Error {
         /// The native call that had not returned.
         op: &'static str,
     },
+    /// An event queue (feature `eq`) holds `max_in_flight` operations
+    /// already, from their submit until they are reaped; nothing was
+    /// submitted. Transient: it ends when operations complete and are
+    /// reaped.
+    #[non_exhaustive]
+    QueueFull {
+        /// The limit of the queue.
+        max_in_flight: usize,
+    },
 }
 
 /// `what` of the [`Error::Unsupported`] that reports a helper thread that
@@ -415,6 +424,7 @@ impl Error {
             | Error::AlreadyInitialized
             | Error::Conflict { .. } => io::ErrorKind::Other,
             Error::TimedOut { .. } => io::ErrorKind::TimedOut,
+            Error::QueueFull { .. } => io::ErrorKind::WouldBlock,
         }
     }
 
@@ -665,6 +675,10 @@ impl fmt::Display for Error {
                 f,
                 "{op} had not returned at the deadline; it goes on and a later call returns its \
                  outcome"
+            ),
+            Error::QueueFull { max_in_flight } => write!(
+                f,
+                "the event queue holds its limit of {max_in_flight} operations in flight"
             ),
         }
     }
@@ -923,8 +937,11 @@ pub(crate) mod tests {
     const ADDED_AFTER_0_1: &[(i32, &str)] = &[];
 
     /// Variants added after 0.1.0, with their expected bits written by hand.
-    const VARIANTS_ADDED_AFTER_0_1: &[(&str, &str)] =
-        &[("ShuttingDown", "000000"), ("TimedOut", "000000")];
+    const VARIANTS_ADDED_AFTER_0_1: &[(&str, &str)] = &[
+        ("ShuttingDown", "000000"),
+        ("TimedOut", "000000"),
+        ("QueueFull", "000000"),
+    ];
 
     /// One subject of the predicate fixture.
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1017,6 +1034,7 @@ pub(crate) mod tests {
         TimedOut: Error::TimedOut { .. } => Error::TimedOut {
             op: "daos_eq_destroy",
         };
+        QueueFull: Error::QueueFull { .. } => Error::QueueFull { max_in_flight: 1 };
     }
 
     /// One value of every variant other than `Daos` and `Dfs`, by name.

@@ -199,6 +199,7 @@ impl Error {
             Error::Busy { .. } => ErrorClass::Busy,
             Error::NotInitialized => ErrorClass::NotInitialized,
             Error::TimedOut { .. } => ErrorClass::TimedOut,
+            Error::QueueFull { .. } => ErrorClass::TryAgain,
         }
     }
 
@@ -277,7 +278,8 @@ impl Error {
             | Error::Unsupported { .. }
             | Error::Closed
             | Error::ShuttingDown
-            | Error::Busy { .. } => ErrorScope::Local,
+            | Error::Busy { .. }
+            | Error::QueueFull { .. } => ErrorScope::Local,
         }
     }
 
@@ -848,6 +850,8 @@ mod tests {
         ("daos_eq_create", ErrorScope::Runtime),
         ("daos_eq_destroy", ErrorScope::Runtime),
         ("daos_eq_poll", ErrorScope::Runtime),
+        ("daos_event_fini", ErrorScope::Runtime),
+        ("daos_event_init", ErrorScope::Runtime),
         ("daos_init", ErrorScope::Runtime),
         ("daos_kv_close", ErrorScope::Object),
         ("daos_kv_destroy", ErrorScope::Object),
@@ -909,7 +913,11 @@ mod tests {
     ];
 
     /// Names that occur only in unit tests, with their scope.
-    const TEST_ONLY_OPS: &[(&str, ErrorScope)] = &[("dfs_connect", ErrorScope::Mount)];
+    const TEST_ONLY_OPS: &[(&str, ErrorScope)] = &[
+        ("daos_eq_query", ErrorScope::Runtime),
+        ("daos_event_test", ErrorScope::Runtime),
+        ("dfs_connect", ErrorScope::Mount),
+    ];
 
     /// String literals of the operation-name shape that are not operations:
     /// a system name, and C symbols whose calls the unit tests count on the
@@ -1057,6 +1065,8 @@ mod tests {
         assert_eq!(class("TimedOut"), ErrorClass::TimedOut);
         // TimedOut takes the scope of its operation.
         assert_eq!(scope("TimedOut"), ErrorScope::Runtime);
+        assert_eq!(class("QueueFull"), ErrorClass::TryAgain);
+        assert_eq!(scope("QueueFull"), ErrorScope::Local);
     }
 
     #[test]

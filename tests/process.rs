@@ -402,6 +402,59 @@ fn init_state_without_init_and_in_a_fork_child() {
     assert_eq!(code, 0);
 }
 
+/// A parent with a thread-mode queue, one held operation and its reaper
+/// stopped inside the poll; the child is refused everything.
+#[cfg(feature = "eq")]
+fn fork_child_refuses_queue_and_operations() {
+    use daos::eq::{Eq, EqOptions, Waited};
+    let mem = Arc::new(MemDfs::new());
+    let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+    let f = dfs.create("/f").unwrap();
+    let eq = Eq::new_mock(mem.clone(), &EqOptions::new()).unwrap();
+    let hold = mem.hold_completions();
+    let op = eq.write_at(&f, vec![1u8; 8], 0).unwrap();
+    assert!(hold.wait_held(1, Duration::from_secs(5)));
+    let pause = mem.pause_next("daos_eq_poll");
+    assert!(pause.wait_entered(Duration::from_secs(5)));
+    let code = fork_and_wait(|| {
+        let forked = |e: &Error| matches!(e, Error::Forked { .. });
+        let buf = vec![2u8; 8];
+        let p = buf.as_ptr();
+        let ok = match eq.write_at(&f, buf, 0) {
+            Err(r) => {
+                forked(&r.error) && r.buf.as_ptr() == p && {
+                    std::mem::forget(r.buf);
+                    true
+                }
+            }
+            Ok(_) => false,
+        } && match eq.read_at(&f, vec![0u8; 8], 0) {
+            Err(r) => {
+                forked(&r.error) && {
+                    std::mem::forget(r.buf);
+                    true
+                }
+            }
+            Ok(_) => false,
+        } && match eq.read_at(&f, Vec::new(), 0) {
+            Err(r) => {
+                forked(&r.error) && {
+                    std::mem::forget(r.buf);
+                    true
+                }
+            }
+            Ok(_) => false,
+        } && is_forked(eq.poll(Duration::ZERO))
+            && is_forked(eq.close(Duration::from_secs(1)));
+        i32::from(!ok)
+    });
+    pause.release();
+    drop(hold);
+    assert!(matches!(op.wait(Duration::from_secs(5)), Waited::Done(_)));
+    eq.close(Duration::from_secs(5)).unwrap();
+    assert_eq!(code, 0);
+}
+
 fn main() {
     let mut cases = vec![
         case(
@@ -450,6 +503,11 @@ fn main() {
     cases.push(case(
         "raw_clone_child_is_refused_on_every_call",
         raw_clone_child_is_refused_on_every_call,
+    ));
+    #[cfg(feature = "eq")]
+    cases.push(case(
+        "fork_child_refuses_queue_and_operations",
+        fork_child_refuses_queue_and_operations,
     ));
     run_main(&cases, Vec::new);
 }

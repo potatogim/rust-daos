@@ -225,12 +225,19 @@ struct Start {
 /// Gives this call's own admission count back, on every path. The last
 /// call to leave asks for the orphan job when queues of failed creations
 /// are listed.
-struct GiveBack<'a>(&'a Registry, Stamp);
+struct GiveBack<'a>(&'a Registry, Stamp, bool);
 
 impl Drop for GiveBack<'_> {
     fn drop(&mut self) {
         let mut inner = self.0.lock();
         inner.closing_all -= 1;
+        // After shutdown the queues refuse submits for good.
+        #[cfg(feature = "eq")]
+        if !self.2 {
+            self.0.submits_closed.fetch_sub(1, Ordering::SeqCst);
+        }
+        #[cfg(not(feature = "eq"))]
+        let _ = self.2;
         #[cfg(feature = "eq")]
         let orphans = {
             let mut lists = self.0.deferred.queues();
@@ -269,6 +276,7 @@ pub(crate) fn close_all_on(
         #[cfg(feature = "eq")]
         {
             registry.deferred.queues().calls += 1;
+            registry.submits_closed.fetch_add(1, Ordering::SeqCst);
         }
         if terminal {
             inner.shut_down = true;
@@ -276,7 +284,12 @@ pub(crate) fn close_all_on(
         inner.admission_epoch += 1;
     }
     registry.changed.notify_all();
-    let _give_back = GiveBack(registry, stamp);
+    let _give_back = GiveBack(registry, stamp, terminal);
+    // Every queue refuses submits from the store above. Wait out the
+    // submits that read the flag before it, so that each accepted one is
+    // seen as work in flight on its mount from here on.
+    #[cfg(feature = "eq")]
+    crate::eq::pass_queues(registry);
 
     #[cfg(all(test, feature = "mock"))]
     registry.hook("WaitingForCreations", &());

@@ -159,6 +159,16 @@ minor-version change and are listed here.
 - Feature `eq` (experimental): `daos::eq::Eq`, `EqOptions` and `Reaper`, an
   event queue that is created, closed and destroyed; the native destroy runs
   on the helper thread. Only with the in-memory backend for now.
+- Asynchronous file reads and writes (feature `eq`): `Eq::read_at`,
+  `Eq::write_at`, `Eq::poll` and `Eq::stats`; `Op`, `Waited`, `Done`,
+  `Rejected`, `Submit`, `OpId`, `IoBuf`, `IoBufMut` and `EqStats`.
+- `Error::QueueFull { max_in_flight }`: a submit to a queue that holds its
+  limit of operations. Class `TryAgain`, scope `Local`.
+- `Stats::async_in_flight` and `Stats::async_abandoned`.
+- In-memory backend (feature `eq`): `MemDfs::hold_completions`,
+  `complete_order`, `complete_inline`, `fail_completion`,
+  `leave_unlaunched` and `queued_events`, `CompletionHold` and
+  `CompletionOrder`.
 - `Error::TimedOut { op }`: a native call that had not returned at the
   deadline goes on, and a later call returns its outcome. Class `TimedOut`.
 - `Stats::queues_open`, `Stats::queues_leaked` and
@@ -173,9 +183,11 @@ minor-version change and are listed here.
   operation ended; a failure of that release is counted in
   `Stats::deferred_release_errors` only. A `close_all` with time left also
   runs deferred work that has not run yet, after it tried every handle once.
-- `close_all` and `shutdown` refuse new event queues while they run (after
-  `shutdown`: for good) and report the queues that still exist; they do not
-  close or destroy them.
+- `close_all` and `shutdown` refuse new event queues and asynchronous
+  submits while they run (after `shutdown`: for good) and report the queues
+  that still exist; they do not poll, close or destroy them.
+- The file counters of `Stats::io` also count asynchronous reads and writes,
+  each operation once.
 - The default mount (`Consistency::Auto`) calls `dfs_mount` once more with
   `DFS_BALANCED` when the first call returns `EPERM`, so a container created
   in the balanced mode mounts. A read-write request that libdfs refuses with
@@ -295,6 +307,8 @@ minor-version change and are listed here.
   is false for a DFS `ERESTART`.
 
 ### Known limitations
+- Asynchronous I/O (feature `eq`) covers DFS file reads and writes only,
+  cannot be cancelled, and works with the in-memory backend only.
 - The checks of `rename` and `rename_dir` are not atomic with the move: the
   caller keeps other writers away from the entries and directories involved.
   Without DTX a failed file move can leave two names for one object; the

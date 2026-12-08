@@ -31,7 +31,7 @@ pub(crate) fn caller() -> EqOptions {
     EqOptions::new().reaper(Reaper::Caller)
 }
 
-fn hooks(m: &MemDfs) -> &crate::conn::Hooks {
+pub(crate) fn hooks(m: &MemDfs) -> &crate::conn::Hooks {
     &m.registry().hooks
 }
 
@@ -47,15 +47,15 @@ fn start_calls(m: &MemDfs) -> u64 {
         .map_or(0, |h| h.stats().start_calls.load(Ordering::SeqCst))
 }
 
-fn orphans(m: &MemDfs) -> usize {
+pub(crate) fn orphans(m: &MemDfs) -> usize {
     m.registry().deferred.queues().orphans.len()
 }
 
-fn held(m: &MemDfs) -> usize {
+pub(crate) fn held(m: &MemDfs) -> usize {
     m.registry().deferred.queues().held.len()
 }
 
-fn destroys(m: &MemDfs) -> u64 {
+pub(crate) fn destroys(m: &MemDfs) -> u64 {
     m.calls("daos_eq_destroy")
 }
 
@@ -85,7 +85,10 @@ pub(crate) fn helper_reached(m: &MemDfs) {
 }
 
 /// A hook that signals `tx` and waits for `rx`.
-fn stop_at(tx: SyncSender<()>, rx: Receiver<()>) -> impl FnMut(&dyn std::any::Any) + Send {
+pub(crate) fn stop_at(
+    tx: SyncSender<()>,
+    rx: Receiver<()>,
+) -> impl FnMut(&dyn std::any::Any) + Send {
     move |_| {
         tx.send(()).unwrap();
         wait(&rx);
@@ -93,7 +96,7 @@ fn stop_at(tx: SyncSender<()>, rx: Receiver<()>) -> impl FnMut(&dyn std::any::An
 }
 
 /// A hook that signals `tx` once.
-fn tell(tx: SyncSender<()>) -> impl FnMut(&dyn std::any::Any) + Send {
+pub(crate) fn tell(tx: SyncSender<()>) -> impl FnMut(&dyn std::any::Any) + Send {
     move |_| {
         let _ = tx.try_send(());
     }
@@ -147,7 +150,7 @@ fn destroy_after_the_call(log: &[String], c: &Container) {
 }
 
 /// A creation on another thread, paused inside `daos_eq_create`.
-fn paused_creation(
+pub(crate) fn paused_creation(
     m: &Arc<MemDfs>,
     options: EqOptions,
 ) -> (crate::mock::PauseHandle, JoinHandle<Result<(), Error>>) {
@@ -160,7 +163,7 @@ fn paused_creation(
 
 /// A `close_all(timeout)` on another thread that shares this thread's
 /// clock; returns once it waits for creations.
-fn call_waiting(
+pub(crate) fn call_waiting(
     m: &Arc<MemDfs>,
     timeout: Duration,
     terminal: bool,
@@ -182,7 +185,7 @@ fn call_waiting(
 }
 
 /// Stand the clock of this thread still; returns the instant.
-fn still() -> Instant {
+pub(crate) fn still() -> Instant {
     let t = Instant::now();
     testing::set_clock(Some(t));
     t
@@ -446,6 +449,10 @@ fn failed_creation_is_cleaned_up_after_the_call() {
         assert_eq!(m.calls("dfs_umount"), umounts);
         assert_eq!(m.stats().deferred_pending, 2);
         drop((d, c));
+        // The listed work goes with a later close of everything.
+        let r = m.close_all(T5);
+        assert!(r.first_error.is_none() && !r.timed_out, "{r:?}");
+        assert_eq!(m.stats().deferred_pending, 0);
     }
     // c: two overlapping calls.
     {

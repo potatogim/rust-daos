@@ -211,6 +211,12 @@ impl Op<'_> {
     pub(crate) fn backend(&self) -> &dyn Raw {
         self.mount.backend.as_ref()
     }
+
+    /// The pass of this operation, from which a lease can be made.
+    #[cfg(feature = "eq")]
+    pub(crate) fn pass(&self) -> &Pass<'_> {
+        &self._pass
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -254,7 +260,10 @@ impl Slot {
 
     /// Begin a use of slot `number` of the mount behind `mount`, made in
     /// the process of `stamp`. `None` once a close of the slot began.
-    #[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "eq", all(test, feature = "mock"))),
+        allow(dead_code)
+    )]
     pub(crate) fn begin_use(
         self: &Arc<Self>,
         mount: Weak<MountRef>,
@@ -279,7 +288,10 @@ impl Slot {
 /// One use of a [`Slot`]; the use ends when this is dropped. The end of the
 /// last use of a slot that a close marked gives its release to the helper
 /// thread.
-#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "eq", all(test, feature = "mock"))),
+    allow(dead_code)
+)]
 pub(crate) struct SlotUse {
     slot: Arc<Slot>,
     /// Weak: a use does not keep the mount from being unmounted when its
@@ -315,7 +327,10 @@ impl Drop for SlotUse {
 
 /// Let go of a handle of a mount on a thread that must not unmount: when it
 /// is the last handle, the helper thread drops it, and so unmounts.
-#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "eq", all(test, feature = "mock"))),
+    allow(dead_code)
+)]
 pub(crate) fn hand_off(mount: Arc<MountRef>) {
     let backend = Arc::clone(&mount.backend);
     let stamp = mount.stamp;
@@ -626,6 +641,12 @@ impl Mount {
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn gate(&self) -> &Gate {
         &self.gate
+    }
+
+    /// The counters of the backend.
+    #[cfg(feature = "eq")]
+    pub(crate) fn gauges(&self) -> &Arc<crate::stats::Gauges> {
+        &self.gauges
     }
 
     /// Register an open object pointer; returns its slot number and the

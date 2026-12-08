@@ -43,6 +43,10 @@ name = "mem_daos"
 required-features = ["mock"]
 
 [[test]]
+name = "mem_eq"
+required-features = ["mock", "eq"]
+
+[[test]]
 name = "process"
 harness = false
 required-features = ["mock"]

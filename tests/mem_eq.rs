@@ -1,0 +1,189 @@
+// Copyright (c) 2026 Jihyeon Gim
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Asynchronous file reads and writes over the in-memory backend (features
+//! `mock` and `eq`). No DAOS needed.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use daos::eq::{Done, Eq, EqOptions, Op, Reaper, Waited};
+use daos::mock::{CompletionOrder, MemDfs};
+use daos::Dfs;
+
+const T5: Duration = Duration::from_secs(5);
+const MODES: [Reaper; 2] = [Reaper::Thread, Reaper::Caller];
+
+fn pattern(n: usize, seed: u8) -> Vec<u8> {
+    (0..n)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed) ^ (i >> 8) as u8)
+        .collect()
+}
+
+fn done<T: std::fmt::Debug, B>(op: Op<T, B>) -> Done<T, B> {
+    match op.wait(T5) {
+        Waited::Done(d) => d,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn queue(mem: &Arc<MemDfs>, mode: Reaper) -> Eq {
+    Eq::new_mock(mem.clone(), &EqOptions::new().reaper(mode)).unwrap()
+}
+
+#[test]
+fn read_and_write_match_the_blocking_calls() {
+    const BASE: usize = 8192;
+    for mode in MODES {
+        let mem = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        let eq = queue(&mem, mode);
+        for len in [1, 4096, (1 << 20) + 3] {
+            for off in [0, 100, BASE + 10] {
+                let a = dfs.create("/a").unwrap();
+                let b = dfs.create("/b").unwrap();
+                a.write_all_at(&pattern(BASE, 1), 0).unwrap();
+                b.write_all_at(&pattern(BASE, 1), 0).unwrap();
+                // Writes.
+                let data = pattern(len, 2);
+                let p = data.as_ptr();
+                let d = done(eq.write_at(&a, data, off as u64).unwrap());
+                d.result.unwrap();
+                assert_eq!(d.buf.as_ptr(), p);
+                b.write_all_at(&d.buf, off as u64).unwrap();
+                assert_eq!(a.size().unwrap(), b.size().unwrap());
+                assert_eq!(dfs.read("/a").unwrap(), dfs.read("/b").unwrap());
+                // Reads.
+                let buf = vec![0u8; len];
+                let p = buf.as_ptr();
+                let d = done(eq.read_at(&a, buf, off as u64).unwrap());
+                let mut blocking = vec![0u8; len];
+                let n = b.read_at(&mut blocking, off as u64).unwrap();
+                assert_eq!(d.result.unwrap(), n, "{len} at {off}");
+                assert_eq!(d.buf[..n], blocking[..n]);
+                assert_eq!(d.buf.as_ptr(), p);
+                drop((a, b));
+                dfs.remove_file("/a").unwrap();
+                dfs.remove_file("/b").unwrap();
+            }
+            // Past the end of the file: 0 bytes, as the blocking call.
+            let a = dfs.create("/c").unwrap();
+            let d = done(eq.read_at(&a, vec![0u8; len], 10).unwrap());
+            assert_eq!(d.result.unwrap(), a.read_at(&mut [0u8; 4], 10).unwrap());
+            drop(a);
+            dfs.remove_file("/c").unwrap();
+        }
+        eq.close(T5).unwrap();
+    }
+}
+
+#[test]
+fn provided_buffer_kinds() {
+    let mem = Arc::new(MemDfs::new());
+    let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+    let f = dfs.create("/f").unwrap();
+    let eq = queue(&mem, Reaper::Caller);
+    done(eq.write_at(&f, pattern(64, 3), 0).unwrap())
+        .result
+        .unwrap();
+    let boxed: Box<[u8]> = pattern(8, 4).into_boxed_slice();
+    done(eq.write_at(&f, boxed, 64).unwrap()).result.unwrap();
+    let shared: Arc<[u8]> = Arc::from(pattern(8, 5));
+    let back = done(eq.write_at(&f, shared.clone(), 72).unwrap());
+    back.result.unwrap();
+    assert!(Arc::ptr_eq(&back.buf, &shared));
+    static TAIL: [u8; 4] = [9, 8, 7, 6];
+    done(eq.write_at(&f, &TAIL[..], 80).unwrap())
+        .result
+        .unwrap();
+    let mut expect = pattern(64, 3);
+    expect.extend(pattern(8, 4));
+    expect.extend(pattern(8, 5));
+    expect.extend(TAIL);
+    assert_eq!(dfs.read("/f").unwrap(), expect);
+    // Read into a Box and a Vec; the Vec handed back is grown and used
+    // again with its new address and length.
+    let d = done(eq.read_at(&f, vec![0u8; 16].into_boxed_slice(), 0).unwrap());
+    assert_eq!(d.result.unwrap(), 16);
+    assert_eq!(&*d.buf, &expect[..16]);
+    let d = done(eq.read_at(&f, vec![0u8; 8], 0).unwrap());
+    assert_eq!(d.result.unwrap(), 8);
+    let mut v = d.buf;
+    v.resize(4096, 0);
+    let p = v.as_ptr();
+    let d = done(eq.read_at(&f, v, 0).unwrap());
+    assert_eq!(d.result.unwrap(), expect.len());
+    assert_eq!(d.buf.as_ptr(), p);
+    assert_eq!(d.buf.len(), 4096);
+    assert_eq!(d.buf[..expect.len()], expect[..]);
+    eq.close(T5).unwrap();
+}
+
+#[test]
+fn completion_orders() {
+    const THREADS: usize = 8;
+    const OPS: usize = 10_000;
+    const BATCH: usize = 16;
+    const SIZE: usize = 32;
+    for mode in MODES {
+        for order in [
+            CompletionOrder::Fifo,
+            CompletionOrder::Lifo,
+            CompletionOrder::Random(0x5eed),
+        ] {
+            let mem = Arc::new(MemDfs::new());
+            mem.complete_order(order);
+            let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+            let f = Arc::new(dfs.create("/f").unwrap());
+            let eq = queue(&mem, mode);
+            let threads: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let (eq, f) = (eq.clone(), f.clone());
+                    std::thread::spawn(move || {
+                        let per = OPS / THREADS;
+                        let mut i = 0;
+                        while i < per {
+                            let n = BATCH.min(per - i);
+                            let slots: Vec<usize> = (i..i + n).map(|k| t * per + k).collect();
+                            // Writes of each slot's own bytes, waited for in
+                            // reverse order.
+                            let writes: Vec<_> = slots
+                                .iter()
+                                .map(|s| {
+                                    let data = pattern(SIZE, *s as u8);
+                                    eq.write_at(&f, data, (s * SIZE) as u64).unwrap()
+                                })
+                                .collect();
+                            for (w, s) in writes.into_iter().rev().zip(slots.iter().rev()) {
+                                let d = done(w);
+                                d.result.unwrap();
+                                assert_eq!(d.buf, pattern(SIZE, *s as u8));
+                            }
+                            let reads: Vec<_> = slots
+                                .iter()
+                                .map(|s| {
+                                    eq.read_at(&f, vec![0u8; SIZE], (s * SIZE) as u64).unwrap()
+                                })
+                                .collect();
+                            for (r, s) in reads.into_iter().zip(&slots) {
+                                let d = done(r);
+                                assert_eq!(d.result.unwrap(), SIZE);
+                                assert_eq!(d.buf, pattern(SIZE, *s as u8));
+                            }
+                            i += n;
+                        }
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            assert_eq!(eq.in_flight(), 0);
+            assert_eq!(mem.queued_events(), (0, 0));
+            let st = eq.stats();
+            assert_eq!(st.submitted, (2 * OPS) as u64);
+            assert_eq!(st.submitted, st.completed);
+            eq.close(T5).unwrap();
+        }
+    }
+}

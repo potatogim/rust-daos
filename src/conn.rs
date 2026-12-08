@@ -2268,7 +2268,10 @@ impl Hooks {
 /// typed and kept here until a job takes it.
 ///
 /// Running an item means dropping it on the helper thread.
-#[cfg_attr(not(all(test, feature = "mock")), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "eq", all(test, feature = "mock"))),
+    allow(dead_code)
+)]
 pub(crate) enum Work {
     /// The last handle of a mount; its drop unmounts. Held for that drop
     /// only.
@@ -2490,6 +2493,11 @@ pub(crate) struct Registry {
     pub(crate) helper_fails: Arc<AtomicUsize>,
     #[cfg(all(test, feature = "mock"))]
     pub(crate) hooks: Arc<Hooks>,
+    /// Raised while a `close_all` runs and for good by `shutdown`; every
+    /// event queue of the backend refuses submits while it is not 0.
+    /// Written only under the registry lock; read under a queue's mutex.
+    #[cfg(feature = "eq")]
+    pub(crate) submits_closed: AtomicUsize,
 }
 
 impl Default for Registry {
@@ -2506,6 +2514,8 @@ impl Default for Registry {
             helper_fails: Arc::default(),
             #[cfg(all(test, feature = "mock"))]
             hooks: Arc::default(),
+            #[cfg(feature = "eq")]
+            submits_closed: AtomicUsize::new(0),
         }
     }
 }

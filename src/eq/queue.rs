@@ -11,13 +11,18 @@
 //! condition holds, and the helper then calls `daos_eq_destroy` once,
 //! never with the force flag.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use super::block::BlockRef;
+use super::buf::{IoBuf, IoBufMut};
+use super::op::Submit;
 use super::options::{EqOptions, Reaper};
+use super::stats::{Counters, EqStats};
 use crate::conn::require;
 use crate::error::{Error, Result, HELPER_THREAD};
 use crate::fork::Stamp;
@@ -52,12 +57,28 @@ pub(crate) enum Destroy {
     Done(Result<()>),
 }
 
+/// An operation in the table of its queue.
+pub(crate) struct Entry {
+    pub(crate) block: BlockRef,
+    /// `daos_event_fini` failed: the entry stays for good.
+    pub(crate) stuck: bool,
+}
+
 /// The state under the admission mutex of a queue.
 pub(crate) struct QueueState {
     pub(crate) life: Life,
-    /// Admitted work that is not yet, or no longer, in flight; it holds the
-    /// queue open like work in flight.
+    /// Submits between their admission and their table entry, or their
+    /// undo; they hold the queue open like work in flight.
     pub(crate) reservations: usize,
+    /// Operations in flight by id; the first entry is the oldest.
+    pub(crate) table: BTreeMap<u64, Entry>,
+    /// Ids whose event test at submit failed, for the poll owner.
+    pub(crate) untested: Vec<u64>,
+    /// Blocks removed while a native poll of another thread was in
+    /// progress; the poll drops them when it ends.
+    pub(crate) kept: Vec<BlockRef>,
+    /// A native poll is in progress (the poll ownership).
+    pub(crate) polling: bool,
     /// The reaper thread runs (thread mode).
     pub(crate) reaper_running: bool,
     pub(crate) destroy: Destroy,
@@ -72,17 +93,36 @@ pub(crate) struct QueueState {
 impl QueueState {
     /// Nothing of the queue is admitted or in flight.
     pub(crate) fn idle(&self) -> bool {
-        self.reservations == 0
+        self.reservations == 0 && self.table.is_empty()
+    }
+
+    /// Work in flight for a `Busy`: entries and reservations.
+    pub(crate) fn busy_count(&self) -> usize {
+        self.table.len() + self.reservations
     }
 
     /// The destroy condition: closed for good, nothing admitted or in
-    /// flight, no reaper, and no destroy started.
+    /// flight, no poll in progress, no reaper, and no destroy started.
     pub(crate) fn destroy_ready(&self) -> bool {
         self.life == Life::Closed
             && self.idle()
+            && !self.polling
             && !self.reaper_running
             && matches!(self.destroy, Destroy::NotStarted)
     }
+
+    /// The reaper may leave: no submit for good, nothing admitted, and
+    /// nothing in flight but stuck entries.
+    pub(crate) fn reaper_may_leave(&self) -> bool {
+        self.life == Life::Closed && self.reservations == 0 && self.table.values().all(|e| e.stuck)
+    }
+}
+
+/// Identities of operations, unique in the process.
+static NEXT_OP: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_op_id() -> u64 {
+    NEXT_OP.fetch_add(1, Ordering::SeqCst)
 }
 
 /// One native event queue, shared by its handles, its reaper thread and,
@@ -99,9 +139,15 @@ pub(crate) struct EqInner {
     /// Operations in flight, for the accessor.
     in_flight: AtomicUsize,
     /// Operations whose `Op` was dropped before they completed.
-    abandoned: AtomicUsize,
+    pub(crate) abandoned: AtomicUsize,
+    pub(crate) counters: Counters,
+    /// The origin of the oldest-operation counter.
+    pub(crate) base: Instant,
     state: Mutex<QueueState>,
     pub(crate) cv: Condvar,
+    /// Blocks of this queue that were freed, for tests.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) freed: Arc<AtomicUsize>,
 }
 
 impl EqInner {
@@ -109,8 +155,89 @@ impl EqInner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn gauges(&self) -> &Gauges {
+    pub(crate) fn gauges(&self) -> &Gauges {
         &self.backend.registry().gauges
+    }
+
+    /// The native handle.
+    pub(crate) fn eqh(&self) -> daos_handle_t {
+        self.eqh
+    }
+
+    /// Put `block` in the table under the mutex `s`.
+    pub(crate) fn enter_table(&self, s: &mut QueueState, block: BlockRef) {
+        let h = block.header();
+        let (id, len) = (h.id, h.len);
+        s.table.insert(
+            id,
+            Entry {
+                block,
+                stuck: false,
+            },
+        );
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        Gauges::up(&self.gauges().async_in_flight);
+        self.counters
+            .in_flight_bytes
+            .fetch_add(len as u64, Ordering::SeqCst);
+        self.update_oldest(s);
+        self.cv.notify_all();
+    }
+
+    /// Take the entry `id` out of the table under the mutex `s`.
+    pub(crate) fn leave_table(&self, s: &mut QueueState, id: u64) -> Option<BlockRef> {
+        let e = s.table.remove(&id)?;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        Gauges::down(&self.gauges().async_in_flight);
+        self.counters
+            .in_flight_bytes
+            .fetch_sub(e.block.header().len as u64, Ordering::SeqCst);
+        self.update_oldest(s);
+        self.cv.notify_all();
+        Some(e.block)
+    }
+
+    fn update_oldest(&self, s: &QueueState) {
+        let first = s.table.values().next().map(|e| e.block.header().started);
+        self.counters.set_oldest(self.base, first);
+    }
+
+    /// Keep this queue on the registry's `held` list (a stuck entry).
+    pub(crate) fn hold(self: &Arc<Self>) {
+        let mut lists = self.backend.registry().deferred.queues();
+        if !lists.held.iter().any(|q| Arc::ptr_eq(q, self)) {
+            lists.held.push(Arc::clone(self));
+        }
+    }
+
+    /// The statistics of the queue.
+    pub(crate) fn stats(&self) -> EqStats {
+        let c = &self.counters;
+        let l = |a: &AtomicU64| a.load(Ordering::SeqCst);
+        EqStats {
+            submitted: l(&c.submitted),
+            completed: l(&c.completed),
+            failed: l(&c.failed),
+            rejected: l(&c.rejected),
+            queue_full: l(&c.queue_full),
+            in_flight: self.in_flight.load(Ordering::SeqCst),
+            in_flight_bytes: l(&c.in_flight_bytes),
+            abandoned: self.abandoned.load(Ordering::SeqCst),
+            stuck: c.stuck.load(Ordering::SeqCst),
+            oldest_in_flight: if self.stamp.is_foreign() {
+                None
+            } else {
+                c.oldest_at(self.base, crate::gate::now())
+            },
+            claimed_at_submit: l(&c.claimed_at_submit),
+            event_test_errors: l(&c.event_test_errors),
+            poll_errors: l(&c.poll_errors),
+            fini_errors: l(&c.fini_errors),
+            expired_waits: l(&c.expired_waits),
+            waker_panics: l(&c.waker_panics),
+            drop_panics: l(&c.drop_panics),
+            destroy_pending: c.destroy_pending.load(Ordering::SeqCst),
+        }
     }
 
     /// Close for good under the admission mutex `s`.
@@ -159,6 +286,7 @@ impl EqInner {
     /// holds.
     pub(crate) fn mark_started(&self, s: &mut QueueState) {
         s.destroy = Destroy::Started;
+        self.counters.destroy_pending.store(true, Ordering::SeqCst);
         Gauges::up(&self.gauges().queue_destroys_pending);
     }
 
@@ -181,7 +309,10 @@ impl EqInner {
             Err(Error::daos("daos_eq_destroy", rc))
         };
         Gauges::down(&g.queue_destroys_pending);
-        self.lock().destroy = Destroy::Done(result);
+        let mut s = self.lock();
+        s.destroy = Destroy::Done(result);
+        self.counters.destroy_pending.store(false, Ordering::SeqCst);
+        drop(s);
         self.cv.notify_all();
     }
 
@@ -193,7 +324,9 @@ impl EqInner {
             let mut lists = registry.deferred.queues();
             let mut s = self.lock();
             self.close_now(&mut s);
-            if !matches!(s.destroy, Destroy::Done(_)) {
+            if !matches!(s.destroy, Destroy::Done(_))
+                && !lists.held.iter().any(|q| Arc::ptr_eq(q, self))
+            {
                 lists.held.push(Arc::clone(self));
             }
             s.destroy_ready()
@@ -273,9 +406,17 @@ pub(crate) fn create(backend: Arc<dyn Raw>, stamp: Stamp, options: &EqOptions) -
         closed: AtomicBool::new(false),
         in_flight: AtomicUsize::new(0),
         abandoned: AtomicUsize::new(0),
+        counters: Counters::default(),
+        base: crate::gate::now(),
+        #[cfg(all(test, feature = "mock"))]
+        freed: Arc::default(),
         state: Mutex::new(QueueState {
             life: Life::Open,
             reservations: 0,
+            table: BTreeMap::new(),
+            untested: Vec::new(),
+            kept: Vec::new(),
+            polling: false,
             reaper_running: thread,
             destroy: Destroy::NotStarted,
             ask_refused: 0,
@@ -384,19 +525,50 @@ impl Eq {
 
     /// Reap completed operations on this thread ([`Reaper::Caller`] only),
     /// waiting at most `wait` for the first one; returns how many were
-    /// reaped. With nothing in flight it returns `Ok(0)` at once.
+    /// reaped. With nothing in flight it returns `Ok(0)` at once. A wait of
+    /// zero still reaps what is ready, with one non-blocking poll, unless
+    /// another thread polls the queue at that moment. The wakers of the
+    /// reaped operations and the destructors of their dropped buffers run
+    /// on this thread, after it gave up the poll.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] in thread mode, [`Error::Forked`] in a
-    /// fork child.
+    /// fork child, [`Error::Daos`] with `op` `"daos_eq_poll"` when the poll
+    /// failed.
     pub fn poll(&self, wait: Duration) -> Result<usize> {
         self.stamp.check_cold()?;
         if self.inner.options.reaper == Reaper::Thread {
             return Err(Error::InvalidArgument("Eq::poll needs Reaper::Caller"));
         }
-        let _ = wait;
-        Ok(0)
+        let deadline = Deadline::after(wait);
+        super::reap::caller_loop(&self.inner, &deadline, false, |s, n| {
+            n > 0 || s.table.is_empty()
+        })
+    }
+
+    /// Read `buf.len()` bytes at `offset` of `file` into `buf`. The result
+    /// is the count, as [`File::read_at`](crate::File::read_at) returns
+    /// it. A refused submit gives the buffer back in [`Rejected`](super::Rejected).
+    pub fn read_at<B: IoBufMut>(
+        &self,
+        file: &crate::File,
+        buf: B,
+        offset: u64,
+    ) -> Submit<usize, B> {
+        super::file::read_at(self.stamp, &self.inner, file, buf, offset)
+    }
+
+    /// Write all of `buf` at `offset` of `file`, as
+    /// [`File::write_all_at`](crate::File::write_all_at) does. A refused
+    /// submit gives the buffer back in [`Rejected`](super::Rejected).
+    pub fn write_at<B: IoBuf>(&self, file: &crate::File, buf: B, offset: u64) -> Submit<(), B> {
+        super::file::write_at(self.stamp, &self.inner, file, buf, offset)
+    }
+
+    /// The counters of the queue; atomic reads only.
+    pub fn stats(&self) -> EqStats {
+        self.inner.stats()
     }
 
     /// Close the queue and destroy it, waiting at most `timeout`.
@@ -435,10 +607,18 @@ impl Eq {
                 Life::Draining(n) => Life::Draining(n + 1),
                 _ => Life::Draining(1),
             };
+            if q.options.reaper == Reaper::Caller {
+                // The closer reaps while it waits.
+                drop(s);
+                let _ = super::reap::caller_loop(&self.inner, &deadline, true, |s, _| {
+                    s.life == Life::Closed || s.idle()
+                });
+                s = q.lock();
+            }
             s = deadline.wait(&q.cv, s, |s| s.life == Life::Closed || s.idle());
             if s.life != Life::Closed {
                 if !s.idle() {
-                    let left = s.reservations;
+                    let left = s.busy_count();
                     s.life = match s.life {
                         Life::Draining(n) if n > 1 => Life::Draining(n - 1),
                         _ => Life::Open,
