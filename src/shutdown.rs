@@ -794,7 +794,16 @@ mod tests {
                 testing::set_clock(Some(base + HOUR));
             }
         });
+        // The call returns at its deadline while the second try of the
+        // container may still run; it ends before the mount is used again.
+        let (done_tx, done_rx) = signal();
+        hooks(&m).record("HelperItemDone", move |a| {
+            if *a.downcast_ref::<u64>().unwrap() == target {
+                let _ = done_tx.try_send(());
+            }
+        });
         let r = m.close_all(T5);
+        wait(&done_rx);
         assert_eq!(remaining(&r), (1, 1, 1), "{r:?}");
         assert_eq!(closed(&r), (0, 1, 1));
         assert!(is_busy(&r.first_error) && r.timed_out);
@@ -1175,7 +1184,16 @@ mod tests {
                 testing::set_clock(Some(base + HOUR));
             }
         });
+        // The call returns at its deadline while the second try of the
+        // container may still run; it ends before the mount is used again.
+        let (done_tx, done_rx) = signal();
+        hooks(&m).record("HelperItemDone", move |a| {
+            if *a.downcast_ref::<u64>().unwrap() == target {
+                let _ = done_tx.try_send(());
+            }
+        });
         let r = m.shutdown(T5);
+        wait(&done_rx);
         assert_eq!(remaining(&r), (1, 1, 1), "{r:?}");
         let calls = m.calls_total();
         assert!(matches!(
@@ -1731,8 +1749,18 @@ mod tests {
                 testing::set_clock(Some(base + HOUR));
             }
         });
+        // The call returns at its deadline while the second try of the
+        // container may still run; its checks are noted before the notes are
+        // taken.
+        let (done_tx, done_rx) = signal();
+        hooks(&m).record("HelperItemDone", move |a| {
+            if *a.downcast_ref::<u64>().unwrap() == target {
+                let _ = done_tx.try_send(());
+            }
+        });
         testing::start_notes();
         m.close_all(T5);
+        wait(&done_rx);
         let notes = testing::take_notes();
         let call = notes
             .iter()
