@@ -748,6 +748,18 @@ fn optional_functions_are_resolved_one_by_one() {
     }
     // The layout calls need neither of the two.
     assert_eq!(dfs.layout("/d/f").unwrap().chunk_size, 1 << 20);
+    // A move to a new name reaches the lookup of dfs_move, which is absent;
+    // nothing moves. (A replace ends earlier: this mount does not know
+    // whether it runs with DTX.)
+    match dfs.rename("/d/f", "/d/g") {
+        Err(Error::MissingSymbol { name, library, .. }) => {
+            assert_eq!(name, "dfs_move");
+            assert!(library.ends_with("feweropt/libdfs_mock.so"), "{library}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(dfs.read("/d/f").unwrap(), b"bytes");
+    assert!(!dfs.exists("/d/g").unwrap());
     dfs.close(T).unwrap();
 }
 

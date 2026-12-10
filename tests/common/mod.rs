@@ -602,7 +602,7 @@ pub enum MockVariant {
     /// Lacks the `daos_kv_*` group.
     NoKv,
     /// Lacks some of the libdfs functions that are resolved one by one
-    /// (`dfs_query`, `dfs_readdirplus`).
+    /// (`dfs_query`, `dfs_readdirplus`, `dfs_move`).
     FewerOptional,
     /// Has `dfs_connect_snap`, by which the crate recognises DAOS 2.8 (the
     /// other variants look like DAOS 2.6.4, `NoReinit` like an older one).
@@ -670,7 +670,11 @@ pub fn build_mocks(root: &Path) -> bool {
             dfs.arg("-DWITH_CONNECT_SNAP");
         }
         if matches!(v, MockVariant::FewerOptional) {
-            dfs.args(["-DOMIT_DFS_QUERY", "-DOMIT_DFS_READDIRPLUS"]);
+            dfs.args([
+                "-DOMIT_DFS_QUERY",
+                "-DOMIT_DFS_READDIRPLUS",
+                "-DOMIT_DFS_MOVE",
+            ]);
         }
         dfs.arg("-o")
             .arg(dir.join("libdfs_mock.so"))

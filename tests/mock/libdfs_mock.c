@@ -11,9 +11,9 @@
 // fails with EINVAL on a container that is not a POSIX container.
 //
 // Build variants: -DOMIT_DFS_STAT leaves out a required symbol;
-// -DOMIT_DFS_QUERY and -DOMIT_DFS_READDIRPLUS leave out optional ones;
-// -DWITH_CONNECT_SNAP adds dfs_connect_snap, the function by which the
-// crate recognises DAOS 2.8.
+// -DOMIT_DFS_QUERY, -DOMIT_DFS_READDIRPLUS and -DOMIT_DFS_MOVE leave out
+// optional ones; -DWITH_CONNECT_SNAP adds dfs_connect_snap, the function by
+// which the crate recognises DAOS 2.8.
 //
 // A POSIX container keeps the dfs_attr_t it was created with (in
 // libdaos_mock). dfs_mount refuses a container created with DFS_BALANCED
@@ -936,6 +936,7 @@ mock_last_move(char *buf, size_t len)
 	return n;
 }
 
+#ifndef OMIT_DFS_MOVE
 /*
  * Move an entry, replacing a file or an empty directory under the new name.
  * Entries below a moved directory follow it.
@@ -998,6 +999,7 @@ dfs_move(dfs_t *dfs, dfs_obj_t *parent, const char *name, dfs_obj_t *new_parent,
 	pthread_mutex_unlock(&lock);
 	return rc;
 }
+#endif
 
 /*
  * The setters of the defaults of a directory. As libdfs: only a directory
