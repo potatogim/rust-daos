@@ -3016,12 +3016,14 @@ mod mount_tests {
     fn dtx_variable_values() {
         for flag in [false, true] {
             assert_eq!(apply_bool_variable(flag, None), flag);
-            for off in ["0", " 0", "+0", "-0", "00", "\t\n 0", "-000"] {
+            for off in [
+                "0", " 0", "+0", "-0", "00", "\t\n 0", "-000", "\x0b0", " +00",
+            ] {
                 assert!(!apply_bool_variable(flag, Some(off.as_bytes())), "{off:?}");
             }
             let huge = "9".repeat(30);
             for on in [
-                "", " ", "0 ", "false", "0x0", "1", "-1", "+", "0.0", "0\0", &huge,
+                "", " ", "0 ", "false", "0x0", "1", "-1", "+", "0.0", "0\0", "0off", &huge,
             ] {
                 assert!(apply_bool_variable(flag, Some(on.as_bytes())), "{on:?}");
             }
