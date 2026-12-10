@@ -95,6 +95,31 @@ pub fn daos_tool(args: &[&str]) -> std::process::Output {
     }
 }
 
+/// The words of `RUST_DAOS_CASE_WRAPPER`; empty when it is unset, empty or
+/// only blanks. The runner and the case children decide by this alone.
+pub fn case_wrapper() -> Vec<String> {
+    std::env::var("RUST_DAOS_CASE_WRAPPER")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(String::from)
+        .collect()
+}
+
+/// The command that starts the child of one case: the test binary, or,
+/// when `RUST_DAOS_CASE_WRAPPER` names words, those words followed by the
+/// test binary. Every case child is started through this function; the
+/// helper processes a case starts itself are not.
+fn case_command(exe: &Path, wrapper: &[String]) -> Command {
+    match wrapper.split_first() {
+        Some((program, args)) => {
+            let mut cmd = Command::new(program);
+            cmd.args(args).arg(exe);
+            cmd
+        }
+        None => Command::new(exe),
+    }
+}
+
 /// Entry point of a `harness = false` test binary.
 ///
 /// `prepare` runs once in the parent and returns environment variables passed
@@ -154,13 +179,38 @@ pub fn run_main(cases: &[Case], prepare: impl FnOnce() -> Vec<(String, String)>)
             .and_then(|v| v.parse().ok())
             .unwrap_or(600),
     );
+    // A wrapper of the case children (a memory checker), and the case that
+    // proves it is applied: that case passes only with the status the
+    // wrapper ends with when it reported an error.
+    let wrapper = case_wrapper();
+    let control = std::env::var("RUST_DAOS_CASE_WRAPPER_CONTROL")
+        .ok()
+        .filter(|v| !v.is_empty());
+    // The status of a reported error: 1 to 255, but not 0, that of a clean
+    // run, nor SKIP, that of a skipped case, since a control passed with
+    // either would prove nothing. Any other value stops the run before the
+    // first case.
+    let control_status: Option<i32> = match std::env::var_os("RUST_DAOS_CASE_WRAPPER_STATUS") {
+        None => None,
+        Some(v) => match v.to_str().and_then(|v| v.trim().parse::<i32>().ok()) {
+            Some(n) if (1..=255).contains(&n) && n != SKIP => Some(n),
+            _ => {
+                println!(
+                    "RUST_DAOS_CASE_WRAPPER_STATUS must be a number from 1 to 255 other than \
+                     {SKIP}, not {v:?}"
+                );
+                std::process::exit(101);
+            }
+        },
+    };
+    let mut control_ok = false;
     println!("\nrunning {} tests (one subprocess each)", selected.len());
     let (mut passed, mut failed, mut skipped) = (0, 0, 0);
     let mut failures = Vec::new();
     let mut skips: Vec<(String, &str)> = Vec::new();
     let start = Instant::now();
     for c in &selected {
-        let mut cmd = Command::new(&exe);
+        let mut cmd = case_command(&exe, &wrapper);
         cmd.env("RUST_DAOS_CASE", c.name)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -212,6 +262,18 @@ pub fn run_main(cases: &[Case], prepare: impl FnOnce() -> Vec<(String, String)>)
                 }
             }
         }
+        if control.as_deref() == Some(c.name) && status != Some(SKIP) {
+            if control_status.is_some() && status == control_status {
+                control_ok = true;
+                status = Some(0);
+            } else {
+                err.push_str(&format!(
+                    "\nthe control case ended with {status:?}, not with the status of a \
+                     reported error ({control_status:?}): the wrapper did not check it\n"
+                ));
+                status = None;
+            }
+        }
         match status {
             Some(0) => {
                 passed += 1;
@@ -237,6 +299,16 @@ pub fn run_main(cases: &[Case], prepare: impl FnOnce() -> Vec<(String, String)>)
                 println!("    | {l}");
             }
         }
+    }
+    if !wrapper.is_empty() && !control_ok {
+        failed += 1;
+        let why = format!(
+            "RUST_DAOS_CASE_WRAPPER is set, but the case named by \
+             RUST_DAOS_CASE_WRAPPER_CONTROL ({control:?}) with RUST_DAOS_CASE_WRAPPER_STATUS \
+             ({control_status:?}) did not run and pass"
+        );
+        println!("{why}");
+        failures.push(("RUST_DAOS_CASE_WRAPPER_CONTROL", String::new(), why));
     }
     for (name, out, err) in &failures {
         println!("\n---- {name} stdout ----\n{out}\n---- {name} stderr ----\n{err}");
@@ -1404,6 +1476,14 @@ impl MockCtl {
         let c = std::ffi::CString::new(op).unwrap();
         // SAFETY: NUL-terminated name.
         unsafe { f(c.as_ptr()) as u64 }
+    }
+
+    /// Read one byte of memory that was freed: what a memory checker must
+    /// report.
+    pub fn read_after_free(&self) -> u8 {
+        let f: unsafe extern "C" fn() -> libc::c_uchar = self.sym("mock_read_after_free");
+        // SAFETY: no arguments; the read happens inside the mock.
+        unsafe { f() }
     }
 
     /// Call the mock's daos_fini / daos_init directly (not through the crate).

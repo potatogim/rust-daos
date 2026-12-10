@@ -3652,6 +3652,19 @@ mod queues {
         drop(dfs);
     }
 
+    /// The case that proves the other cases run under the checker named by
+    /// `RUST_DAOS_CASE_WRAPPER`: it reads freed memory and returns as if
+    /// nothing happened. The runner counts it as passed only when its child
+    /// ended with `RUST_DAOS_CASE_WRAPPER_STATUS`.
+    pub(crate) fn eq_checker_reports_a_read_after_free() {
+        if case_wrapper().is_empty() {
+            skip("runs only under RUST_DAOS_CASE_WRAPPER");
+        }
+        init_mock(MockVariant::Full);
+        let ctl = MockCtl::open(MockVariant::Full);
+        println!("read after free: {}", ctl.read_after_free());
+    }
+
     pub(crate) fn fork_child_refuses_queues() {
         let (ctl, dfs) = setup();
         let file = dfs.create("/forked").unwrap();
@@ -4042,6 +4055,10 @@ fn main() {
         case(
             "eq_shutdown_through_the_library",
             queues::eq_shutdown_through_the_library,
+        ),
+        case(
+            "eq_checker_reports_a_read_after_free",
+            queues::eq_checker_reports_a_read_after_free,
         ),
         case(
             "fork_child_refuses_queues",

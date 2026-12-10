@@ -74,6 +74,33 @@ jobs:
       - run: cargo test --no-default-features
       - run: cargo test --features eq
 
+  # The event queue cases of the C mock under memcheck: a case fails on an
+  # invalid read or write, a use of uninitialised memory or memory
+  # definitely lost. The control case reads freed memory on purpose and
+  # passes only when the checker reported it.
+  valgrind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUST_DAOS_REQUIRE_MOCK: "1"
+      RUST_DAOS_EQ_OPS: "200"
+      RUST_DAOS_CASE_TIMEOUT: "1200"
+      RUST_DAOS_CASE_WRAPPER_STATUS: "99"
+      RUST_DAOS_CASE_WRAPPER_CONTROL: eq_checker_reports_a_read_after_free
+      RUST_DAOS_CASE_WRAPPER: >-
+        valgrind -q --error-exitcode=99 --leak-check=full
+        --errors-for-leak-kinds=definite --show-leak-kinds=definite
+        --track-origins=yes --num-callers=40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+      - run: sudo apt-get update && sudo apt-get install -y valgrind
+      - run: cargo test --features eq --test dlopen_mock -- eq_
+
   msrv:
     runs-on: ubuntu-latest
     steps:

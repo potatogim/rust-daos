@@ -164,6 +164,33 @@ sets the number of operations of the stress parts (2,000 by default, at least
 variant built with `-DNO_EQ` lacks the seven functions;
 `queue_functions_are_optional_at_load` loads it.
 
+The CI job `valgrind` runs these cases under memcheck:
+
+```sh
+RUST_DAOS_REQUIRE_MOCK=1 RUST_DAOS_EQ_OPS=200 RUST_DAOS_CASE_TIMEOUT=1200 \
+RUST_DAOS_CASE_WRAPPER_STATUS=99 \
+RUST_DAOS_CASE_WRAPPER_CONTROL=eq_checker_reports_a_read_after_free \
+RUST_DAOS_CASE_WRAPPER="valgrind -q --error-exitcode=99 --leak-check=full --errors-for-leak-kinds=definite --show-leak-kinds=definite --track-origins=yes --num-callers=40" \
+    cargo test --features eq --test dlopen_mock -- eq_
+```
+
+`RUST_DAOS_CASE_WRAPPER` is split at white space and put in front of the
+test binary for every case child; the helper processes a case starts
+itself are not wrapped. A case fails when the checker reports an invalid
+read or write, a use of uninitialised memory or memory definitely lost;
+memory still reachable at the exit is not an error. The case named by
+`RUST_DAOS_CASE_WRAPPER_CONTROL` reads freed memory on purpose and is
+counted as passed only when its child ended with
+`RUST_DAOS_CASE_WRAPPER_STATUS`, a number from 1 to 255 other than 77,
+the status of a skipped case (any other value stops the run before the
+first case); without the wrapper
+(unset, empty or only blanks, for the runner and the case alike) it is
+skipped. With
+the wrapper set, the run fails unless that case ran and passed, so a
+wrapper that is not applied cannot pass. `fork_child_refuses_queues` is
+left out of the run by its name: its child ends with `_exit` and cannot
+free what it holds.
+
 ## Symbolic links
 
 The crate creates no symbolic links. `links_types_and_layout` (`real_daos`)

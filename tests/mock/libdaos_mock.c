@@ -3353,6 +3353,21 @@ mock_eq_note_sum(uint64_t sum)
 	pthread_mutex_unlock(&eq_lock);
 }
 
+/* Allocates, frees and reads one byte: the error a memory checker must
+ * report. Called only by the case that proves the checker runs. */
+static unsigned char *volatile freed_byte;
+
+unsigned char
+mock_read_after_free(void)
+{
+	freed_byte = malloc(1);
+	if (!freed_byte)
+		abort();
+	freed_byte[0] = 1;
+	free(freed_byte);
+	return freed_byte[0];
+}
+
 #ifdef NO_EQ
 
 int
