@@ -407,6 +407,12 @@ What to know:
   writers from changing the two entries and the directories of both paths
   until the call returns; atomic replacement is promised only with `Dtx` and
   under that condition.
+- This includes the destination's parent directory and the directories
+  above it. If another client removes or replaces one of them while a move
+  runs, the move can return `Ok` and leave the entry unreachable: a file
+  moved by `rename` with and without DTX, and a directory moved by
+  `rename_dir`, which needs DTX, with everything below it. Do not remove a
+  directory that another client may be moving entries into.
 - Without DTX libdfs enters the new name and then removes the old one. A
   failure in between leaves two names that share one object. Reads and
   writes work through either; `remove_file` on one empties the object, so

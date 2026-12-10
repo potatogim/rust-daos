@@ -32,8 +32,14 @@ impl Dfs {
     /// The checks and the move are separate requests to the servers: the
     /// caller must keep other writers from changing the two entries and the
     /// directories of both paths (creating the destination, moving a
-    /// directory on either path) until the call returns. Atomic
-    /// replacement is promised only on a mount whose
+    /// directory on either path) until the call returns. This includes the
+    /// directory that will hold `to` and every directory above it: if
+    /// another client removes or replaces one of them after this call
+    /// resolved the path, libdfs still moves the entry into the directory
+    /// object it was given. The call can then return `Ok` and leave the
+    /// file under neither name that can be opened; it can also fail, for
+    /// example with `ENOENT`. This happens with and without DTX.
+    /// Atomic replacement is promised only on a mount whose
     /// [`effective_consistency`](Dfs::effective_consistency) is
     /// [`EffectiveConsistency::Dtx`], and under that condition.
     ///
@@ -106,8 +112,13 @@ impl Dfs {
     ///
     /// The checks and the move are separate requests to the servers: the
     /// caller must keep other writers from changing the two entries and the
-    /// directories of both paths until the call returns. Atomic replacement
-    /// is promised only under that condition.
+    /// directories of both paths until the call returns. This includes the
+    /// directory that will hold `to` and every directory above it: if
+    /// another client removes or replaces one of them after this call
+    /// resolved the path, the call can return `Ok` and leave the moved
+    /// directory, with everything below it, unreachable; it can also fail,
+    /// for example with `ENOENT`. The DTX this call needs does not prevent
+    /// this. Atomic replacement is promised only under that condition.
     ///
     /// Every move between two different entries needs a mount whose
     /// [`effective_consistency`](Dfs::effective_consistency) is

@@ -318,6 +318,12 @@ minor-version change and are listed here.
   Without DTX a failed file move can leave two names for one object; the
   documentation of `rename` gives the recovery. Symbolic links are not
   moved, and nothing moves between mounts.
+- A `rename` or `rename_dir` whose destination directory (or a directory
+  above it) is removed or replaced by another client while the call runs
+  can return `Ok` and leave the entry unreachable: a file moved by `rename`
+  with and without DTX, and a directory moved by `rename_dir`, which needs
+  DTX, with everything below it. The caller keeps other writers from
+  removing those directories until the call returns.
 - On DAOS 2.8.1 the name that a replace leaves (`rename` over a file,
   `rename_dir` over an empty directory) can be removed or moved only through
   a mount with DTX; a mount without it gets `ENOENT` although the entry
