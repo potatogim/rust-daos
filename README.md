@@ -697,8 +697,9 @@ With feature `eq`, `daos::eq::Eq` is a DAOS event queue (`daos_eq_create`).
 `Eq::read_at` and `Eq::write_at` submit a file read or write to it and return
 an `Op` at once. An `Op` is a future that needs no runtime; `Op::wait`
 waits for it without an executor. File reads and writes are the only
-operations for now, and only with the in-memory backend: use with a loaded
-DAOS library is not supported yet.
+operations for now. A queue works with the in-memory backend and with a
+loaded DAOS library; file reads and writes through a queue were run against
+DAOS 2.8.1.
 
 ```rust,ignore
 use daos::eq::{Eq, EqOptions, Waited};
@@ -717,7 +718,9 @@ thread, the program calls `Eq::poll`, `Op::wait` or `Eq::close`, which reap
 on the calling thread), the most operations in flight (`max_in_flight`,
 256; more submits are refused with `Error::QueueFull`), the operations one
 poll takes (`reap_batch`, 64) and the longest wait of one native poll
-(`poll_slice`, 1 ms). A poll with a zero wait still reaps what is ready.
+(`poll_slice`, 1 ms). The library waits in whole milliseconds, so a slice
+below one millisecond makes the queue's thread poll without sleeping while
+anything is in flight. A poll with a zero wait still reaps what is ready.
 Values out of range are `Error::InvalidArgument` before any call. A library
 without the queue functions gives `Error::MissingSymbol`, and DFS keeps
 working.
@@ -788,7 +791,8 @@ every submit returns `Error::Forked` (with the buffer, in `Rejected`), and
 clones and drops touch nothing. Contexts: DAOS tries to give each queue a
 network context of its own; when it cannot, it writes a warning to its log
 and uses the shared context, and no call of the Rust API reports which
-happened. One queue is enough for most programs.
+happened. The real-DAOS tests print which kind of context each queue got
+when the client log has warnings. One queue is enough for most programs.
 
 Statistics: `Eq::stats()` (`EqStats`, atomic reads) counts the operations
 of one queue; `stats().async_in_flight` and `stats().async_abandoned` count

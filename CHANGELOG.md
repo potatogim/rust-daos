@@ -158,7 +158,9 @@ minor-version change and are listed here.
   for the helper thread.
 - Feature `eq` (experimental): `daos::eq::Eq`, `EqOptions` and `Reaper`, an
   event queue that is created, closed and destroyed; the native destroy runs
-  on the helper thread. Only with the in-memory backend for now.
+  on the helper thread. With the loaded library and with the in-memory
+  backend; file reads and writes through a queue were run against DAOS
+  2.8.1.
 - Asynchronous file reads and writes (feature `eq`): `Eq::read_at`,
   `Eq::write_at`, `Eq::poll` and `Eq::stats`; `Op`, `Waited`, `Done`,
   `Rejected`, `Submit`, `OpId`, `IoBuf`, `IoBufMut` and `EqStats`.
@@ -313,8 +315,9 @@ minor-version change and are listed here.
   is false for a DFS `ERESTART`.
 
 ### Known limitations
-- Asynchronous I/O (feature `eq`) covers DFS file reads and writes only,
-  cannot be cancelled, and works with the in-memory backend only.
+- Asynchronous I/O (feature `eq`) covers DFS file reads and writes only and
+  cannot be cancelled. File operations through a queue were run on the
+  default file class only.
 - The checks of `rename` and `rename_dir` are not atomic with the move: the
   caller keeps other writers away from the entries and directories involved.
   Without DTX a failed file move can leave two names for one object; the

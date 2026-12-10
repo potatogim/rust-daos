@@ -35,7 +35,9 @@ pub struct EqOptions {
     /// default, from 1 to `u32::MAX`.
     pub reap_batch: usize,
     /// The longest time one native poll waits; 1 ms by default, at least
-    /// 1 microsecond.
+    /// 1 microsecond. The library waits in whole milliseconds, so a slice
+    /// below one millisecond makes the queue's thread poll without sleeping
+    /// while anything is in flight.
     pub poll_slice: Duration,
     /// Name of the reaper thread; `None`: "daos-eq". Without NUL bytes.
     pub thread_name: Option<String>,
@@ -77,7 +79,8 @@ impl EqOptions {
         self
     }
 
-    /// Set the longest wait of one native poll.
+    /// Set the longest wait of one native poll. Below one millisecond the
+    /// queue's thread polls without sleeping while anything is in flight.
     pub fn poll_slice(mut self, slice: Duration) -> Self {
         self.poll_slice = slice;
         self

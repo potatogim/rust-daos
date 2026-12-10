@@ -789,6 +789,36 @@ pub fn prepare_mocks() -> Vec<(String, String)> {
     }
 }
 
+/// Build the probe library of `tests/mock/progress_probe.c` into the
+/// directory of the mocks. `None`, with the reason printed, when no C
+/// compiler works or the build fails.
+pub fn build_probe() -> Option<PathBuf> {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("daos-c-mock");
+    std::fs::create_dir_all(&root).ok()?;
+    let out = root.join("libprogress_probe.so");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mock/progress_probe.c");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let status = Command::new(&cc)
+        .args([
+            "-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-pthread", "-o",
+        ])
+        .arg(&out)
+        .arg(&src)
+        .arg("-ldl")
+        .status();
+    match status {
+        Ok(s) if s.success() => Some(out),
+        Ok(s) => {
+            eprintln!("building the probe library failed ({s})");
+            None
+        }
+        Err(e) => {
+            eprintln!("no C compiler ({cc}) for the probe library: {e}");
+            None
+        }
+    }
+}
+
 /// Path of `libdfs_mock.so` of a variant, or skip the case.
 pub fn mock_lib(v: MockVariant) -> PathBuf {
     match std::env::var_os("RUST_DAOS_MOCK_DIR") {

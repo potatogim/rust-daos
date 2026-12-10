@@ -156,8 +156,8 @@
 //!
 //! # Event queues
 //!
-//! Feature `eq` adds the module `eq` (experimental): DAOS event queues. In
-//! this version they work with the in-memory backend only.
+//! Feature `eq` adds the module `eq` (experimental): DAOS event queues, with
+//! the loaded library and with the in-memory backend.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]

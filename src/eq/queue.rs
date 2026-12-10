@@ -511,9 +511,6 @@ impl Eq {
     /// call began is refused when it ends, and its native queue is destroyed
     /// once the call has left. In thread mode a reaper thread that cannot be
     /// started is [`Error::Unsupported`].
-    ///
-    /// The use with a loaded DAOS library is not supported yet in this
-    /// version.
     pub fn new(options: &EqOptions) -> Result<Eq> {
         let rt = crate::runtime::runtime()?;
         create(rt.backend.clone(), rt.stamp, options)

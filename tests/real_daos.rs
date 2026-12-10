@@ -9,6 +9,10 @@
 //! CRT_MRC_ENABLE=0 DAOS_POOL=tank DAOS_CONT=posix cargo test --test real_daos
 //! ```
 //!
+//! With feature `eq` the suite also runs the `eq_*` cases, which do file
+//! reads and writes through event queues; `eq_cases_are_built` fails without
+//! the feature when `RUST_DAOS_REQUIRE_EQ=1`. See tests/README.md.
+//!
 //! Every case runs in its own subprocess and works below
 //! `/daos-crate-test/<case>-<pid>-<nanos>`, removed at the end; the last case
 //! removes `/daos-crate-test` itself.
@@ -1741,8 +1745,1134 @@ fn cleanup_root() {
     dfs.close(T).unwrap();
 }
 
+// ---------------------------------------------------------------------------
+// Event queues (feature `eq`)
+
+/// Passes when the suite was built with feature `eq`. Without it the case
+/// is skipped, or fails with `RUST_DAOS_REQUIRE_EQ=1`, so that a run built
+/// without the feature cannot pass as a run of the queue cases.
+fn eq_cases_are_built() {
+    #[cfg(feature = "eq")]
+    println!("the event queue cases are built");
+    #[cfg(not(feature = "eq"))]
+    {
+        if std::env::var("RUST_DAOS_REQUIRE_EQ").as_deref() == Ok("1") {
+            panic!("RUST_DAOS_REQUIRE_EQ=1 but the suite was built without feature `eq`");
+        }
+        skip("the suite was built without feature `eq`");
+    }
+}
+
+#[cfg(feature = "eq")]
+mod queues {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    use daos::eq::{Eq, EqOptions, EqStats, IoBuf, IoBufMut, Reaper, Waited};
+    use daos::OpenOptions;
+
+    const K: usize = 4096;
+    const M: usize = 1 << 20;
+
+    /// Operations of the stress parts (`RUST_DAOS_EQ_OPS`, 2,000 by default).
+    fn ops() -> usize {
+        std::env::var("RUST_DAOS_EQ_OPS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2000)
+    }
+
+    /// The bytes at `offset..offset + len` of a file written with `seed`.
+    fn pat(offset: u64, len: usize, seed: u8) -> Vec<u8> {
+        (0..len as u64)
+            .map(|i| ((offset + i).wrapping_mul(2_654_435_761) >> 13) as u8 ^ seed)
+            .collect()
+    }
+
+    /// The client log of this case, when `RUST_DAOS_EQ_LOG_DIR` is set.
+    fn log_file() -> Option<PathBuf> {
+        let dir = std::env::var_os("RUST_DAOS_EQ_LOG_DIR")?;
+        let case = std::env::var("RUST_DAOS_CASE").unwrap_or_default();
+        Some(PathBuf::from(dir).join(format!("{case}-{}.log", std::process::id())))
+    }
+
+    /// The counts of the process when a case began.
+    struct Start {
+        queues_open: usize,
+        queues_leaked: u64,
+    }
+
+    /// Before the runtime starts: a client log of this case alone at level
+    /// WARN. Then init, connect and the case's directory.
+    fn start() -> (Env, Dfs, String, Start) {
+        if let Some(log) = log_file() {
+            std::env::set_var("D_LOG_FILE", &log);
+            std::env::set_var("D_LOG_MASK", "WARN");
+        }
+        let (e, dfs, base) = setup();
+        let info = daos::library_info().unwrap();
+        assert!(
+            info.missing_symbols.is_empty(),
+            "missing symbols: {:?}",
+            info.missing_symbols
+        );
+        let s = daos::stats();
+        let st = Start {
+            queues_open: s.queues_open,
+            queues_leaked: s.queues_leaked,
+        };
+        (e, dfs, base, st)
+    }
+
+    /// Make a queue and print which context it got, from what the client
+    /// log gained during `Eq::new`: "shared" when the warning of the
+    /// fallback to the global context was added, "own" when it was not,
+    /// "unknown" without a log to read.
+    fn queue(name: &str, o: &EqOptions) -> (Eq, &'static str) {
+        let log = log_file();
+        let before = log
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len() as usize);
+        let q = Eq::new(o).unwrap_or_else(|e| panic!("{name}: Eq::new: {e}"));
+        let ctx = match (&log, before) {
+            (Some(p), Some(b)) => match std::fs::read(p) {
+                Ok(t) if t.len() >= b => {
+                    let added = String::from_utf8_lossy(&t[b..]);
+                    if added.contains("Failed to create CART context") {
+                        "shared"
+                    } else {
+                        "own"
+                    }
+                }
+                _ => "unknown",
+            },
+            _ => "unknown",
+        };
+        println!("{name}: context: {ctx}");
+        (q, ctx)
+    }
+
+    /// The checks at the end of every queue, then its close. `submitted`:
+    /// the submits that returned `Ok` with a length above zero.
+    fn end_queue(name: &str, q: &Eq, submitted: u64) -> EqStats {
+        let t0 = Instant::now();
+        while q.in_flight() > 0 && t0.elapsed() < T {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let s = q.stats();
+        println!("{name}: {s:?}");
+        println!(
+            "{name}: claimed_at_submit {}, tests_beside_poll {}",
+            s.claimed_at_submit, s.tests_beside_poll
+        );
+        assert_eq!(s.submitted, submitted, "{name}: submitted");
+        assert_eq!(s.submitted, s.completed + s.failed, "{name}: reaped");
+        assert_eq!(s.failed, 0, "{name}: failed");
+        assert_eq!(s.poll_errors, 0, "{name}: poll_errors");
+        assert_eq!(s.event_test_errors, 0, "{name}: event_test_errors");
+        assert_eq!(s.fini_errors, 0, "{name}: fini_errors");
+        assert_eq!(s.stuck, 0, "{name}: stuck");
+        assert_eq!(q.in_flight(), 0, "{name}: in_flight");
+        assert_eq!(q.abandoned(), 0, "{name}: abandoned");
+        q.close(T).unwrap_or_else(|e| panic!("{name}: close: {e}"));
+        s
+    }
+
+    /// After every queue of the case was closed.
+    fn end(st: &Start) {
+        let s = daos::stats();
+        assert_eq!(s.queues_open, st.queues_open, "queues_open");
+        assert_eq!(s.queues_leaked, st.queues_leaked, "queues_leaked");
+    }
+
+    fn done<T: std::fmt::Debug, B>(w: Waited<T, B>) -> (Result<T, Error>, B) {
+        match w {
+            Waited::Done(d) => (d.result, d.buf),
+            Waited::Pending(_) => panic!("not completed within {T:?}"),
+            Waited::Lost(e) => panic!("lost: {e}"),
+        }
+    }
+
+    fn vm_rss() -> String {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmRSS:"))
+                    .map(|l| l.split_whitespace().skip(1).collect::<Vec<_>>().join(" "))
+            })
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    /// Counts of the I/O through the queues of a case.
+    #[derive(Default)]
+    struct Calls {
+        reads: u64,
+        writes: u64,
+    }
+
+    /// `n` writes of `size` bytes on `qs` in turn with at most `depth` in
+    /// flight, then reads of the same places and one read past the end.
+    /// Each read is compared with a blocking read of the same range.
+    #[allow(clippy::too_many_arguments)]
+    fn file_round(
+        dfs: &Dfs,
+        path: &str,
+        qs: &[Eq],
+        sub: &mut [u64],
+        calls: &mut Calls,
+        depth: usize,
+        size: usize,
+        n: usize,
+    ) {
+        let seed = (size % 251) as u8;
+        let file = dfs.create(path).unwrap();
+        let mut ring = VecDeque::new();
+        for i in 0..n {
+            let k = i % qs.len();
+            let off = (i * size) as u64;
+            let op = qs[k]
+                .write_at(&file, pat(off, size, seed), off)
+                .unwrap_or_else(|r| panic!("write {i} of {size} bytes: {}", r.error));
+            if size > 0 {
+                sub[k] += 1;
+                calls.writes += 1;
+            }
+            ring.push_back(op);
+            if ring.len() >= depth {
+                done(ring.pop_front().unwrap().wait(T)).0.unwrap();
+            }
+        }
+        for op in ring.drain(..) {
+            done(op.wait(T)).0.unwrap();
+        }
+        let len = (n * size) as u64;
+        let check = |calls: &mut Calls, off: u64, op: daos::eq::Op<usize, Vec<u8>>| {
+            let (got, buf) = done(op.wait(T));
+            let got = got.unwrap();
+            let mut twin = vec![0u8; size];
+            let want = file.read_at(&mut twin, off).unwrap();
+            if size > 0 {
+                calls.reads += 1;
+            }
+            assert_eq!(got, want, "read of {size} bytes at {off}");
+            assert_eq!(got, size.min(len.saturating_sub(off) as usize));
+            assert!(buf[..got] == twin[..want], "read of {size} bytes at {off}");
+            assert!(buf[..got] == pat(off, got, seed)[..], "read at {off}");
+        };
+        let mut ring = VecDeque::new();
+        for i in 0..=n {
+            let k = i % qs.len();
+            let off = if i < n {
+                (i * size) as u64
+            } else {
+                len.saturating_sub(size as u64 / 2)
+            };
+            let op = qs[k]
+                .read_at(&file, vec![0u8; size], off)
+                .unwrap_or_else(|r| panic!("read {i} of {size} bytes: {}", r.error));
+            if size > 0 {
+                sub[k] += 1;
+                calls.reads += 1;
+            }
+            ring.push_back((off, op));
+            if ring.len() >= depth {
+                let (off, op) = ring.pop_front().unwrap();
+                check(calls, off, op);
+            }
+        }
+        for (off, op) in ring.drain(..) {
+            check(calls, off, op);
+        }
+        file.close().unwrap();
+        dfs.remove_file(path).unwrap();
+    }
+
+    /// Both reapers, one and four queues, depth 1, 64 and 256, the sizes of
+    /// the blocking cases; the file counters rise by the calls made.
+    pub(super) fn eq_file_io() {
+        let (_e, dfs, base, st) = start();
+        let io0 = daos::stats().io;
+        let mut calls = Calls::default();
+        let mut r = 0;
+        for reaper in [Reaper::Thread, Reaper::Caller] {
+            for nq in [1usize, 4] {
+                let qs: Vec<Eq> = (0..nq)
+                    .map(|i| {
+                        queue(
+                            &format!("{reaper:?} {i} of {nq}"),
+                            &EqOptions::new().reaper(reaper),
+                        )
+                        .0
+                    })
+                    .collect();
+                let mut sub = vec![0u64; nq];
+                // (depth, size, operations)
+                let mut rounds: Vec<(usize, usize, usize)> = Vec::new();
+                for size in [0, 1, K, M - 1, M, M + 1] {
+                    rounds.push((1, size, 4));
+                }
+                for size in [0, 1, K] {
+                    rounds.push((64, size, 128));
+                }
+                rounds.push((256, K, 512));
+                // One large round at depth 64 for two of the four
+                // combinations, and 16 MiB plus 1 once: at most 64 MiB
+                // stored and 256 MiB written by the case.
+                match (reaper, nq) {
+                    (Reaper::Thread, 1) => {
+                        rounds.push((64, M - 1, 64));
+                        rounds.push((1, 16 * M + 1, 1));
+                    }
+                    (Reaper::Caller, 4) => rounds.push((64, M, 64)),
+                    _ => {}
+                }
+                for (depth, size, n) in rounds {
+                    r += 1;
+                    let path = format!("{base}/r{r}");
+                    file_round(&dfs, &path, &qs, &mut sub, &mut calls, depth, size, n);
+                }
+                for (i, q) in qs.iter().enumerate() {
+                    end_queue(&format!("{reaper:?} {i} of {nq}"), q, sub[i]);
+                }
+            }
+        }
+        let io1 = daos::stats().io;
+        println!("file calls: {} reads, {} writes", calls.reads, calls.writes);
+        assert_eq!(io1.file_read.calls - io0.file_read.calls, calls.reads);
+        assert_eq!(io1.file_write.calls - io0.file_write.calls, calls.writes);
+        end(&st);
+        finish(dfs, &base);
+    }
+
+    /// Refused submits give the error of the blocking call and the buffer.
+    pub(super) fn eq_file_refusals() {
+        let (e, dfs, base, st) = start();
+        let p = format!("{base}/f");
+        dfs.write(&p, &pat(0, K, 1)).unwrap();
+        let (q, _) = queue("refusals", &EqOptions::new());
+        let wo = dfs.open_with(&p, OpenOptions::new().write(true)).unwrap();
+        let twin = wo.read_at(&mut [0u8; 16], 0).unwrap_err();
+        match q.read_at(&wo, vec![7u8; 16], 0) {
+            Err(r) => {
+                println!("read through a write-only handle: {}", r.error);
+                assert_eq!(format!("{:?}", r.error), format!("{twin:?}"));
+                assert_eq!(r.buf, vec![7u8; 16]);
+            }
+            Ok(op) => panic!("accepted: {op:?}"),
+        }
+        let ro = connect(&e, true);
+        let f = ro.open(&p).unwrap();
+        let twin = f.write_all_at(&[1u8; 16], 0).unwrap_err();
+        match q.write_at(&f, vec![3u8; 16], 0) {
+            Err(r) => {
+                println!("write on a read-only mount: {}", r.error);
+                assert_eq!(format!("{:?}", r.error), format!("{twin:?}"));
+                assert_eq!(r.buf, vec![3u8; 16]);
+            }
+            Ok(op) => panic!("accepted: {op:?}"),
+        }
+        let s = end_queue("refusals", &q, 0);
+        assert_eq!(s.rejected, 2);
+        drop(f);
+        drop(wo);
+        ro.close(T).unwrap();
+        assert_eq!(dfs.read(&p).unwrap(), pat(0, K, 1));
+        end(&st);
+        finish(dfs, &base);
+    }
+
+    /// Caller mode: nothing polls for a while, then the program does.
+    pub(super) fn eq_caller_mode_progress() {
+        let (_e, dfs, base, st) = start();
+        let (q, _) = queue("caller", &EqOptions::new().reaper(Reaper::Caller));
+        let file = dfs.create(&format!("{base}/f")).unwrap();
+        let size = 64 << 10;
+        let mut ops: VecDeque<_> = (0..64u64)
+            .map(|i| {
+                let off = i * size as u64;
+                q.write_at(&file, pat(off, size, 2), off).unwrap()
+            })
+            .collect();
+        thread::sleep(Duration::from_millis(200));
+        match ops.pop_front().unwrap().wait(Duration::ZERO) {
+            Waited::Pending(op) => {
+                println!("wait(0): pending");
+                done(op.wait(T)).0.unwrap();
+            }
+            Waited::Done(d) => {
+                println!("wait(0): done");
+                d.result.unwrap();
+            }
+            Waited::Lost(e) => panic!("lost: {e}"),
+        }
+        let t0 = Instant::now();
+        while q.in_flight() > 0 {
+            assert!(t0.elapsed() < T, "operations still in flight after {T:?}");
+            q.poll(T).unwrap();
+        }
+        for op in ops {
+            assert!(op.is_done());
+            done(op.wait(T)).0.unwrap();
+        }
+        let mut back = vec![0u8; 64 * size];
+        file.read_exact_at(&mut back, 0).unwrap();
+        assert!(back == pat(0, 64 * size, 2));
+        end_queue("caller", &q, 64);
+        drop(file);
+        end(&st);
+        finish(dfs, &base);
+    }
+
+    /// Many queues at once, and many made and closed one after another.
+    pub(super) fn eq_many_queues() {
+        let (_e, dfs, base, st) = start();
+        let file = dfs.create(&format!("{base}/f")).unwrap();
+        let mut off = 0u64;
+        let mut one = |q: &Eq| {
+            let op = q.write_at(&file, pat(off, K, 6), off).unwrap();
+            done(op.wait(T)).0.unwrap();
+            off += K as u64;
+        };
+        let mut qs = Vec::new();
+        for reaper in [Reaper::Thread, Reaper::Caller] {
+            for i in 0..16 {
+                let name = format!("{reaper:?} {i}");
+                let (q, _) = queue(&name, &EqOptions::new().reaper(reaper));
+                one(&q);
+                qs.push((name, q));
+            }
+        }
+        for (name, q) in &qs {
+            end_queue(name, q, 1);
+        }
+        drop(qs);
+        assert_eq!(daos::stats().queues_open, st.queues_open);
+        for r in 0..100 {
+            let reaper = if r % 2 == 0 {
+                Reaper::Thread
+            } else {
+                Reaper::Caller
+            };
+            let name = format!("round {r}");
+            let (q, _) = queue(&name, &EqOptions::new().reaper(reaper));
+            one(&q);
+            end_queue(&name, &q, 1);
+            drop(q);
+            assert_eq!(daos::stats().queues_open, st.queues_open, "round {r}");
+        }
+        let mut back = vec![0u8; off as usize];
+        file.read_exact_at(&mut back, 0).unwrap();
+        assert!(back == pat(0, off as usize, 6));
+        drop(file);
+        end(&st);
+        finish(dfs, &base);
+    }
+
+    /// Every `Op` dropped right after its submit.
+    pub(super) fn eq_abandon() {
+        let (_e, dfs, base, st) = start();
+        let n = ops();
+        let (q, _) = queue("abandon", &EqOptions::new().max_in_flight(256));
+        let file = dfs.create(&format!("{base}/f")).unwrap();
+        println!("VmRSS before: {}", vm_rss());
+        let mut full = 0u64;
+        for i in 0..n {
+            let off = (i * K) as u64;
+            let mut buf = pat(off, K, 8);
+            loop {
+                match q.write_at(&file, buf, off) {
+                    Ok(op) => {
+                        drop(op);
+                        break;
+                    }
+                    Err(r) if matches!(r.error, Error::QueueFull { .. }) => {
+                        full += 1;
+                        buf = r.buf;
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(r) => panic!("write {i}: {}", r.error),
+                }
+            }
+        }
+        let t0 = Instant::now();
+        while q.in_flight() > 0 || q.abandoned() > 0 {
+            assert!(
+                t0.elapsed() < T,
+                "in_flight {}, abandoned {}",
+                q.in_flight(),
+                q.abandoned()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        println!("VmRSS after: {}; submits refused as full: {full}", vm_rss());
+        for i in (0..n).step_by(97) {
+            let off = (i * K) as u64;
+            let mut b = vec![0u8; K];
+            file.read_exact_at(&mut b, off).unwrap();
+            assert!(b == pat(off, K, 8), "write {i}");
+        }
+        end_queue("abandon", &q, n as u64);
+        drop(file);
+        end(&st);
+        finish(dfs, &base);
+    }
+
+    /// `Eq::close(0)` while writes run: one of three outcomes.
+    pub(super) fn eq_close_while_busy() {
+        let (_e, dfs, base, st) = start();
+        let (q, _) = queue("close while busy", &EqOptions::new());
+        let file = dfs.create(&format!("{base}/f")).unwrap();
+        let errors0 = daos::stats().deferred_release_errors;
+        let mut ops: Vec<_> = (0..64u64)
+            .map(|i| {
+                let off = i * M as u64;
+                q.write_at(&file, pat(off, M, 9), off).unwrap()
+            })
+            .collect();
+        let mut submitted = 64;
+        let stored = 64 * M;
+        let outcome = match q.close(Duration::ZERO) {
+            Ok(()) => "Ok".to_string(),
+            Err(Error::Busy {
+                async_in_flight, ..
+            }) => {
+                assert!(async_in_flight > 0);
+                // The same bytes again inside the file, so nothing more is
+                // stored and the order of the two writes does not matter.
+                let off = 0;
+                ops.push(q.write_at(&file, pat(off, K, 9), off).unwrap());
+                submitted += 1;
+                format!("Busy with async_in_flight {async_in_flight}")
+            }
+            Err(Error::TimedOut { op, .. }) => {
+                assert_eq!(op, "daos_eq_destroy");
+                match q.write_at(&file, vec![0u8; 16], 0) {
+                    Err(r) => assert!(matches!(r.error, Error::Closed), "{}", r.error),
+                    Ok(op) => panic!("accepted after the close: {op:?}"),
+                }
+                "TimedOut".to_string()
+            }
+            Err(e) => panic!("close(0): {e}"),
+        };
+        println!("close(0): {outcome}");
+        for op in ops {
+            done(op.wait(T)).0.unwrap();
+        }
+        file.close().unwrap();
+        end_queue("close while busy", &q, submitted);
+        let t0 = Instant::now();
+        while daos::stats().deferred_pending > 0 {
+            assert!(t0.elapsed() < T, "deferred work still pending");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(daos::stats().deferred_release_errors, errors0);
+        let back = dfs.read(&format!("{base}/f")).unwrap();
+        assert!(back == pat(0, stored, 9));
+        end(&st);
+        finish(dfs, &base);
+    }
+
+    /// A buffer that records whether the thread that drops it made it.
+    struct Tracked {
+        data: Vec<u8>,
+        owner: thread::ThreadId,
+        same: Arc<AtomicUsize>,
+        other: Arc<AtomicUsize>,
+    }
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            if thread::current().id() == self.owner {
+                self.same.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.other.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    // SAFETY: the bytes are those of a `Vec` that is never resized or
+    // replaced while the value lives, so the length and the address stay
+    // the same also when the value moves.
+    unsafe impl IoBuf for Tracked {
+        fn stable_ptr(&self) -> *const u8 {
+            self.data.as_ptr()
+        }
+        fn len(&self) -> usize {
+            self.data.len()
+        }
+    }
+
+    // SAFETY: as for `IoBuf`; nothing else writes the bytes.
+    unsafe impl IoBufMut for Tracked {
+        fn stable_mut_ptr(&mut self) -> *mut u8 {
+            self.data.as_mut_ptr()
+        }
+    }
+
+    /// The shape of `mr_stress` through a thread-mode queue: reads that are
+    /// waited for, and writes of 1 MiB whose `Op` is dropped at once, so
+    /// that the queue frees their buffers.
+    pub(super) fn eq_mr_stress() {
+        let (_e, dfs, base, st) = start();
+        let r = daos::init_report().unwrap();
+        println!(
+            "CRT_MRC_ENABLE before={:?} after={:?} FI_MR_CACHE_MAX_COUNT after={:?} warnings={:?}",
+            r.crt_mrc_enable_before,
+            r.crt_mrc_enable_after,
+            r.fi_mr_cache_max_count_after,
+            r.warnings
+        );
+        const BIG: usize = 48 << 20;
+        let p = format!("{base}/big");
+        let data = Arc::new(pat(0, BIG, 3));
+        dfs.write(&p, &data).unwrap();
+        let file = Arc::new(dfs.open(&p).unwrap());
+        let wpath = format!("{base}/writes");
+        let wfile = Arc::new(dfs.create(&wpath).unwrap());
+        let (q, _) = queue("mr stress", &EqOptions::new());
+        let num = |k: &str, d: usize| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
+        let threads = num("RUST_DAOS_MR_STRESS_THREADS", 8);
+        let iterations = num("RUST_DAOS_MR_STRESS_ITERS", 12);
+        let same = Arc::new(AtomicUsize::new(0));
+        let other = Arc::new(AtomicUsize::new(0));
+        let start = Instant::now();
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                let (q, file, wfile, data) = (q.clone(), file.clone(), wfile.clone(), data.clone());
+                let (same, other) = (same.clone(), other.clone());
+                thread::spawn(move || {
+                    let me = thread::current().id();
+                    let tracked = |data: Vec<u8>| Tracked {
+                        data,
+                        owner: me,
+                        same: same.clone(),
+                        other: other.clone(),
+                    };
+                    for i in 0..iterations {
+                        let op = q.read_at(&file, tracked(vec![0u8; BIG]), 0).unwrap();
+                        let off = (((t * iterations + i) % 16) * M) as u64;
+                        drop(q.write_at(&wfile, tracked(pat(off, M, 3)), off).unwrap());
+                        let (n, b) = done(op.wait(T));
+                        assert_eq!(n.unwrap(), BIG);
+                        assert!(b.data == data[..], "thread {t} iteration {i}");
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        let secs = start.elapsed().as_secs_f64();
+        let t0 = Instant::now();
+        while q.in_flight() > 0 {
+            assert!(t0.elapsed() < T);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (same, other) = (same.load(Ordering::SeqCst), other.load(Ordering::SeqCst));
+        println!(
+            "eq mr_stress: {threads} threads x {iterations} reads of 48 MiB and writes of 1 MiB in {secs:.1}s; \
+             buffers dropped by their submitting thread {same}, by another thread {other}"
+        );
+        assert!(
+            other >= 16,
+            "only {other} buffers were dropped by another thread"
+        );
+        let written = (threads * iterations).min(16) * M;
+        let mut back = vec![0u8; written];
+        wfile.read_exact_at(&mut back, 0).unwrap();
+        assert!(back == pat(0, written, 3));
+        end_queue("mr stress", &q, (2 * threads * iterations) as u64);
+        drop((file, wfile));
+        end(&st);
+        finish(dfs, &base);
+    }
+
+    /// `shutdown` with an idle queue left open.
+    pub(super) fn eq_shutdown_with_a_queue() {
+        let (_e, dfs, base, st) = start();
+        let (q, _) = queue("shutdown", &EqOptions::new());
+        let p = format!("{base}/f");
+        let file = dfs.create(&p).unwrap();
+        for i in 0..4u64 {
+            let off = i * K as u64;
+            done(q.write_at(&file, pat(off, K, 4), off).unwrap().wait(T))
+                .0
+                .unwrap();
+        }
+        let (n, b) = done(q.read_at(&file, vec![0u8; 4 * K], 0).unwrap().wait(T));
+        assert_eq!(n.unwrap(), 4 * K);
+        assert!(b == pat(0, 4 * K, 4));
+        // Nothing can be removed after the shutdown.
+        dfs.remove_all(&base).unwrap();
+        let r = daos::shutdown(T);
+        println!("shutdown: {r:?}");
+        assert!(r.first_error.is_none());
+        assert_eq!(r.remaining.queues, 1);
+        match q.write_at(&file, vec![1u8; 16], 0) {
+            Err(r) => assert!(matches!(r.error, Error::ShuttingDown), "{}", r.error),
+            Ok(op) => panic!("accepted after the shutdown: {op:?}"),
+        }
+        assert!(matches!(
+            Eq::new(&EqOptions::new()),
+            Err(Error::ShuttingDown)
+        ));
+        end_queue("shutdown", &q, 5);
+        drop(file);
+        end(&st);
+    }
+
+    /// A fork child of a process with an operation in flight.
+    pub(super) fn eq_fork_child_is_refused() {
+        let (_e, dfs, base, st) = start();
+        let (q, _) = queue("fork", &EqOptions::new().reaper(Reaper::Caller));
+        let file = Arc::new(dfs.create(&format!("{base}/f")).unwrap());
+        let size = 8 * M;
+        let mut submitted = 0;
+        let op = loop {
+            let op = q.write_at(&file, pat(0, size, 7), 0).unwrap();
+            submitted += 1;
+            if !op.is_done() {
+                break op;
+            }
+            done(op.wait(T)).0.unwrap();
+            assert!(submitted < 10, "every write completed inside its submit");
+        };
+        assert!(q.in_flight() > 0);
+        let parent = std::process::id();
+        let (qc, fc) = (q.clone(), file.clone());
+        let code = fork_and_wait(move || {
+            let forked = |e: &Error| matches!(e, Error::Forked { created_pid, .. } if *created_pid == parent);
+            let mut ok = true;
+            match qc.write_at(&fc, vec![5u8; 64], 0) {
+                Err(r) => ok &= forked(&r.error) && r.buf == vec![5u8; 64],
+                Ok(_) => ok = false,
+            }
+            ok &= qc.poll(Duration::ZERO).is_err_and(|e| forked(&e));
+            ok &= qc.close(T).is_err_and(|e| forked(&e));
+            drop(qc);
+            drop(fc);
+            i32::from(!ok)
+        });
+        assert_eq!(code, 0);
+        done(op.wait(T)).0.unwrap();
+        let mut back = vec![0u8; size];
+        file.read_exact_at(&mut back, 0).unwrap();
+        assert!(back == pat(0, size, 7));
+        end_queue("fork", &q, submitted);
+        drop(file);
+        end(&st);
+        finish(dfs, &base);
+    }
+
+    // -- A test at submit beside a waiting poll ------------------------------
+
+    /// The functions of the probe library, found in this process.
+    struct Probe {
+        bind: extern "C" fn() -> c_int,
+        bind_text: extern "C" fn() -> *const c_char,
+        window: extern "C" fn(c_int),
+        calls: extern "C" fn() -> u64,
+        met: extern "C" fn() -> u64,
+        callbacks: extern "C" fn() -> u64,
+        contexts: extern "C" fn() -> u64,
+        poll_context: extern "C" fn() -> *mut c_void,
+        global_context: extern "C" fn() -> *mut c_void,
+    }
+
+    impl Probe {
+        fn find() -> Option<Probe> {
+            fn sym(name: &str) -> Option<*mut c_void> {
+                let c = CString::new(name).unwrap();
+                // SAFETY: a lookup of a name in the objects of the process.
+                let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c.as_ptr()) };
+                (!p.is_null()).then_some(p)
+            }
+            macro_rules! f {
+                ($name:literal, $t:ty) => {
+                    // SAFETY: the name is a function of
+                    // tests/mock/progress_probe.c with this signature.
+                    unsafe { std::mem::transmute::<*mut c_void, $t>(sym($name)?) }
+                };
+            }
+            Some(Probe {
+                bind: f!("probe_bind", extern "C" fn() -> c_int),
+                bind_text: f!("probe_bind_text", extern "C" fn() -> *const c_char),
+                window: f!("probe_window", extern "C" fn(c_int)),
+                calls: f!("probe_calls", extern "C" fn() -> u64),
+                met: f!("probe_met", extern "C" fn() -> u64),
+                callbacks: f!("probe_callbacks", extern "C" fn() -> u64),
+                contexts: f!("probe_contexts", extern "C" fn() -> u64),
+                poll_context: f!("probe_poll_context", extern "C" fn() -> *mut c_void),
+                global_context: f!("probe_global_context", extern "C" fn() -> *mut c_void),
+            })
+        }
+
+        fn text(&self) -> String {
+            // SAFETY: the probe returns a NUL-terminated buffer of its own.
+            unsafe { CStr::from_ptr((self.bind_text)()) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    /// One round: a thread-mode queue that polls with a slice of 200 ms;
+    /// 8 threads write and read back operations of `size` bytes, up to 16
+    /// each in flight; `blockers` more threads make blocking reads of
+    /// another file all the while. With a probe, its window is open while
+    /// the submitters run, and then nothing makes a blocking call.
+    fn overlap_round(
+        dfs: &Dfs,
+        base: &str,
+        name: &str,
+        size: usize,
+        blockers: usize,
+        probe: Option<&Probe>,
+    ) -> (EqStats, &'static str) {
+        // `n` submits: at least 256 whatever the size, at most 512 for the
+        // large sizes. The writes are bounded by the 32 MiB a round may
+        // write, one per region; the reads go over the written regions again
+        // and again, which stores and writes nothing more.
+        let n = if size <= 64 << 10 {
+            ops().max(256)
+        } else {
+            ops().clamp(256, 512)
+        };
+        let writes = (n / 2).min(32 * M / size);
+        let reads = n - writes;
+        let threads = 8;
+        let (q, ctx) = queue(
+            name,
+            &EqOptions::new().poll_slice(Duration::from_millis(200)),
+        );
+        let path = format!("{base}/{name}");
+        let file = Arc::new(dfs.create(&path).unwrap());
+        let side_path = format!("{base}/{name}-side");
+        let side = if blockers > 0 {
+            dfs.write(&side_path, &pat(0, M, 4)).unwrap();
+            Some(Arc::new(dfs.open(&side_path).unwrap()))
+        } else {
+            None
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(p) = probe {
+            (p.window)(1);
+        }
+        // The reads each blocking reader has finished so far.
+        let counts: Vec<Arc<AtomicU64>> = (0..blockers).map(|_| Arc::default()).collect();
+        let bs: Vec<_> = counts
+            .iter()
+            .map(|count| {
+                let (side, stop, count) = (side.clone().unwrap(), stop.clone(), count.clone());
+                thread::spawn(move || {
+                    let mut b = vec![0u8; 64 << 10];
+                    while !stop.load(Ordering::SeqCst) {
+                        assert_eq!(side.read_at(&mut b, 0).unwrap(), b.len());
+                        assert!(b == pat(0, b.len(), 4));
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    count.load(Ordering::SeqCst)
+                })
+            })
+            .collect();
+        // The operations not completed yet, and the reads of each blocking
+        // reader when the last of them completed.
+        let left = Arc::new(AtomicUsize::new(n));
+        let at_last: Arc<std::sync::Mutex<Option<Vec<u64>>>> = Arc::default();
+        let hs: Vec<_> = (0..threads)
+            .map(|t| {
+                let (q, file) = (q.clone(), file.clone());
+                let (left, at_last, counts) = (left.clone(), at_last.clone(), counts.clone());
+                thread::spawn(move || {
+                    let completed = || {
+                        if left.fetch_sub(1, Ordering::SeqCst) == 1 {
+                            let c = counts.iter().map(|c| c.load(Ordering::SeqCst)).collect();
+                            *at_last.lock().unwrap() = Some(c);
+                        }
+                    };
+                    let mine: Vec<usize> = (t..writes).step_by(threads).collect();
+                    let mut ring = VecDeque::new();
+                    for &i in &mine {
+                        let off = (i * size) as u64;
+                        ring.push_back(q.write_at(&file, pat(off, size, 5), off).unwrap());
+                        if ring.len() >= 16 {
+                            done(ring.pop_front().unwrap().wait(T)).0.unwrap();
+                            completed();
+                        }
+                    }
+                    for op in ring.drain(..) {
+                        done(op.wait(T)).0.unwrap();
+                        completed();
+                    }
+                    let mut ring = VecDeque::new();
+                    let check = |off: u64, op: daos::eq::Op<usize, Vec<u8>>| {
+                        let (n, b) = done(op.wait(T));
+                        completed();
+                        assert_eq!(n.unwrap(), size);
+                        assert!(b == pat(off, size, 5), "read at {off}");
+                    };
+                    // This thread's share of the reads, over its own regions
+                    // in order.
+                    let share = (t..reads).step_by(threads).count();
+                    for k in 0..share {
+                        let off = (mine[k % mine.len()] * size) as u64;
+                        ring.push_back((off, q.read_at(&file, vec![0u8; size], off).unwrap()));
+                        if ring.len() >= 16 {
+                            let (off, op) = ring.pop_front().unwrap();
+                            check(off, op);
+                        }
+                    }
+                    for (off, op) in ring.drain(..) {
+                        check(off, op);
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
+        }
+        // Each blocking reader must have read before the last operation of
+        // the queue completed.
+        let during = at_last
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the reads when the last operation completed");
+        if let Some(p) = probe {
+            (p.window)(0);
+        }
+        stop.store(true, Ordering::SeqCst);
+        for (b, d) in bs.into_iter().zip(during) {
+            let n = b.join().unwrap();
+            println!("{name}: blocking reads beside the queue: {d} (all: {n})");
+            assert!(
+                d > 0,
+                "{name}: a blocking reader did not read beside the queue"
+            );
+        }
+        // The data again, with blocking reads, after the window.
+        let mut back = vec![0u8; writes * size];
+        file.read_exact_at(&mut back, 0).unwrap();
+        assert!(back == pat(0, writes * size, 5));
+        let s = end_queue(name, &q, n as u64);
+        assert_eq!(s.completed, n as u64, "{name}: completed");
+        drop(file);
+        drop(side);
+        dfs.remove_file(&path).unwrap();
+        if blockers > 0 {
+            dfs.remove_file(&side_path).unwrap();
+        }
+        (s, ctx)
+    }
+
+    /// The process with the probe in `LD_PRELOAD`: binds it before any
+    /// DAOS call, then up to three rounds until one gives the observation.
+    pub(super) fn helper_overlap_measured() {
+        std::env::remove_var("LD_PRELOAD");
+        let Some(p) = Probe::find() else {
+            println!("overlap: undetermined (the probe is not loaded)");
+            std::process::exit(SKIP);
+        };
+        daos::library_info().expect("library_info");
+        if (p.bind)() != 0 {
+            println!(
+                "overlap: undetermined (the probe is not bound: {})",
+                p.text()
+            );
+            std::process::exit(SKIP);
+        }
+        println!("probe: {}", p.text());
+        let (_e, dfs, base, st) = start();
+        let global = (p.global_context)();
+        let mut reasons = Vec::new();
+        let mut answered = None;
+        for size in [64 << 10, M, 4 * M] {
+            let name = format!("measured-{size}");
+            let (s, _) = overlap_round(&dfs, &base, &name, size, 0, Some(&p));
+            let (m, calls, cb, k) = ((p.met)(), (p.calls)(), (p.callbacks)(), (p.contexts)());
+            let pc = (p.poll_context)();
+            let qctx = if pc.is_null() || global.is_null() {
+                "unknown"
+            } else if pc != global {
+                "own"
+            } else {
+                "shared"
+            };
+            println!(
+                "overlap: native {m}, spans {} of {}, callbacks {cb}, contexts {k}, queue context {qctx}",
+                s.tests_beside_poll, s.submitted
+            );
+            println!("probe: calls {calls}, poll context {pc:?}, global context {global:?}");
+            let mut why = Vec::new();
+            if calls == 0 {
+                why.push("no call was seen by the probe".to_string());
+            }
+            if m < 10 {
+                why.push(format!("native {m} is below 10"));
+            }
+            if s.tests_beside_poll < 100 {
+                why.push(format!("spans {} are below 100", s.tests_beside_poll));
+            }
+            if cb != 2 {
+                why.push(format!("{cb} callbacks on the context of the poll"));
+            }
+            if qctx != "own" {
+                why.push(format!("the queue context is {qctx}"));
+            }
+            if why.is_empty() {
+                answered = Some(size);
+                break;
+            }
+            reasons.push(format!("{size} bytes: {}", why.join(", ")));
+        }
+        end(&st);
+        finish(dfs, &base);
+        match answered {
+            Some(size) => println!("measured: answered with operations of {size} bytes"),
+            None => println!("measured: undetermined ({})", reasons.join("; ")),
+        }
+    }
+
+    /// The process without the probe: the same input, then the same load
+    /// beside blocking reads.
+    pub(super) fn helper_overlap_plain() {
+        assert!(std::env::var_os("LD_PRELOAD").is_none());
+        let size: usize = std::env::var("RUST_DAOS_EQ_OVERLAP_SIZE")
+            .expect("RUST_DAOS_EQ_OVERLAP_SIZE")
+            .parse()
+            .unwrap();
+        let (_e, dfs, base, st) = start();
+        for (name, blockers) in [("plain", 0), ("plain-beside-blocking-reads", 2)] {
+            let (s, _) =
+                overlap_round(&dfs, &base, &format!("{name}-{size}"), size, blockers, None);
+            println!("plain: spans {} of {}", s.tests_beside_poll, s.submitted);
+        }
+        end(&st);
+        finish(dfs, &base);
+    }
+
+    /// Runs the measured process (with the probe) and then the plain one.
+    pub(super) fn eq_submit_beside_a_blocking_poll() {
+        let _ = env();
+        let exe = std::env::current_exe().unwrap();
+        let run = |case: &str, set: &[(&str, String)]| -> (Option<i32>, String) {
+            let mut c = Command::new(&exe);
+            c.env("RUST_DAOS_CASE", case)
+                .env_remove("LD_PRELOAD")
+                .stdin(Stdio::null());
+            for (k, v) in set {
+                c.env(k, v);
+            }
+            let out = c.output().expect("start a helper process");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for l in text.lines() {
+                println!("{case}: {l}");
+            }
+            (out.status.code(), text)
+        };
+        let mut reasons = Vec::new();
+        let mut failed = Vec::new();
+        let mut answered = None;
+        match std::env::var("RUST_DAOS_PROBE") {
+            Err(_) => reasons.push("the probe library was not built".to_string()),
+            Ok(lib) => {
+                let (code, text) = run("helper_overlap_measured", &[("LD_PRELOAD", lib)]);
+                match code {
+                    Some(0) => {
+                        for l in text.lines() {
+                            if let Some(v) =
+                                l.strip_prefix("measured: answered with operations of ")
+                            {
+                                answered = v.trim_end_matches(" bytes").parse::<usize>().ok();
+                            } else if let Some(v) = l.strip_prefix("measured: undetermined ") {
+                                reasons.push(v.to_string());
+                            }
+                        }
+                    }
+                    Some(SKIP) => reasons.extend(
+                        text.lines()
+                            .filter_map(|l| l.strip_prefix("overlap: undetermined "))
+                            .map(String::from),
+                    ),
+                    other => failed.push(format!("the measured process failed ({other:?})")),
+                }
+            }
+        }
+        let size = answered.unwrap_or(64 << 10);
+        let (code, _) = run(
+            "helper_overlap_plain",
+            &[("RUST_DAOS_EQ_OVERLAP_SIZE", size.to_string())],
+        );
+        if code != Some(0) {
+            failed.push(format!("the plain process failed ({code:?})"));
+        }
+        assert!(failed.is_empty(), "{}", failed.join("; "));
+        if answered.is_none() {
+            let why = format!("overlap: undetermined ({})", reasons.join("; "));
+            println!("{why}");
+            if std::env::var("RUST_DAOS_REQUIRE_OVERLAP").as_deref() == Ok("1") {
+                panic!("{why}");
+            }
+            skip(&why);
+        }
+        println!("overlap: answered with operations of {size} bytes");
+    }
+
+    pub(super) fn cases() -> Vec<Case> {
+        vec![
+            case("eq_file_io", eq_file_io),
+            case("eq_file_refusals", eq_file_refusals),
+            case(
+                "eq_submit_beside_a_blocking_poll",
+                eq_submit_beside_a_blocking_poll,
+            ),
+            case("eq_caller_mode_progress", eq_caller_mode_progress),
+            case("eq_many_queues", eq_many_queues),
+            case("eq_abandon", eq_abandon),
+            case("eq_close_while_busy", eq_close_while_busy),
+            Case {
+                name: "eq_mr_stress_launcher_disabled",
+                run: eq_mr_stress,
+                env: &[("CRT_MRC_ENABLE", Some("0"))],
+            },
+            Case {
+                name: "eq_mr_stress_default_env",
+                run: eq_mr_stress,
+                env: &[("CRT_MRC_ENABLE", None)],
+            },
+            case("eq_shutdown_with_a_queue", eq_shutdown_with_a_queue),
+            case("eq_fork_child_is_refused", eq_fork_child_is_refused),
+            case("helper_overlap_measured", helper_overlap_measured),
+            case("helper_overlap_plain", helper_overlap_plain),
+        ]
+    }
+
+    /// Build the probe library and give its path to the cases.
+    pub(super) fn prepare() -> Vec<(String, String)> {
+        match build_probe() {
+            Some(p) => vec![("RUST_DAOS_PROBE".to_string(), p.display().to_string())],
+            None => Vec::new(),
+        }
+    }
+}
+
 fn main() {
-    let cases = [
+    #[allow(unused_mut)]
+    let mut cases = vec![
         case("capabilities", capabilities),
         case("write_read_sizes_and_sparse", write_read_sizes_and_sparse),
         case("errors_and_directories", errors_and_directories),
@@ -1845,7 +2975,18 @@ fn main() {
         case("helper_remove_recreate", helper_remove_recreate),
         case("helper_exists", helper_exists),
         case("helper_create", helper_create),
+        case("eq_cases_are_built", eq_cases_are_built),
         case("cleanup_root", cleanup_root),
     ];
+    #[cfg(feature = "eq")]
+    {
+        // Before the last case, which removes the directory of the suite.
+        let last = cases.pop().unwrap();
+        cases.extend(queues::cases());
+        cases.push(last);
+    }
+    #[cfg(feature = "eq")]
+    run_main(&cases, queues::prepare);
+    #[cfg(not(feature = "eq"))]
     run_main(&cases, Vec::new);
 }

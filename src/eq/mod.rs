@@ -4,9 +4,9 @@
 //! Event queues (feature `eq`, experimental).
 //!
 //! Experimental in 0.2: this module may change in 0.3 without a
-//! deprecation period. In this version it works with the in-memory backend
-//! (`Eq::new_mock`, feature `mock`); the use with a loaded DAOS library is
-//! not supported yet.
+//! deprecation period. A queue works with the loaded DAOS library
+//! ([`Eq::new`]) and with the in-memory backend (`Eq::new_mock`, feature
+//! `mock`).
 //!
 //! An [`Eq`](struct@Eq) is one DAOS event queue. [`Eq::read_at`] and
 //! [`Eq::write_at`] submit a file read or write to it and return an [`Op`]

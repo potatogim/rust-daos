@@ -86,6 +86,81 @@ fn named_fixtures_only() -> bool {
     std::env::var("RUST_DAOS_NAMED_FIXTURES").as_deref() == Ok("1")
 }
 
+/// Append one line to the file named by `RUST_DAOS_FIXTURE_LEDGER`, written
+/// in one call; nothing without the variable. A script that runs the suite
+/// reads it to destroy the containers a killed case left, by their UUIDs.
+fn ledger(line: &str) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("RUST_DAOS_FIXTURE_LEDGER") else {
+        return;
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap_or_else(|e| panic!("ledger {path:?}: {e}"));
+    f.write_all(format!("{line}\n").as_bytes())
+        .and_then(|()| f.flush())
+        .unwrap_or_else(|e| panic!("ledger {path:?}: {e}"));
+}
+
+/// The file that takes the output of a create by the tool for `label`:
+/// beside the ledger, or in the directory of the test binary without one.
+fn tool_output_path(label: &str) -> std::path::PathBuf {
+    let dir = match std::env::var_os("RUST_DAOS_FIXTURE_LEDGER") {
+        Some(l) => std::path::PathBuf::from(l)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default(),
+        None => std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf(),
+    };
+    dir.join(format!("{label}.out"))
+}
+
+/// Run `daos container create` (the tool of `RUST_DAOS_TOOL`, default
+/// `daos`) for `label` with its standard output and error in the file of
+/// [`tool_output_path`], so that the UUID it prints is on disk at once.
+/// The ledger gets `intent <label> <file>` first. Returns the exit status
+/// and the text of the file. The tool gets the path of the file in
+/// `RUST_DAOS_TOOL_OUTPUT`.
+fn create_with_tool(label: &str, args: &[&str]) -> (std::process::ExitStatus, String) {
+    let path = tool_output_path(label);
+    ledger(&format!("intent {label} {}", path.display()));
+    let out = std::fs::File::create(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let err = out.try_clone().unwrap();
+    let tool = std::env::var("RUST_DAOS_TOOL").unwrap_or_else(|_| "daos".into());
+    let status = std::process::Command::new(&tool)
+        .args(args)
+        .env("RUST_DAOS_TOOL_OUTPUT", &path)
+        .stdin(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .status();
+    let status = match status {
+        Ok(s) => s,
+        Err(e) => {
+            if std::env::var("RUST_DAOS_REQUIRE_REAL").as_deref() == Ok("1") {
+                panic!("RUST_DAOS_REQUIRE_REAL=1 but `{tool}` cannot be run: {e}");
+            }
+            skip(&format!("the `{tool}` tool cannot be run: {e}"));
+        }
+    };
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    (status, text)
+}
+
+/// The UUID after "Successfully created container " in `text`.
+fn printed_uuid(text: &str) -> Option<Uuid> {
+    text.split("Successfully created container ")
+        .nth(1)
+        .and_then(|rest| rest.get(..36))
+        .and_then(Uuid::parse)
+}
+
 /// A test container that is destroyed when dropped (also on panic), by the
 /// UUID recorded when it was made.
 struct TestCont {
@@ -103,34 +178,14 @@ impl TestCont {
 
     fn create(pool: &Pool, suffix: &str, spec: ContainerCreate) -> TestCont {
         let label = Self::label_for(suffix);
+        ledger(&format!("intent {label}"));
         let uuid = pool
             .create_container(&spec.label(label.clone()))
             .unwrap_or_else(|e| panic!("create {label}: {e}"));
+        ledger(&format!("made {uuid} {label}"));
         TestCont {
             pool: pool.clone(),
             label,
-            uuid,
-        }
-    }
-
-    /// Take over a container that the `daos` tool just made under `label`:
-    /// its UUID is read from the pool's list, without opening it. With
-    /// `made`, the UUID the tool printed, a container of that label with
-    /// another UUID is not this run's and is left alone.
-    fn adopt(pool: &Pool, label: &str, made: Option<Uuid>) -> TestCont {
-        let uuid = pool
-            .list_containers()
-            .unwrap()
-            .into_iter()
-            .find(|c| c.label == label)
-            .unwrap_or_else(|| panic!("{label} is not listed"))
-            .uuid;
-        if let Some(made) = made {
-            assert_eq!(uuid, made, "{label} is another container");
-        }
-        TestCont {
-            pool: pool.clone(),
-            label: label.to_string(),
             uuid,
         }
     }
@@ -142,8 +197,9 @@ impl TestCont {
 
 impl Drop for TestCont {
     fn drop(&mut self) {
-        if let Err(e) = self.pool.destroy_container(&self.uuid.to_string(), true) {
-            eprintln!("cleanup of {} ({}) failed: {e}", self.label, self.uuid);
+        match self.pool.destroy_container(&self.uuid.to_string(), true) {
+            Ok(()) => ledger(&format!("gone {}", self.uuid)),
+            Err(e) => eprintln!("cleanup of {} ({}) failed: {e}", self.label, self.uuid),
         }
     }
 }
@@ -317,40 +373,37 @@ fn container_lifecycle() {
 }
 
 /// Take over the container that one `daos container create` call made under
-/// `label`, from the output of that call.
+/// `label`, from the output of that call ([`create_with_tool`]).
 ///
 /// The tool prints the UUID as soon as the container exists and can still
 /// fail afterwards. So the UUID it printed is put under a [`TestCont`]
 /// before anything is checked: whatever fails later, the container is
-/// destroyed by that UUID. A failed exit status is accepted in one case:
-/// some releases report a failed query of the new container. A failed open
-/// of it is not accepted.
-fn adopt_created_container(pool: &Pool, label: &str, out: &std::process::Output) -> TestCont {
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let made = text
-        .split("Successfully created container ")
-        .nth(1)
-        .and_then(|rest| rest.get(..36))
-        .and_then(Uuid::parse);
-    let Some(uuid) = made else {
+/// destroyed by that UUID. A call that printed no UUID fails the case and
+/// nothing is removed for it: the UUID of a container comes from its own
+/// creation only. A failed exit status is accepted in one case: some
+/// releases report a failed query of the new container. A failed open of
+/// it is not accepted.
+fn adopt_created_container(
+    pool: &Pool,
+    label: &str,
+    status: std::process::ExitStatus,
+    text: &str,
+) -> TestCont {
+    let Some(uuid) = printed_uuid(text) else {
         assert!(
-            out.status.success(),
-            "the tool did not create {label}: {:?}\n{text}",
-            out.status
+            !status.success(),
+            "the tool printed no UUID for {label}\n{text}"
         );
-        return TestCont::adopt(pool, label, None);
+        panic!("the tool did not create {label}: {status:?}\n{text}");
     };
     let tc = TestCont {
         pool: pool.clone(),
         label: label.to_string(),
         uuid,
     };
-    if !out.status.success() {
-        println!("daos container create: {:?}\n{text}", out.status);
+    ledger(&format!("made {uuid} {label}"));
+    if !status.success() {
+        println!("daos container create: {status:?}\n{text}");
         assert!(
             text.contains("failed to query new container")
                 && !text.contains("failed to open new container"),
@@ -372,21 +425,26 @@ fn adopt_created_container(pool: &Pool, label: &str, out: &std::process::Output)
 fn helper_balanced_create_fails() {
     let (e, pool) = setup();
     let label = std::env::var("RUST_DAOS_FIXTURE_LABEL").expect("RUST_DAOS_FIXTURE_LABEL");
-    let out = daos_tool(&[
-        "container",
-        "create",
-        &e.pool,
+    let (status, text) = create_with_tool(
         &label,
-        "--type",
-        "POSIX",
-        "--mode",
-        "balanced",
-    ]);
-    let _tc = adopt_created_container(&pool, &label, &out);
+        &[
+            "container",
+            "create",
+            &e.pool,
+            &label,
+            "--type",
+            "POSIX",
+            "--mode",
+            "balanced",
+        ],
+    );
+    let _tc = adopt_created_container(&pool, &label, status, &text);
 }
 
 /// A create that reports success and then fails leaves no container behind,
-/// whether the failure is one the suite accepts or not.
+/// whether the failure is one the suite accepts or not. The real tool
+/// writes into the file that takes the output of the create, and the UUID
+/// can be read from it while the tool that the suite started still runs.
 fn container_left_by_a_failed_create_is_removed() {
     use std::os::unix::fs::PermissionsExt;
     let (_e, pool) = setup();
@@ -400,49 +458,167 @@ fn container_left_by_a_failed_create_is_removed() {
         .join(format!("failed-create-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let wrapper = dir.join("daos-wrapper.sh");
-    // Runs the real tool, keeps the UUID it printed, then reports the
-    // success line and one error line of its own, and fails.
+    let checker = dir.join("daos-check.sh");
+    // Stands in for the tool: runs the checking script with the output it
+    // was given, records the size of the output file, keeps the UUID,
+    // waits until the parent has seen it, then adds one error line of its
+    // own to its output and fails. Every exit is recorded.
     std::fs::write(
         &wrapper,
         concat!(
             "#!/bin/sh\n",
-            "out=$(\"$RUST_DAOS_REAL_TOOL\" \"$@\" 2>&1)\n",
-            "uuid=${out#*Successfully created container }\n",
-            "if [ \"$uuid\" = \"$out\" ]; then printf '%s\\n' \"$out\"; exit 3; fi\n",
-            "uuid=$(printf '%s' \"$uuid\" | head -c 36)\n",
-            "printf '%s\\n' \"$uuid\" > \"$RUST_DAOS_CREATED_UUID\"\n",
-            "printf 'Successfully created container %s\\n%s\\n' \"$uuid\" \"$RUST_DAOS_FAIL_LINE\"\n",
-            "exit 1\n",
+            "finish() { printf 'exit %s\\n' \"$1\" >>\"$RUST_DAOS_WRAPPER_STATUS\"; exit \"$1\"; }\n",
+            "[ -n \"${RUST_DAOS_TOOL_OUTPUT:-}\" ] && [ -f \"$RUST_DAOS_TOOL_OUTPUT\" ] || finish 5\n",
+            "[ -f /proc/$$/fd/1 ] || finish 5\n",
+            "\"$RUST_DAOS_REAL_TOOL\" \"$@\"\n",
+            "printf 'size %s\\n' \"$(stat -c %s \"$RUST_DAOS_TOOL_OUTPUT\")\" >>\"$RUST_DAOS_WRAPPER_STATUS\"\n",
+            "uuid=$(sed -n 's/.*Successfully created container \\([0-9a-f-]\\{36\\}\\).*/\\1/p' \"$RUST_DAOS_TOOL_OUTPUT\" | head -n 1)\n",
+            "[ -n \"$uuid\" ] || finish 3\n",
+            "printf '%s\\n' \"$uuid\" >\"$RUST_DAOS_CREATED_UUID\"\n",
+            "i=0\n",
+            "while [ ! -e \"$RUST_DAOS_SEEN\" ]; do\n",
+            "    i=$((i + 1)); [ \"$i\" -le 600 ] || finish 4\n",
+            "    sleep 0.1\n",
+            "done\n",
+            "printf '%s\\n' \"$RUST_DAOS_FAIL_LINE\"\n",
+            "finish 1\n",
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Becomes the real tool only when its standard output and error are
+    // the output file itself.
+    std::fs::write(
+        &checker,
+        concat!(
+            "#!/bin/sh\n",
+            "a=$(stat -L -c '%d:%i' /proc/$$/fd/1 2>&1)\n",
+            "b=$(stat -L -c '%d:%i' /proc/$$/fd/2 2>&1)\n",
+            "c=$(stat -L -c '%d:%i' \"$RUST_DAOS_TOOL_OUTPUT\" 2>&1)\n",
+            "if [ \"$a\" = \"$c\" ] && [ \"$b\" = \"$c\" ]; then\n",
+            "    printf 'same' >\"$RUST_DAOS_OUTPUT_CHECK\"\n",
+            "    exec \"$RUST_DAOS_TRUE_TOOL\" \"$@\"\n",
+            "fi\n",
+            "printf 'different: %s %s %s' \"$a\" \"$b\" \"$c\" >\"$RUST_DAOS_OUTPUT_CHECK\"\n",
+            "exit 6\n",
+        ),
+    )
+    .unwrap();
+    for f in [&wrapper, &checker] {
+        std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let mut failures = Vec::new();
     for (suffix, line, must_pass) in [
         ("-open", "ERROR: daos: failed to open new container", false),
         ("-query", "ERROR: daos: failed to query new container", true),
     ] {
         let label = TestCont::label_for(suffix);
+        let out_path = tool_output_path(&label);
         let uuid_file = dir.join(format!("uuid{suffix}"));
+        let status_file = dir.join(format!("status{suffix}"));
+        let check_file = dir.join(format!("check{suffix}"));
+        let seen_file = dir.join(format!("seen{suffix}"));
+        for f in [&status_file, &check_file] {
+            std::fs::write(f, "").unwrap();
+        }
+        let _ = std::fs::remove_file(&seen_file);
+        // Reads the output file while the helper runs, until it holds a
+        // UUID; then lets the wrapper go on.
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = {
+            let (out_path, seen_file, stop) = (out_path.clone(), seen_file.clone(), stop.clone());
+            thread::spawn(move || {
+                let t0 = Instant::now();
+                loop {
+                    let found = std::fs::read_to_string(&out_path)
+                        .ok()
+                        .and_then(|t| printed_uuid(&t));
+                    if let Some(u) = found {
+                        std::fs::write(&seen_file, "").unwrap();
+                        return Some(u);
+                    }
+                    if stop.load(Ordering::SeqCst) || t0.elapsed() > T {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
         let passed = run_helper(
             "balanced_create_fails",
             &[
                 ("RUST_DAOS_TOOL", wrapper.to_str().unwrap()),
-                ("RUST_DAOS_REAL_TOOL", &real),
+                ("RUST_DAOS_REAL_TOOL", checker.to_str().unwrap()),
+                ("RUST_DAOS_TRUE_TOOL", &real),
                 ("RUST_DAOS_CREATED_UUID", uuid_file.to_str().unwrap()),
                 ("RUST_DAOS_FAIL_LINE", line),
                 ("RUST_DAOS_FIXTURE_LABEL", &label),
+                ("RUST_DAOS_WRAPPER_STATUS", status_file.to_str().unwrap()),
+                ("RUST_DAOS_OUTPUT_CHECK", check_file.to_str().unwrap()),
+                ("RUST_DAOS_SEEN", seen_file.to_str().unwrap()),
             ],
         );
+        stop.store(true, Ordering::SeqCst);
+        let seen = reader.join().unwrap();
         println!("{line}: helper passed = {passed}");
+        let check = std::fs::read_to_string(&check_file).unwrap_or_default();
+        let status = std::fs::read_to_string(&status_file).unwrap_or_default();
+        let status_lines: Vec<&str> = status.lines().collect();
+        println!("{line}: check {check:?}, wrapper {status_lines:?}");
+        // The real tool was refused before it started: no container can
+        // exist for this label.
+        if check.starts_with("different") || status_lines.contains(&"exit 5") {
+            ledger(&format!("never {label}"));
+        }
+        if check != "same" {
+            failures.push(format!(
+                "{line}: the real tool was not started on the output file: {check:?}"
+            ));
+        }
+        let created = std::fs::read_to_string(&uuid_file)
+            .ok()
+            .and_then(|t| Uuid::parse(t.trim()));
+        if seen.is_none() || seen != created {
+            failures.push(format!(
+                "{line}: UUID read while the tool ran {seen:?}, recorded by the wrapper {created:?}"
+            ));
+        }
+        if !matches!(status_lines[..], [s, "exit 1"] if s.starts_with("size ")) {
+            failures.push(format!("{line}: wrapper record {status_lines:?}"));
+        }
+        // Everything the real tool wrote lies before the size the wrapper
+        // recorded when it had ended; what follows, to the end of the file,
+        // is the wrapper's own. Without a size there is nothing to compare,
+        // and that fails too.
+        let size = status_lines
+            .iter()
+            .find_map(|l| l.strip_prefix("size "))
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<usize>().ok());
+        let text = std::fs::read(&out_path).unwrap_or_default();
+        match size.and_then(|n| text.get(n..)) {
+            Some(tail) if tail == format!("{line}\n").as_bytes() => {}
+            Some(tail) => failures.push(format!(
+                "{line}: the output after the real tool is {:?}",
+                String::from_utf8_lossy(tail)
+            )),
+            None => failures.push(format!(
+                "{line}: no size of the real tool's output in {:?} that lies within its {} bytes",
+                status_lines,
+                text.len()
+            )),
+        }
+        if let Some(l) = std::env::var_os("RUST_DAOS_FIXTURE_LEDGER") {
+            let want = format!("intent {label} {}", out_path.display());
+            let text = std::fs::read_to_string(&l).unwrap_or_default();
+            if !text.lines().any(|x| x == want) {
+                failures.push(format!("{line}: the ledger has no line {want:?}"));
+            }
+        }
         if passed != must_pass {
             failures.push(format!("{line}: helper passed = {passed}"));
         }
         let listed = pool.list_containers().unwrap();
-        let Some(uuid) = std::fs::read_to_string(&uuid_file)
-            .ok()
-            .and_then(|t| Uuid::parse(t.trim()))
-        else {
+        let Some(uuid) = created else {
             // Nothing is removed by label: only report what is there.
             let found: Vec<_> = listed.iter().filter(|c| c.label == label).collect();
             failures.push(format!("{line}: no UUID was recorded; listed: {found:?}"));
@@ -450,9 +626,16 @@ fn container_left_by_a_failed_create_is_removed() {
         };
         if listed.iter().any(|c| c.uuid == uuid) {
             let removed = pool.destroy_container(&uuid.to_string(), true);
+            if removed.is_ok() {
+                ledger(&format!("made {uuid} {label}"));
+                ledger(&format!("gone {uuid}"));
+            }
             failures.push(format!(
                 "{line}: container {uuid} was left behind (removed now: {removed:?})"
             ));
+        }
+        if std::env::var_os("RUST_DAOS_FIXTURE_LEDGER").is_none() {
+            let _ = std::fs::remove_file(&out_path);
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -464,17 +647,20 @@ fn container_left_by_a_failed_create_is_removed() {
 fn balanced_container_mounts() {
     let (e, pool) = setup();
     let label = TestCont::label_for("");
-    let out = daos_tool(&[
-        "container",
-        "create",
-        &e.pool,
+    let (status, text) = create_with_tool(
         &label,
-        "--type",
-        "POSIX",
-        "--mode",
-        "balanced",
-    ]);
-    let tc = adopt_created_container(&pool, &label, &out);
+        &[
+            "container",
+            "create",
+            &e.pool,
+            &label,
+            "--type",
+            "POSIX",
+            "--mode",
+            "balanced",
+        ],
+    );
+    let tc = adopt_created_container(&pool, &label, status, &text);
     let c = tc.open();
     let auto = c.mount_dfs().unwrap();
     assert_eq!(auto.requested_consistency(), Consistency::Auto);

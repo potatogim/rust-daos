@@ -8,7 +8,7 @@
 | `mem_eq` | features `mock` and `eq` | Asynchronous file reads and writes over the in-memory backend; no DAOS needed |
 | `process` | feature `mock` | Fork rules, each case in a subprocess |
 | `dlopen_mock` | a C compiler | The dlopen path against the C mock pair in `tests/mock`, including the init state, the MR cache request, the strict option and, with feature `eq`, event queues through the loaded library |
-| `real_daos` | `DAOS_POOL`, `DAOS_CONT` (POSIX) | DFS against a real DAOS system |
+| `real_daos` | `DAOS_POOL`, `DAOS_CONT` (POSIX); a C compiler for one case | DFS against a real DAOS system; with feature `eq`, file reads and writes through event queues |
 | `real_daos_obj` | `DAOS_POOL` | libdaos layer against a real DAOS system; creates and destroys `rust-daos-test-*` containers |
 
 ## Error classes and the init state against real DAOS
@@ -64,10 +64,13 @@ single-engine DAOS system in a Rocky Linux 9 container on the runner:
   `bdev_exclude` for the host's NVMe controllers (the runner's root disk is
   NVMe).
 - `ci/daos/test.sh build|fork|real_daos|real_daos_obj`: builds and runs the
-  suites in the container with `RUST_DAOS_REQUIRE_REAL=1`,
+  suites with feature `eq` in the container with `RUST_DAOS_REQUIRE_REAL=1`,
+  `RUST_DAOS_REQUIRE_EQ=1`, `RUST_DAOS_REQUIRE_OVERLAP=1`,
+  `RUST_DAOS_EQ_LOG_DIR=/build/eq-logs`,
   `RUST_DAOS_EXPECT_DAOS` set to the DAOS release and
   `RUST_DAOS_SERVER_CLIENT_ENV` empty (`start.sh` gives the servers no
-  client variables); `fork` runs the fork detection unit tests
+  client variables). `build` installs `gcc` in the container when it has no
+  C compiler, for the probe library of `real_daos`. `fork` runs the fork detection unit tests
   (`cargo test --lib fork::tests::`) with `RUST_DAOS_REQUIRE_WIPE=1`.
   The output of every case is printed (`RUST_DAOS_SHOW_OUTPUT=1`), and
   after `real_daos_obj` the symbols the library exports are compared with
@@ -190,6 +193,86 @@ the wrapper set, the run fails unless that case ran and passed, so a
 wrapper that is not applied cannot pass. `fork_child_refuses_queues` is
 left out of the run by its name: its child ends with `_exit` and cannot
 free what it holds.
+
+## Event queues against a real system
+
+With feature `eq`, `real_daos` has the `eq_*` cases: file reads and writes
+through queues in both reaper modes (`eq_file_io`), refused submits
+(`eq_file_refusals`), caller mode without polls for a while
+(`eq_caller_mode_progress`), many queues (`eq_many_queues`), dropped
+operations (`eq_abandon`), a close while writes run (`eq_close_while_busy`),
+the MR cases through a queue (`eq_mr_stress_launcher_disabled`,
+`eq_mr_stress_default_env`), `shutdown` with an open queue, a fork child,
+and `eq_submit_beside_a_blocking_poll`. Each prints the statistics of each
+queue, `claimed_at_submit` and `tests_beside_poll`, and checks that every
+accepted operation was reaped and that no poll, test or finalisation
+failed. `eq_cases_are_built` exists in every build: it fails without the
+feature when `RUST_DAOS_REQUIRE_EQ=1` and is skipped otherwise.
+
+Variables: `RUST_DAOS_EQ_OPS`, the operations of the stress parts (2,000
+by default). `RUST_DAOS_EQ_LOG_DIR`, a directory where each case writes a
+client log of its own at level WARN (it sets `D_LOG_FILE` and
+`D_LOG_MASK` itself); around every `Eq::new` the case reads what the log
+gained and prints `context: own`, `context: shared` (DAOS logged that it
+fell back to the global network context) or `context: unknown` (no log to
+read). Nothing is asserted about it. `RUST_DAOS_REQUIRE_OVERLAP=1` makes
+an undetermined result of `eq_submit_beside_a_blocking_poll` a failure
+instead of a skip.
+
+`eq_submit_beside_a_blocking_poll` asks whether a `daos_event_test` at
+submit and a waiting `daos_eq_poll` of another thread on the same queue
+work side by side. The suite builds `tests/mock/progress_probe.c` with the
+C compiler (`CC`, default `cc`) into a probe library, and the case starts
+two helper processes of the test binary. The measured one has the probe in
+`LD_PRELOAD`, removes the variable from its own environment, binds the
+probe after the library is loaded and before `daos::init`, and runs rounds
+of 8 submitting threads on one thread-mode queue that polls with a slice
+of 200 ms. The probe stands in front of `crt_progress_cond`, through which
+both calls make progress, forwards every call unchanged to the function of
+the loaded libcart, and counts the calls of two threads that were inside it
+on one context at once, one a test and one a waiting poll. Each round
+prints
+
+```text
+overlap: native <m>, spans <n> of <tests>, callbacks <c>, contexts <k>, queue context <own|shared|unknown>
+```
+
+`native` is that count; `spans` is `tests_beside_poll`, a sign of the load;
+`callbacks` the callbacks seen on the context of the poll; the queue
+context is `own` when the context of the poll differs from the global one
+that DAOS reports. A round answers the question with `native` at least 10,
+`spans` at least 100, two callbacks and an own context; otherwise up to two
+more rounds run with larger operations. A round of operations of `s`
+bytes makes `N` submits, `max(RUST_DAOS_EQ_OPS, 256)` for 64 KiB and at
+most 512 for 1 MiB and 4 MiB: `min(N / 2, 32 MiB / s)` writes, each to a
+region of its own, and reads that go over the written regions again and
+again, each compared with the pattern. So every round can reach 100
+spans, writes at most 32 MiB, and its file is removed before the next
+one; `<tests>` is `N`. The plain process runs the same input without the
+probe, and once more beside two threads that make blocking reads, each
+of which must have read at least once by the time the last operation of
+the queue completed, and prints `plain: spans <n> of <tests>` for each. Both
+processes must pass. Without a C compiler, or when the probe cannot be
+loaded or bound, or when no round answered, the case prints
+`overlap: undetermined (<reason>)` and is skipped. The probe is loaded by
+that one helper process only.
+
+## Containers made by the tool, and the ledger
+
+`real_daos_obj` makes two containers with the `daos` tool. The tool's
+standard output and error go to a file, not to a pipe, so the UUID it
+prints is on disk as soon as the container exists; the tool gets the path
+in `RUST_DAOS_TOOL_OUTPUT`. The UUID of a container is taken from what its
+creation returned or printed, never from a list of the pool: a create that
+printed no UUID fails the case and nothing is removed for it. With
+`RUST_DAOS_FIXTURE_LEDGER` naming a file, the suite appends a line for each
+step, each written in one call: `intent <label>` before a create through
+the crate and `intent <label> <file>` before one by the tool, `made <uuid>
+<label>` when the UUID is known, `gone <uuid>` after a destroy, and `never
+<label>` when `container_left_by_a_failed_create_is_removed` saw that the
+tool was refused before the real tool ran. The output files lie beside the
+ledger; without it, in the directory of the test binary. A script that runs
+the suite can destroy what a killed case left by these UUIDs.
 
 ## Symbolic links
 

@@ -36,24 +36,37 @@ export RUST_DAOS_REQUIRE_WIPE=1
 # this release does (the bytes after a resize, what a reader of a replaced
 # file gets), and the job log is where that is kept.
 export RUST_DAOS_SHOW_OUTPUT=1
+# The suites are built with the event queues: a run without them fails, and
+# so does a run whose test beside a waiting poll observed nothing. Each case
+# writes a client log of its own there and sets its own D_LOG_FILE and
+# D_LOG_MASK for that.
+export RUST_DAOS_REQUIRE_EQ=1
+export RUST_DAOS_REQUIRE_OVERLAP=1
+export RUST_DAOS_EQ_LOG_DIR=/build/eq-logs
+mkdir -p "$RUST_DAOS_EQ_LOG_DIR"
 
 # The image is rebuilt only when its Dockerfile changes, so its stable
 # toolchain can be months old; the other CI jobs use the current stable.
 build() {
     rustup update --no-self-update stable
-    cargo test --no-run --lib --test real_daos --test real_daos_obj
+    # The C compiler builds the probe library of real_daos. The job runs as
+    # root in its own container, so it can add one if the image lacks it.
+    if ! command -v "${CC:-cc}" >/dev/null; then
+        dnf -y install gcc
+    fi
+    cargo test --no-run --lib --features eq --test real_daos --test real_daos_obj
 }
 fork() { cargo test --lib fork::tests::; }
 suite() {
     if [ "$1" != real_daos_obj ]; then
-        cargo test --test "$1"
+        cargo test --features eq --test "$1"
         return
     fi
     # The symbols this library exports, against the list recorded for the
     # release (abi/symbols-installed-<version>[-<package release>].txt).
     local seen=/build/symbols-seen.txt recorded f
     rm -f "$seen"
-    RUST_DAOS_SYMBOLS_OUT=$seen cargo test --test "$1"
+    RUST_DAOS_SYMBOLS_OUT=$seen cargo test --features eq --test "$1"
     recorded=
     for f in abi/symbols-installed-"$DAOS_VERSION".txt abi/symbols-installed-"$DAOS_VERSION"-*.txt; do
         if [ -f "$f" ]; then
