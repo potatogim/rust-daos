@@ -9,6 +9,18 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 
+### Added
+
+- `Dfs::rename` atomically moves a regular file within a POSIX container,
+  replacing an existing file in one distributed transaction. It requires a
+  writable balanced mount. A client library missing `dfs_move` reports
+  `Error::MissingSymbol` when the move is requested.
+- `ConnectOptions::balanced(true)` and `MountOptions::balanced(true)`
+  request `DFS_BALANCED` on DAOS 2.6 and 2.8. `Dfs::is_balanced()` reports
+  the setting. A conflicting request on a live mount with the same access
+  mode returns `Error::Conflict`. Opening a writable balanced mount with
+  `DFS_USE_DTX=0` returns `Error::Unsupported`.
+
 ## [0.1.1] - 2026-11-20
 ### Fixed
 - Fork during initialisation no longer hangs the child. A child forked while

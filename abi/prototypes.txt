@@ -18,6 +18,7 @@ daos_fs.h: int dfs_mkdir(dfs_t *dfs, dfs_obj_t *parent, const char *name, mode_t
 daos_fs.h: int dfs_remove(dfs_t *dfs, dfs_obj_t *parent, const char *name, bool force, daos_obj_id_t *oid);
 daos_fs.h: int dfs_stat(dfs_t *dfs, dfs_obj_t *parent, const char *name, struct stat *stbuf);
 daos_fs.h: int dfs_ostat(dfs_t *dfs, dfs_obj_t *obj, struct stat *stbuf);
+daos_fs.h: int dfs_move(dfs_t *dfs, dfs_obj_t *parent, const char *name, dfs_obj_t *new_parent, const char *new_name, daos_obj_id_t *oid);
 daos_pool.h: int daos_pool_connect(const char *pool, const char *sys, unsigned int flags, daos_handle_t *poh, daos_pool_info_t *info, daos_event_t *ev);
 daos_pool.h: int daos_pool_disconnect(daos_handle_t poh, daos_event_t *ev);
 daos_pool.h: int daos_pool_query(daos_handle_t poh, d_rank_list_t **ranks, daos_pool_info_t *info, daos_prop_t *pool_prop, daos_event_t *ev);

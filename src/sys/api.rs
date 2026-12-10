@@ -43,7 +43,7 @@ use super::{
 pub(crate) enum Group {
     /// `daos_init` and the pool and container connect calls under DFS.
     Core = 0,
-    /// The `dfs_*` calls of the file system layer.
+    /// The baseline `dfs_*` calls required to load the file system layer.
     Dfs = 1,
     /// Pool query, container create, destroy, query, snapshots.
     PoolCont = 2,
@@ -55,10 +55,12 @@ pub(crate) enum Group {
     Array = 5,
     /// Transactions (`daos_tx_*`).
     Tx = 6,
+    /// DFS rename, resolved separately so other DFS calls work without it.
+    DfsMove = 7,
 }
 
 /// Number of `Group` values.
-pub(crate) const GROUPS: usize = 7;
+pub(crate) const GROUPS: usize = 8;
 
 impl Group {
     /// Human-readable name for errors.
@@ -71,6 +73,7 @@ impl Group {
             Group::Kv => "key-value",
             Group::Array => "array",
             Group::Tx => "transaction",
+            Group::DfsMove => "dfs rename",
         }
     }
 }
@@ -293,6 +296,16 @@ raw_api! {
             stbuf: *mut stat_t,
         ) -> c_int;
         dfs_ostat(dfs: *mut dfs_t, obj: *mut dfs_obj_t, stbuf: *mut stat_t) -> c_int;
+    }
+    DfsMove {
+        dfs_move(
+            dfs: *mut dfs_t,
+            parent: *mut dfs_obj_t,
+            name: *const c_char,
+            new_parent: *mut dfs_obj_t,
+            new_name: *const c_char,
+            clobbered_oid: *mut daos_obj_id_t,
+        ) -> c_int;
     }
     PoolCont {
         daos_pool_query(

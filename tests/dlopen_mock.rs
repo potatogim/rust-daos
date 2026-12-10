@@ -18,6 +18,8 @@ use common::*;
 use daos::{ConnectOptions, Dfs, Error, InitOptions};
 
 const T: Duration = Duration::from_secs(10);
+// Value from daos_fs.h: assert the actual flags crossing the C ABI.
+const DFS_BALANCED: libc::c_int = 1 << 2;
 
 fn absent_library() {
     let missing = "/nonexistent/dir/libdfs.so";
@@ -53,6 +55,99 @@ fn missing_symbol() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+fn balanced_rename() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let opts = ConnectOptions::new("pool", "cont").balanced(true);
+    let dfs = Dfs::connect_with(&opts).unwrap();
+    assert_eq!(ctl.last_mount_flags(), libc::O_RDWR | DFS_BALANCED);
+    dfs.write("/stage/new", b"new").unwrap();
+    dfs.write("/published/model", b"old").unwrap();
+    let open_source = dfs.open("/stage/new").unwrap();
+
+    ctl.set_fail("dfs_move", libc::EIO, 0, 1);
+    let err = dfs.rename("/stage/new", "/published/model").unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    assert_eq!(dfs.read("/stage/new").unwrap(), b"new");
+    assert_eq!(dfs.read("/published/model").unwrap(), b"old");
+    dfs.rename("/stage/new", "/published/model").unwrap();
+    assert!(!dfs.exists("/stage/new").unwrap());
+    assert_eq!(dfs.read("/published/model").unwrap(), b"new");
+    let mut buf = [0; 3];
+    open_source.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(&buf, b"new");
+    open_source.close().unwrap();
+    dfs.rename("/published/model", "/published/model").unwrap();
+    assert_eq!(ctl.calls("dfs_move"), 2, "same-file rename needs no move");
+    assert!(dfs
+        .rename("/missing", "/missing")
+        .unwrap_err()
+        .is_not_found());
+    dfs.rename("/published/model", "/new-name").unwrap();
+    assert_eq!(dfs.read("/new-name").unwrap(), b"new");
+    dfs.close(T).unwrap();
+    assert_eq!(ctl.live_objects(), 0);
+}
+
+fn rename_rejects_relaxed_and_read_only_mounts() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let opts = ConnectOptions::new("pool", "cont");
+    let relaxed = Dfs::connect_with(&opts).unwrap();
+    relaxed.write("/stage", b"stage").unwrap();
+    relaxed.write("/target", b"old").unwrap();
+    assert!(matches!(
+        relaxed.rename("/stage", "/target"),
+        Err(Error::Unsupported { .. })
+    ));
+    assert!(matches!(
+        Dfs::connect_with(&opts.clone().balanced(true)),
+        Err(Error::Conflict { .. })
+    ));
+    let ro = Dfs::connect_with(&opts.read_only(true).balanced(true)).unwrap();
+    assert_eq!(ctl.last_mount_flags(), libc::O_RDONLY | DFS_BALANCED);
+    assert!(ro
+        .rename("/stage", "/target")
+        .unwrap_err()
+        .is_permission_denied());
+    assert_eq!(ctl.calls("dfs_move"), 0);
+    assert_eq!(ro.read("/target").unwrap(), b"old");
+    assert_eq!(ro.read("/stage").unwrap(), b"stage");
+    ro.close(T).unwrap();
+    relaxed.close(T).unwrap();
+}
+
+fn balanced_write_refuses_disabled_dtx() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let opts = ConnectOptions::new("pool", "cont").balanced(true);
+    assert!(matches!(
+        Dfs::connect_with(&opts),
+        Err(Error::Unsupported { .. })
+    ));
+    assert_eq!(ctl.calls("dfs_mount"), 0);
+    let ro = Dfs::connect_with(&opts.read_only(true)).unwrap();
+    assert_eq!(ctl.last_mount_flags(), libc::O_RDONLY | DFS_BALANCED);
+    ro.close(T).unwrap();
+}
+
+fn missing_move_symbol() {
+    init_mock(MockVariant::NoDfsMove);
+    let dfs = Dfs::connect_with(&ConnectOptions::new("pool", "cont").balanced(true)).unwrap();
+    dfs.write("/staged", b"data").unwrap();
+    dfs.write("/dest", b"old").unwrap();
+    assert!(matches!(
+        dfs.rename("/staged", "/dest"),
+        Err(Error::MissingSymbol {
+            name: "dfs_move",
+            ..
+        })
+    ));
+    assert_eq!(dfs.read("/staged").unwrap(), b"data");
+    assert_eq!(dfs.read("/dest").unwrap(), b"old");
+    dfs.close(T).unwrap();
 }
 
 fn library_info_through_dependency() {
@@ -1094,6 +1189,26 @@ fn main() {
         case("libdaos_last_close_no_reinit", libdaos_last_close_no_reinit),
         case("absent_library", absent_library),
         case("missing_symbol", missing_symbol),
+        Case {
+            name: "balanced_rename",
+            run: balanced_rename,
+            env: &[("DFS_USE_DTX", None)],
+        },
+        Case {
+            name: "rename_rejects_relaxed_and_read_only_mounts",
+            run: rename_rejects_relaxed_and_read_only_mounts,
+            env: &[("DFS_USE_DTX", None)],
+        },
+        Case {
+            name: "balanced_write_refuses_disabled_dtx",
+            run: balanced_write_refuses_disabled_dtx,
+            env: &[("DFS_USE_DTX", Some("0"))],
+        },
+        Case {
+            name: "missing_move_symbol",
+            run: missing_move_symbol,
+            env: &[("DFS_USE_DTX", None)],
+        },
         case(
             "library_info_through_dependency",
             library_info_through_dependency,

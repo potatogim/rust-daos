@@ -281,6 +281,29 @@ fn path_limits() {
     finish(dfs, &base);
 }
 
+fn balanced_file_replacement() {
+    let (e, original, base) = setup();
+    original.close(T).unwrap();
+    let mut options = ConnectOptions::new(e.pool, e.cont).balanced(true);
+    if let Some(sys) = e.sys {
+        options = options.sys_name(sys);
+    }
+    let dfs = Dfs::connect_with(&options).unwrap();
+    let staged = format!("{base}/stage/model");
+    let published = format!("{base}/published/model");
+    dfs.write(&published, b"previous checkpoint").unwrap();
+    dfs.write(&staged, b"new checkpoint").unwrap();
+    assert!(dfs
+        .rename(&format!("{base}/missing"), &published)
+        .unwrap_err()
+        .is_not_found());
+    assert_eq!(dfs.read(&published).unwrap(), b"previous checkpoint");
+    dfs.rename(&staged, &published).unwrap();
+    assert!(!dfs.exists(&staged).unwrap());
+    assert_eq!(dfs.read(&published).unwrap(), b"new checkpoint");
+    finish(dfs, &base);
+}
+
 fn read_only_mount() {
     let e = env();
     unsafe { daos::init(&InitOptions::default()) }.unwrap();
@@ -693,6 +716,11 @@ fn main() {
         case("read_dir_3000", read_dir_3000),
         case("path_limits", path_limits),
         case("read_only_mount", read_only_mount),
+        Case {
+            name: "balanced_file_replacement",
+            run: balanced_file_replacement,
+            env: &[("DFS_USE_DTX", Some("1"))],
+        },
         case(
             "unknown_pool_and_system_conflict",
             unknown_pool_and_system_conflict,

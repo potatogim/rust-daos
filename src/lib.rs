@@ -35,6 +35,12 @@
 //! }
 //! ```
 //!
+//! To publish a file by atomic rename, open a writable POSIX container using
+//! [`ConnectOptions::balanced(true)`](ConnectOptions::balanced), finish writing
+//! the staging file, and call [`Dfs::rename`]. The move reuses the mounted
+//! pool/container connection. Balanced reads also work on containers created with
+//! balanced consistency. See [`Dfs::connect_with`] for mount sharing.
+//!
 //! # Object API
 //!
 //! ```no_run

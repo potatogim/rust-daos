@@ -39,7 +39,7 @@ pub struct LibraryInfo {
     /// `"daos_pool_connect"` when `daos_pool_connect2` is absent).
     pub plain_names: Vec<&'static str>,
     /// First missing symbol of each optional group (pool and container
-    /// management, objects, key-value, arrays, transactions). Calls of such a
+    /// management, objects, key-value, arrays, transactions, DFS rename). Calls of such a
     /// group return [`Error::MissingSymbol`](crate::Error::MissingSymbol).
     pub missing_symbols: Vec<&'static str>,
 }

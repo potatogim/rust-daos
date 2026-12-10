@@ -30,6 +30,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fmt;
+use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -39,7 +40,7 @@ use crate::error::{Error, Result};
 use crate::fork::Stamp;
 use crate::gate::{Check, Deadline, Final, Gate, Pass};
 use crate::path;
-use crate::sys::api::Raw;
+use crate::sys::api::{Group, Raw};
 use crate::sys::{self, dfs_obj_t, dfs_t};
 
 /// Default number of cached directory handles per mount.
@@ -57,6 +58,9 @@ pub struct ConnectOptions {
     pub sys_name: Option<String>,
     /// Mount read-only (`O_RDONLY`); default false (`O_RDWR`).
     pub read_only: bool,
+    /// Request DFS_BALANCED, including distributed transactions for namespace changes.
+    /// Defaults to false. See [`Self::balanced`].
+    pub balanced: bool,
     /// Number of cached directory handles; default 1024, 0 disables the cache.
     ///
     /// Cached handles are checked with one `dfs_ostat` before creates and
@@ -75,6 +79,7 @@ impl ConnectOptions {
             container: container.into(),
             sys_name: None,
             read_only: false,
+            balanced: false,
             dir_cache_capacity: DEFAULT_DIR_CACHE_CAPACITY,
         }
     }
@@ -88,6 +93,15 @@ impl ConnectOptions {
     /// Mount read-only.
     pub fn read_only(mut self, yes: bool) -> Self {
         self.read_only = yes;
+        self
+    }
+
+    /// Use balanced consistency, required for [`Dfs::rename`] and for mounting
+    /// containers created in balanced mode. Leave `DFS_USE_DTX` unset or set it
+    /// to `1` while creating writable balanced mounts. An explicit numeric zero
+    /// overrides transactions on relaxed containers and is rejected.
+    pub fn balanced(mut self, yes: bool) -> Self {
+        self.balanced = yes;
         self
     }
 
@@ -301,6 +315,7 @@ pub(crate) struct Mount {
     container: String,
     sys_name: Option<String>,
     read_only: bool,
+    balanced: bool,
     pub(crate) stamp: Stamp,
     gate: Gate,
     handles: Mutex<HashMap<u64, ObjPtr>>,
@@ -347,6 +362,19 @@ impl Mount {
     pub(crate) fn live(&self) -> Result<bool> {
         self.stamp.check_cold()?;
         Ok(!self.gate.is_closed())
+    }
+
+    fn check_consistency(&self, requested: bool) -> Result<()> {
+        if self.balanced == requested {
+            Ok(())
+        } else {
+            let name = |balanced| if balanced { "balanced" } else { "relaxed" };
+            Err(Error::Conflict {
+                what: "DFS mount consistency",
+                existing: name(self.balanced).to_string(),
+                requested: name(requested).to_string(),
+            })
+        }
     }
 
     /// The packed state (see `crate::conn::state`).
@@ -798,7 +826,7 @@ pub(crate) fn cstring(s: &str) -> Result<CString> {
 const MOUNT_ATTEMPTS: u32 = 7;
 
 /// `dfs_mount` on a container connection, retried while it reports `ENOENT`.
-fn mount_raw(cont: &Arc<ContConn>, access: Access) -> std::result::Result<*mut dfs_t, i32> {
+fn mount_raw(cont: &Arc<ContConn>, flags: i32) -> std::result::Result<*mut dfs_t, i32> {
     let mut rc = 0;
     for attempt in 0..MOUNT_ATTEMPTS {
         if attempt > 0 {
@@ -807,10 +835,7 @@ fn mount_raw(cont: &Arc<ContConn>, access: Access) -> std::result::Result<*mut d
         let mut raw: *mut dfs_t = std::ptr::null_mut();
         // SAFETY: live pool and container handles (the Arc holds both
         // leases); out-pointer to a local.
-        rc = unsafe {
-            cont.backend
-                .dfs_mount(cont.poh, cont.coh, access.open_flags(), &mut raw)
-        };
+        rc = unsafe { cont.backend.dfs_mount(cont.poh, cont.coh, flags, &mut raw) };
         if rc == 0 {
             return Ok(raw);
         }
@@ -825,6 +850,8 @@ fn mount_raw(cont: &Arc<ContConn>, access: Access) -> std::result::Result<*mut d
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct MountOptions {
+    /// Request balanced consistency. See [`ConnectOptions::balanced`].
+    pub balanced: bool,
     /// Number of cached directory handles; default 1024, 0 disables the
     /// cache (see [`ConnectOptions::dir_cache_capacity`]).
     pub dir_cache_capacity: usize,
@@ -833,6 +860,7 @@ pub struct MountOptions {
 impl Default for MountOptions {
     fn default() -> Self {
         MountOptions {
+            balanced: false,
             dir_cache_capacity: DEFAULT_DIR_CACHE_CAPACITY,
         }
     }
@@ -842,6 +870,12 @@ impl MountOptions {
     /// Default options (1024 cached directory handles).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Use balanced consistency. See [`ConnectOptions::balanced`].
+    pub fn balanced(mut self, yes: bool) -> Self {
+        self.balanced = yes;
+        self
     }
 
     /// Set the directory handle cache capacity (0 disables it).
@@ -878,13 +912,25 @@ pub(crate) fn mount(
             let key = (opts.pool.clone(), opts.container.clone(), access);
             r.mounts.get(&key).and_then(Weak::upgrade)
         },
-        |m| m.live(),
+        |m| {
+            let live = m.live()?;
+            if live {
+                m.check_consistency(opts.balanced)?;
+            }
+            Ok(live)
+        },
         || {
             let attempt = || {
                 let cont =
                     registry.container(&backend, &opts.pool, &opts.container, sys, access)?;
                 let stamp = Stamp::fresh()?;
-                new_mount(cont, opts.sys_name.clone(), opts.dir_cache_capacity, stamp)
+                new_mount(
+                    cont,
+                    opts.sys_name.clone(),
+                    opts.dir_cache_capacity,
+                    opts.balanced,
+                    stamp,
+                )
             };
             match attempt() {
                 // The shared container connection was closed by another
@@ -920,6 +966,7 @@ pub(crate) fn mount_on(
             if !std::ptr::eq(m.made_on.as_ptr(), Arc::as_ptr(cont)) {
                 return Err(Error::Closed);
             }
+            m.check_consistency(options.balanced)?;
             Ok(true)
         },
         || {
@@ -931,6 +978,7 @@ pub(crate) fn mount_on(
                 cont.clone(),
                 sys_name.clone(),
                 options.dir_cache_capacity,
+                options.balanced,
                 stamp,
             )
         },
@@ -946,6 +994,22 @@ fn store_mount(r: &mut crate::conn::RegistryInner, m: &Arc<MountRef>) {
     );
 }
 
+// libdfs lets DFS_USE_DTX override balanced mode for a relaxed container. libgurt's
+// d_getenv_bool disables DTX only for a complete base-10 zero (including whitespace
+// before the number). Read it at mount creation, when libdfs samples the variable.
+fn disables_transactions(value: &std::ffi::OsStr) -> bool {
+    let Ok(value) = CString::new(value.as_bytes()) else {
+        return true; // Process environment values cannot contain NUL.
+    };
+    let mut end = std::ptr::null_mut();
+    // SAFETY: value is NUL terminated and end points into value after strtoll returns.
+    unsafe {
+        libc::strtoll(value.as_ptr(), &mut end, 10) == 0
+            && !std::ptr::eq(end, value.as_ptr())
+            && *end == 0
+    }
+}
+
 /// A new mount on `cont`, listed on the connection before the container
 /// pass is released, so a container close that waits for that pass finds
 /// it.
@@ -953,6 +1017,7 @@ fn new_mount(
     cont: Arc<ContConn>,
     sys_name: Option<String>,
     dir_cache_capacity: usize,
+    balanced: bool,
     stamp: Stamp,
 ) -> Result<Arc<MountRef>> {
     let access = cont.access;
@@ -971,7 +1036,20 @@ fn new_mount(
     if let Some(e) = cont.standing_error() {
         return Err(e);
     }
-    let raw = mount_raw(&cont, access).map_err(|rc| Error::dfs("dfs_mount", rc, cont.target()))?;
+    let mut flags = access.open_flags();
+    if balanced {
+        flags |= sys::DFS_BALANCED;
+        if access == Access::ReadWrite
+            && std::env::var_os("DFS_USE_DTX")
+                .as_deref()
+                .is_some_and(disables_transactions)
+        {
+            return Err(Error::Unsupported {
+                what: "writable balanced DFS mount with DFS_USE_DTX=0; unset it or use 1",
+            });
+        }
+    }
+    let raw = mount_raw(&cont, flags).map_err(|rc| Error::dfs("dfs_mount", rc, cont.target()))?;
     let m = Arc::new_cyclic(|view| MountRef {
         core: Arc::new(Mount {
             backend: cont.backend.clone(),
@@ -980,6 +1058,7 @@ fn new_mount(
             container: cont.name.clone(),
             sys_name,
             read_only: access == Access::ReadOnly,
+            balanced,
             stamp,
             gate: Gate::new(),
             handles: Mutex::new(HashMap::new()),
@@ -1038,6 +1117,7 @@ impl fmt::Debug for Dfs {
             .field("container", &self.mount.container)
             .field("sys_name", &self.mount.sys_name)
             .field("read_only", &self.mount.read_only)
+            .field("balanced", &self.mount.balanced)
             .finish()
     }
 }
@@ -1060,7 +1140,9 @@ impl Dfs {
     /// `dfs_mount`. Pool and container connections are shared through a
     /// process-wide registry keyed by the strings given and the access mode;
     /// a second connect with the same pool, container and access mode
-    /// returns the live mount (with that mount's settings). A read-only and
+    /// returns the live mount if its consistency mode matches. A conflicting
+    /// [`ConnectOptions::balanced`] setting returns [`Error::Conflict`]; close
+    /// the live mount before changing its mode. A read-only and
     /// a read-write mount of the same container use separate pool and
     /// container handles.
     ///
@@ -1078,8 +1160,8 @@ impl Dfs {
     /// another process renames it or destroys it and creates a new one under
     /// the same label.
     ///
-    /// The live mount of the key is returned if there is one. Else, when the
-    /// container connection is kept open for good (see
+    /// When there is no live mount and the container connection is kept open
+    /// for good (see
     /// [`Container::close`](crate::Container::close)), the error that keeps
     /// it open is returned and no mount is made. That check is made once,
     /// before `dfs_mount`; its retries on `ENOENT` are part of the same
@@ -1126,6 +1208,11 @@ impl Dfs {
     /// True for a read-only mount.
     pub fn is_read_only(&self) -> bool {
         self.mount.read_only
+    }
+
+    /// Whether the mount explicitly requested balanced consistency.
+    pub fn is_balanced(&self) -> bool {
+        self.mount.balanced
     }
 
     /// The container connection this mount uses: the same handle, as a new
@@ -1380,6 +1467,89 @@ impl Dfs {
         Ok(ReadDir::new(self.mount.clone(), h, p))
     }
 
+    /// Move a regular file to `dst` within this container, replacing an existing
+    /// file. Its destination parent directory must exist. The namespace change uses
+    /// a distributed transaction on the existing balanced read-write mount.
+    ///
+    /// Close or finish writes to the source before publishing it. The regular-file
+    /// type check precedes the native rename, as with [`Self::remove_file`]; callers
+    /// must coordinate concurrent changes of the source type. A rename of the same
+    /// file path succeeds after checking that it exists.
+    ///
+    /// Read-only mounts return `EPERM`. Writable mounts created without
+    /// [`ConnectOptions::balanced`] return [`Error::Unsupported`]. A client library
+    /// without `dfs_move` returns [`Error::MissingSymbol`] on a move.
+    pub fn rename(&self, src: &str, dst: &str) -> Result<()> {
+        self.mount.stamp.check()?;
+        let op = self.mount.enter()?;
+        if self.mount.read_only {
+            return Err(Error::dfs("dfs_move", libc::EPERM, src));
+        }
+        if !self.mount.balanced {
+            return Err(Error::Unsupported {
+                what: "DFS rename requires a balanced mount",
+            });
+        }
+        let src_path = path::normalize(src)?;
+        let dst_path = path::normalize(dst)?;
+        path::reject_dir_syntax(src, &src_path)?;
+        path::reject_dir_syntax(dst, &dst_path)?;
+        let (src_dir, _) = path::split_parent(&src_path)
+            .ok_or_else(|| Error::dfs("dfs_move", libc::EISDIR, src))?;
+        let (dst_dir, dst_base) = path::split_parent(&dst_path)
+            .ok_or_else(|| Error::dfs("dfs_move", libc::EISDIR, dst))?;
+        self.mount
+            .with_parent(&op, &src_path, true, |parent, name| {
+                let mut st = sys::zeroed_stat();
+                // SAFETY: live mount under its gate, parent either NULL (root) or held
+                // by with_parent, valid name and writable local stat.
+                let rc = unsafe {
+                    op.backend()
+                        .dfs_stat(op.dfs(), parent, name.as_ptr(), &mut st)
+                };
+                if rc != 0 {
+                    return Err(Error::dfs("dfs_stat", rc, &src_path));
+                }
+                match st.st_mode & sys::S_IFMT {
+                    sys::S_IFREG => {}
+                    sys::S_IFDIR => return Err(Error::dfs("dfs_move", libc::EISDIR, &src_path)),
+                    _ => return Err(Error::dfs("dfs_move", libc::EINVAL, &src_path)),
+                }
+                if src_path == dst_path {
+                    return Ok(());
+                }
+                crate::conn::require(op.backend(), Group::DfsMove)?;
+                let publish = |new_parent, new_name: &CStr| {
+                    // SAFETY: both parent handles are held by with_parent (NULL denotes
+                    // the root), names live through the blocking call, no OID requested.
+                    let rc = unsafe {
+                        op.backend().dfs_move(
+                            op.dfs(),
+                            parent,
+                            name.as_ptr(),
+                            new_parent,
+                            new_name.as_ptr(),
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if rc == 0 {
+                        Ok(())
+                    } else {
+                        Err(Error::dfs(
+                            "dfs_move",
+                            rc,
+                            format!("{src_path} -> {dst_path}"),
+                        ))
+                    }
+                };
+                if src_dir == dst_dir {
+                    publish(parent, &cstring(dst_base)?)
+                } else {
+                    self.mount.with_parent(&op, &dst_path, true, publish)
+                }
+            })
+    }
+
     // -- removal -----------------------------------------------------------------
 
     /// Remove a file. `EISDIR` for a directory.
@@ -1537,6 +1707,17 @@ mod tests {
         count_raw_pid_reads, force_plain, rerun_alone, with_raw_pid_after, with_raw_pid_once_after,
     };
     use crate::mock::MemDfs;
+
+    #[test]
+    fn numeric_zero_overrides_balanced_transactions() {
+        use std::ffi::OsStr;
+        for value in ["0", "00", " +00", "-0", "\x0b0"] {
+            assert!(disables_transactions(OsStr::new(value)), "{value:?}");
+        }
+        for value in ["1", "", "false", "0x0", "0 ", "0off"] {
+            assert!(!disables_transactions(OsStr::new(value)), "{value:?}");
+        }
+    }
 
     /// Plain mode first, then the backend, then its init, then a container
     /// connection of the registry.

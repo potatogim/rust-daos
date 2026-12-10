@@ -457,6 +457,8 @@ pub enum MockVariant {
     Full,
     NoReinit,
     NoDfsStat,
+    /// Lacks the optional DFS move function.
+    NoDfsMove,
     /// Exports only the plain names (`daos_pool_connect`, `daos_cont_open`).
     PlainNames,
     /// Lacks the `daos_kv_*` group.
@@ -469,6 +471,7 @@ impl MockVariant {
             MockVariant::Full => "full",
             MockVariant::NoReinit => "noreinit",
             MockVariant::NoDfsStat => "nostat",
+            MockVariant::NoDfsMove => "nomove",
             MockVariant::PlainNames => "plain",
             MockVariant::NoKv => "nokv",
         }
@@ -484,6 +487,7 @@ pub fn build_mocks(root: &Path) -> bool {
         MockVariant::Full,
         MockVariant::NoReinit,
         MockVariant::NoDfsStat,
+        MockVariant::NoDfsMove,
         MockVariant::PlainNames,
         MockVariant::NoKv,
     ] {
@@ -515,6 +519,9 @@ pub fn build_mocks(root: &Path) -> bool {
         dfs.args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-pthread"]);
         if matches!(v, MockVariant::NoDfsStat) {
             dfs.arg("-DOMIT_DFS_STAT");
+        }
+        if matches!(v, MockVariant::NoDfsMove) {
+            dfs.arg("-DOMIT_DFS_MOVE");
         }
         dfs.arg("-o")
             .arg(dir.join("libdfs_mock.so"))
@@ -607,6 +614,13 @@ impl MockCtl {
 
     pub fn live_objects(&self) -> i64 {
         let f: unsafe extern "C" fn() -> i64 = self.sym("mock_live_objects");
+        // SAFETY: no arguments.
+        unsafe { f() }
+    }
+
+    /// The flags of the last successful dfs_mount in this process.
+    pub fn last_mount_flags(&self) -> libc::c_int {
+        let f: unsafe extern "C" fn() -> libc::c_int = self.sym("mock_last_mount_flags");
         // SAFETY: no arguments.
         unsafe { f() }
     }

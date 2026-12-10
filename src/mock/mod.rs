@@ -73,6 +73,7 @@ struct Entry {
 
 struct MemMount {
     read_only: bool,
+    balanced: bool,
     coh: u64,
 }
 
@@ -173,6 +174,7 @@ pub struct MemDfs {
     objects: AtomicUsize,
     created: AtomicUsize,
     mounts: AtomicUsize,
+    balanced_mounts: AtomicUsize,
     daos: daos::Daos,
     iterate_stall: AtomicBool,
     iterate_null_name: AtomicBool,
@@ -263,6 +265,7 @@ impl MemDfs {
             objects: AtomicUsize::new(0),
             created: AtomicUsize::new(0),
             mounts: AtomicUsize::new(0),
+            balanced_mounts: AtomicUsize::new(0),
             daos: daos::Daos::default(),
             iterate_stall: AtomicBool::new(false),
             iterate_null_name: AtomicBool::new(false),
@@ -397,6 +400,11 @@ impl MemDfs {
     /// Mounts (`dfs_mount`) not yet unmounted.
     pub fn open_mounts(&self) -> usize {
         self.mounts.load(Ordering::SeqCst)
+    }
+
+    /// Live mounts for which libdfs received the `DFS_BALANCED` flag.
+    pub fn open_balanced_mounts(&self) -> usize {
+        self.balanced_mounts.load(Ordering::SeqCst)
     }
 
     /// Pool handles (`daos_pool_connect`) not yet disconnected.
@@ -554,10 +562,16 @@ impl MemDfs {
         }
         // SAFETY: the caller passes a pointer this backend created.
         let o = unsafe { &*(obj as *const MemObj) };
-        match st.entries.get_mut(&o.path) {
-            Some(e) if e.oid == o.oid => Ok((o, e)),
-            _ => Err(libc::ENOENT),
-        }
+        let entry = if st.entries.get(&o.path).is_some_and(|e| e.oid == o.oid) {
+            st.entries.get_mut(&o.path)
+        } else if o.mode & sys::S_IFMT == sys::S_IFREG {
+            // An open file handle names its OID even after the file moves.
+            // Reusing its old path must never redirect I/O into the new file.
+            st.entries.values_mut().find(|e| e.oid == o.oid)
+        } else {
+            None
+        };
+        entry.map(|e| (o, e)).ok_or(libc::ENOENT)
     }
 
     unsafe fn mount_ro(dfs: *mut dfs_t) -> std::result::Result<bool, c_int> {
@@ -1594,21 +1608,30 @@ unsafe impl Raw for MemDfs {
         if dfs.is_null() {
             return libc::EINVAL;
         }
+        let access = flags & !sys::DFS_BALANCED;
+        if !matches!(access, libc::O_RDONLY | libc::O_RDWR) {
+            return libc::EINVAL;
+        }
         match self.daos.cont_use(Some(poh), coh, 0) {
             Ok((true, ro)) => {
-                if ro && flags & libc::O_ACCMODE == libc::O_RDWR {
+                if ro && access == libc::O_RDWR {
                     return libc::EPERM;
                 }
             }
             Ok((false, _)) | Err(_) => return libc::EINVAL,
         }
         let _ = self.daos.cont_use(Some(poh), coh, 1);
-        let read_only = flags & libc::O_ACCMODE == libc::O_RDONLY;
+        let read_only = access == libc::O_RDONLY;
+        let balanced = flags & sys::DFS_BALANCED != 0;
         self.mounts.fetch_add(1, Ordering::SeqCst);
+        if balanced {
+            self.balanced_mounts.fetch_add(1, Ordering::SeqCst);
+        }
         // SAFETY: out-pointer from the caller.
         unsafe {
             *dfs = Box::into_raw(Box::new(MemMount {
                 read_only,
+                balanced,
                 coh: coh.cookie,
             })) as *mut dfs_t
         };
@@ -1628,6 +1651,9 @@ unsafe impl Raw for MemDfs {
             .daos
             .cont_use(None, daos_handle_t { cookie: m.coh }, -1);
         self.mounts.fetch_sub(1, Ordering::SeqCst);
+        if m.balanced {
+            self.balanced_mounts.fetch_sub(1, Ordering::SeqCst);
+        }
         0
     }
 
@@ -2008,6 +2034,66 @@ unsafe impl Raw for MemDfs {
                 mtime: now_secs(),
             },
         );
+        0
+    }
+
+    unsafe fn dfs_move(
+        &self,
+        dfs: *mut dfs_t,
+        parent: *mut dfs_obj_t,
+        name: *const c_char,
+        new_parent: *mut dfs_obj_t,
+        new_name: *const c_char,
+        oid: *mut daos_obj_id_t,
+    ) -> c_int {
+        if let Some(rc) = self.enter("dfs_move") {
+            return rc;
+        }
+        // SAFETY: the raw caller provides a live mount.
+        if tri!(unsafe { Self::mount_ro(dfs) }) {
+            return libc::EPERM;
+        }
+        let mut st = self.state.lock().unwrap();
+        // SAFETY: the raw caller provides live directory handles (or NULL for
+        // the root) and NUL-terminated names for the duration of the call.
+        let src = child_path(
+            &tri!(unsafe { self.parent_path(&st, parent) }),
+            tri!(unsafe { Self::name_of(name) }),
+        );
+        let dst = child_path(
+            &tri!(unsafe { self.parent_path(&st, new_parent) }),
+            tri!(unsafe { Self::name_of(new_name) }),
+        );
+        match st.entries.get(&src) {
+            // Dfs::rename exposes file moves; directory and symlink moves are outside its API.
+            Some(e) if e.mode & sys::S_IFMT != sys::S_IFREG => return libc::EINVAL,
+            None => return libc::ENOENT,
+            Some(_) => {}
+        }
+        if src == dst {
+            return 0;
+        }
+        if st
+            .entries
+            .get(&dst)
+            .is_some_and(|e| e.mode & sys::S_IFMT == sys::S_IFDIR)
+        {
+            return libc::EINVAL; // dfs_move refuses a non-directory over a directory.
+        }
+        // Validation and replacement share the state lock. All fallible operations
+        // precede removal of the source; move its allocation and preserve its OID.
+        let source = st.entries.remove(&src).expect("source checked under lock");
+        if let Some(replaced) = st.entries.insert(dst, source) {
+            if !oid.is_null() {
+                // SAFETY: optional caller-provided output for the clobbered object's ID.
+                unsafe {
+                    *oid = daos_obj_id_t {
+                        lo: replaced.oid,
+                        hi: 0,
+                    }
+                };
+            }
+        }
         0
     }
 

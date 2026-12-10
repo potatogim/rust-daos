@@ -19,6 +19,7 @@ dfs_mkdir found
 dfs_remove found
 dfs_stat found
 dfs_ostat found
+dfs_move found
 daos_pool_query found
 daos_pool_query_target found
 daos_pool_list_cont found

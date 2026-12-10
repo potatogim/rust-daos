@@ -10,6 +10,17 @@
 | `real_daos` | `DAOS_POOL`, `DAOS_CONT` (POSIX) | DFS against a real DAOS system |
 | `real_daos_obj` | `DAOS_POOL` | libdaos layer against a real DAOS system; creates and destroys `rust-daos-test-*` containers |
 
+The `balanced_file_replacement` case checks cross-directory publication on
+a real POSIX container. It first attempts to move a missing staging file and
+checks the previous destination, then publishes a regular file and checks
+both names. To run just this case against a DAOS 2.6 or 2.8 system, use the
+pool and container prepared for the integration suite.
+
+```sh
+CRT_MRC_ENABLE=0 DAOS_POOL=tank DAOS_CONT=posix RUST_DAOS_REQUIRE_REAL=1 \
+    cargo test --test real_daos -- balanced_file_replacement --exact
+```
+
 ## Real-DAOS tests on CI
 
 The `real-daos` job in `.github/workflows/ci.yml` runs `real_daos` and

@@ -421,6 +421,8 @@ pub(crate) const OC_UNKNOWN: daos_oclass_id_t = 0;
 pub(crate) const DFS_MAX_NAME: usize = 255;
 /// `DFS_MAX_PATH` (`daos_fs.h`).
 pub(crate) const DFS_MAX_PATH: usize = 4096;
+/// `DFS_BALANCED` (`daos_fs.h`): enable distributed transactions on a DFS mount.
+pub(crate) const DFS_BALANCED: c_int = 4;
 
 /// `dfs_filler_cb_t` (`daos_fs.h`).
 pub(crate) type dfs_filler_cb_t = Option<
@@ -580,6 +582,7 @@ mod tests {
         v.push(format!("const DAOS_ANCHOR_BUF_MAX {DAOS_ANCHOR_BUF_MAX}"));
         v.push(format!("const DFS_MAX_NAME {DFS_MAX_NAME}"));
         v.push(format!("const DFS_MAX_PATH {DFS_MAX_PATH}"));
+        v.push(format!("const DFS_BALANCED {DFS_BALANCED}"));
         v.push(format!("const OC_UNKNOWN {OC_UNKNOWN}"));
         // Pool, container, object, array and transaction declarations.
         sz!(daos_handle_t, "daos_handle_t");

@@ -23,6 +23,7 @@ const DAOS_ANCHOR_TYPE_EOF 3
 const DAOS_ANCHOR_BUF_MAX 104
 const DFS_MAX_NAME 255
 const DFS_MAX_PATH 4096
+const DFS_BALANCED 4
 const OC_UNKNOWN 0
 sizeof daos_handle_t 8
 offsetof daos_handle_t cookie 0

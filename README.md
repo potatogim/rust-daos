@@ -22,7 +22,7 @@ are licensed GPL-3.0.
 
 Status: 0.1, early. The API may change in minor releases before 1.0.
 
-Supported DAOS client libraries:
+Supported DAOS client libraries and integration results for the 0.1.1 release:
 
 | Line | DFS | Pool, container, object, KV, array, transaction |
 |---|---|---|
@@ -138,6 +138,7 @@ cargo run --example kv -- tank objects
 | `Dfs::metadata`, `try_metadata`, `exists` | `stat`. |
 | `Dfs::create_dir`, `create_dir_all`, `read_dir` | Directories. |
 | `Dfs::remove_file`, `remove_dir`, `remove_dir_all`, `remove_all` | Removal. |
+| `Dfs::rename` | Atomically publish or replace a regular file on a writable balanced mount. |
 | `Dfs::close(timeout)` | Release every handle of the mount and unmount. |
 | `Dfs::container_handle`, `pool_handle` | The connection a mount uses, for the object API. |
 | `Pool::connect`, `query`, `list_containers`, `create_container`, `destroy_container` | Pools and container management. |
@@ -154,6 +155,55 @@ lexically and never climbs above `/`. See `daos::path::normalize`. File
 operations refuse a path that ends with `/`, `/.` or `/..`. `DirEntry::path`
 replaces bytes that are not UTF-8 (lossy); `DirEntry::file_name` keeps the
 exact bytes.
+
+### Publishing a file with rename
+
+Use `Dfs::rename` to move a completed regular file to its final name within
+one POSIX container. Libdfs applies the namespace change in a distributed
+transaction (DTX). The destination parent must already exist. If the final
+name exists, the move replaces it in the same transaction that removes the
+staging name.
+Finish writing and close the staging file before renaming it.
+
+After process initialisation, call `publish` with a unique staging path
+such as `/checkpoints/.worker-17-step-42.tmp`.
+
+```rust,no_run
+use daos::{ConnectOptions, Dfs, OpenOptions};
+
+fn publish(staging_path: &str, data: &[u8]) -> daos::Result<()> {
+    let options = ConnectOptions::new("tank", "data").balanced(true);
+    let dfs = Dfs::connect_with(&options)?;
+    dfs.create_dir_all("/checkpoints")?;
+    let file = dfs.open_with(staging_path, OpenOptions::new().write(true).create_new(true))?;
+    file.write_all_at(data, 0)?;
+    file.close()?;
+    dfs.rename(staging_path, "/checkpoints/latest")
+}
+```
+
+For an open writable `Container`, use
+`container.mount_dfs_with(&MountOptions::new().balanced(true))`.
+Both builders default to relaxed consistency. DAOS containers created in
+relaxed mode accept either mount setting. Containers created in balanced
+mode require `balanced(true)`. The process shares a live mount for the same
+pool name, container name and access mode. Requesting a different consistency
+setting for that mount returns `Error::Conflict`. Close the mount before
+switching. Read-only and read-write mounts have separate handles.
+
+On DAOS 2.6 and 2.8, leave `DFS_USE_DTX` unset or set it to `1` before
+opening a writable balanced mount. The crate rejects an explicit zero with
+`Error::Unsupported` because libdfs can disable transactions on a relaxed
+container even when the mount requests `DFS_BALANCED`. Rename on a relaxed
+writable mount returns `Error::Unsupported`, and a read-only mount returns
+`EPERM`.
+
+The crate checks the source type before calling `dfs_move`. Coordinate with
+other writers if they can replace the staging path with a directory or
+symlink between that check and the move. The `dfs_move` prototype and
+`DFS_BALANCED` constant are recorded for DAOS 2.6.0, 2.6.4 and 2.8.1.
+With a library missing `dfs_move`, initialisation and other DFS operations
+remain available. A rename that needs the symbol returns `Error::MissingSymbol`.
 
 ### Directory handle cache
 
@@ -561,11 +611,11 @@ tools/abi-probe/run.sh ~/src/daos v2.6.4 v2.8.1      # sizes, offsets, constants
 v0.1 covers DFS files and directories and the DAOS pool, container, object,
 key-value, array and transaction APIs, with blocking calls. Not covered:
 event queues and asynchronous I/O; unified namespace paths; ACLs,
-ownership, xattrs, symlink creation, rename and punch in DFS; pool creation
-and other management calls; handle sharing between processes; non-Linux
+ownership, xattrs, symlink creation, directory and symlink moves, and punch
+in DFS; pool creation and other management calls; handle sharing between processes; non-Linux
 platforms at run time; the items under "Known limitations".
 
-Roadmap: `read_dir_plus`, `rename`, `set_len`, vectored I/O and directory
+Roadmap: `read_dir_plus`, directory rename, `set_len`, vectored I/O and directory
 handles; extent maps and key enumeration of erasure-code objects; container
 and pool attributes; symlinks and xattrs; unified namespace paths; an
 event-queue layer for asynchronous calls; fork support that reconnects in the

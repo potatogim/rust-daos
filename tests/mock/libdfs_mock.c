@@ -10,7 +10,8 @@
 // container (its daos_cont_close returns -DER_BUSY until dfs_umount); it
 // fails with EINVAL on a container that is not a POSIX container.
 //
-// Build variants: -DOMIT_DFS_STAT leaves out a required symbol.
+// Build variants: -DOMIT_DFS_STAT leaves out a required symbol;
+// -DOMIT_DFS_MOVE omits the optional rename API.
 //
 // Load pause: when RUST_DAOS_MOCK_LOAD_PAUSE names a directory, the library
 // constructor creates "entered" in it and waits (up to 10 s) until "release"
@@ -53,6 +54,9 @@ typedef struct {
 typedef struct {
 	uint64_t cookie;
 } daos_handle_t;
+typedef struct {
+	uint64_t lo, hi;
+} daos_obj_id_t;
 typedef struct dfs     dfs_t;
 typedef struct dfs_obj dfs_obj_t;
 typedef int (*dfs_filler_cb_t)(dfs_t *dfs, dfs_obj_t *obj, const char name[], void *arg);
@@ -141,6 +145,18 @@ static size_t          nents, cap;
 static uint64_t        next_oid = 2;
 static int             dfs_count;
 static long            live_objects;
+static int             last_mount_flags;
+
+int
+mock_last_mount_flags(void)
+{
+	int flags;
+
+	pthread_mutex_lock(&lock);
+	flags = last_mount_flags;
+	pthread_mutex_unlock(&lock);
+	return flags;
+}
 
 /* Objects returned by dfs_lookup/dfs_open and not yet released. */
 long
@@ -313,6 +329,9 @@ dfs_mount(daos_handle_t poh, daos_handle_t coh, int flags, dfs_t **dfs)
 	(*dfs)->ro  = (flags & O_ACCMODE) == O_RDONLY;
 	(*dfs)->poh = poh;
 	(*dfs)->coh = coh;
+	pthread_mutex_lock(&lock);
+	last_mount_flags = flags;
+	pthread_mutex_unlock(&lock);
 	return 0;
 }
 
@@ -458,13 +477,14 @@ obj_entry(dfs_obj_t *obj, int *rc)
 		*rc = EINVAL;
 		return NULL;
 	}
-	struct entry *e = find(obj->path);
-	if (!e || e->oid != obj->oid) {
-		*rc = ENOENT;
-		return NULL;
-	}
-	*rc = 0;
-	return e;
+	/* A handle on the renamed file continues to address its object. */
+	for (size_t i = 0; i < nents; i++)
+		if (ents[i].oid == obj->oid) {
+			*rc = 0;
+			return &ents[i];
+		}
+	*rc = ENOENT;
+	return NULL;
 }
 
 int
@@ -666,6 +686,63 @@ dfs_remove(dfs_t *dfs, dfs_obj_t *parent, const char *name, bool force, void *oi
 	pthread_mutex_unlock(&lock);
 	return rc;
 }
+
+#ifndef OMIT_DFS_MOVE
+/* Model regular file moves, the operations the public rename API accepts. */
+int
+dfs_move(dfs_t *dfs, dfs_obj_t *parent, const char *name, dfs_obj_t *new_parent,
+	 const char *new_name, daos_obj_id_t *oid)
+{
+	const char *dir;
+	char        from[4096], to[4096];
+	int         rc;
+
+	ENTER("dfs_move");
+	EVENT();
+	if (!dfs)
+		return EINVAL;
+	if (dfs->ro)
+		return EPERM;
+	pthread_mutex_lock(&lock);
+	rc = parent_path(parent, &dir);
+	if (rc == 0)
+		rc = child(from, dir, name);
+	if (rc == 0)
+		rc = parent_path(new_parent, &dir);
+	if (rc == 0)
+		rc = child(to, dir, new_name);
+	if (rc != 0)
+		goto out;
+
+	struct entry *src = find(from), *dst = find(to);
+	if (!src) {
+		rc = ENOENT;
+		goto out;
+	}
+	if (!S_ISREG(src->mode) || (dst && !S_ISREG(dst->mode))) {
+		rc = EISDIR;
+		goto out;
+	}
+	if (src == dst)
+		goto out;
+
+	char *new_path = strdup(to);
+	if (!new_path) {
+		rc = ENOMEM;
+		goto out;
+	}
+	free(src->path);
+	src->path = new_path;
+	if (dst) {
+		if (oid)
+			*oid = (daos_obj_id_t){.lo = dst->oid};
+		del(dst);
+	}
+out:
+	pthread_mutex_unlock(&lock);
+	return rc;
+}
+#endif
 
 #ifndef OMIT_DFS_STAT
 int

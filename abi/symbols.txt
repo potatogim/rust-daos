@@ -22,6 +22,7 @@ dfs_mkdir
 dfs_remove
 dfs_stat
 dfs_ostat
+dfs_move
 daos_pool_query
 daos_pool_query_target
 daos_pool_list_cont

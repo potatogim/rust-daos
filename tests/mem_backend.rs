@@ -24,6 +24,115 @@ fn errno(e: &Error) -> Option<i32> {
 }
 
 #[test]
+fn balanced_rename_replaces_a_file_and_preserves_the_open_source() {
+    let mem = Arc::new(MemDfs::new());
+    let dfs =
+        Dfs::connect_mock_with(mem.clone(), &ConnectOptions::new("p", "c").balanced(true)).unwrap();
+    assert!(dfs.is_balanced());
+    assert_eq!(mem.open_balanced_mounts(), 1);
+    dfs.write("/incoming/new", b"new").unwrap();
+    dfs.write("/published/checkpoint", b"old").unwrap();
+    let source = dfs.open("/incoming/new").unwrap();
+    let replaced = dfs.open("/published/checkpoint").unwrap();
+
+    mem.fail_next("dfs_move", libc::EIO);
+    let err = dfs
+        .rename("/incoming/new", "/published/checkpoint")
+        .unwrap_err();
+    assert_eq!(errno(&err), Some(libc::EIO));
+    assert_eq!(dfs.read("/incoming/new").unwrap(), b"new");
+    assert_eq!(dfs.read("/published/checkpoint").unwrap(), b"old");
+
+    dfs.rename("/incoming/new", "/published/checkpoint")
+        .unwrap();
+    assert!(!dfs.exists("/incoming/new").unwrap());
+    assert_eq!(dfs.read("/published/checkpoint").unwrap(), b"new");
+    dfs.write("/incoming/new", b"recreated").unwrap();
+    let mut bytes = [0; 3];
+    source.read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(&bytes, b"new");
+    // Like remove_file, the mock invalidates a handle to the clobbered object;
+    // it must never start reading the replacement through that handle.
+    assert!(replaced.read_at(&mut bytes, 0).unwrap_err().is_not_found());
+    drop(source);
+    drop(replaced);
+    dfs.close(Duration::from_secs(1)).unwrap();
+    assert_eq!(mem.open_objects(), 0);
+    assert_eq!(mem.open_mounts(), 0);
+    assert_eq!(mem.open_balanced_mounts(), 0);
+    assert_eq!(mem.open_container_handles(), 0);
+    assert_eq!(mem.open_pool_handles(), 0);
+}
+
+#[test]
+fn rename_checks_access_source_type_and_destination_before_mutating() {
+    let (mem, relaxed) = mount();
+    relaxed.write("/file", b"x").unwrap();
+    relaxed.create_dir("/dir").unwrap();
+    assert!(matches!(
+        relaxed.rename("/file", "/to"),
+        Err(Error::Unsupported { .. })
+    ));
+    let ro = Dfs::connect_mock_with(
+        mem.clone(),
+        &ConnectOptions::new("p", "c").read_only(true).balanced(true),
+    )
+    .unwrap();
+    assert!(ro
+        .rename("/file", "/to")
+        .unwrap_err()
+        .is_permission_denied());
+    let rw =
+        Dfs::connect_mock_with(mem.clone(), &ConnectOptions::new("p", "c").balanced(true)).unwrap();
+    assert_eq!(mem.open_balanced_mounts(), 2);
+    rw.rename("/file", "/file").unwrap();
+    for (from, to) in [
+        ("/missing", "/file"),
+        ("/file", "/dir"),
+        ("/dir", "/file"),
+        ("/", "/file"),
+        ("/file", "/"),
+        ("/file", "/missing/to"),
+    ] {
+        assert!(rw.rename(from, to).is_err(), "{from} -> {to}");
+    }
+    assert_eq!(rw.read("/file").unwrap(), b"x");
+    assert!(rw.metadata("/dir").unwrap().is_dir());
+    rw.rename("/file", "/fresh").unwrap();
+    assert!(!rw.exists("/file").unwrap());
+    assert_eq!(rw.read("/fresh").unwrap(), b"x");
+}
+
+#[test]
+fn simultaneous_balanced_and_relaxed_requests_cannot_share_the_wrong_mount() {
+    let mem = Arc::new(MemDfs::new());
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let handles = [false, true].map(|balanced| {
+        let mem = mem.clone();
+        let start = start.clone();
+        thread::spawn(move || {
+            start.wait();
+            Dfs::connect_mock_with(mem, &ConnectOptions::new("p", "c").balanced(balanced))
+        })
+    });
+    let mounts = handles.map(|handle| handle.join().unwrap());
+    let mut winners = 0;
+    for (balanced, result) in [false, true].into_iter().zip(mounts) {
+        match result {
+            Ok(dfs) => {
+                winners += 1;
+                assert_eq!(dfs.is_balanced(), balanced);
+                assert_eq!(mem.open_balanced_mounts(), usize::from(balanced));
+            }
+            Err(err) => assert!(matches!(err, Error::Conflict { .. }), "{err}"),
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(mem.calls("dfs_mount"), 1);
+    assert_eq!(mem.open_mounts(), 0);
+}
+
+#[test]
 fn write_then_read_back() {
     let (_m, dfs) = mount();
     let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();

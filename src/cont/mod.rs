@@ -343,12 +343,11 @@ impl Container {
     }
 
     /// Mount DFS on this container (a POSIX container) with default options.
-    /// Returns the shared mount when one exists for this container and
-    /// access mode.
+    /// Returns the shared relaxed mount when one exists for this container
+    /// and access mode. A live balanced mount gives [`Error::Conflict`].
     ///
-    /// The live mount of the connection is returned if there is one. Else,
-    /// on a connection that is kept open for good (see
-    /// [`Container::close`]), the error that keeps it open is returned and
+    /// If there is no live mount and the connection is kept open for good
+    /// (see [`Container::close`]), the error that keeps it open is returned and
     /// no mount is made. That check is made once, before `dfs_mount`; its
     /// retries on `ENOENT` are part of the same attempt. A live mount that
     /// another connection under the same strings made is never returned:
@@ -358,7 +357,8 @@ impl Container {
         self.mount_dfs_with(&MountOptions::default())
     }
 
-    /// Mount DFS with options. The options apply only when a new mount is
+    /// Mount DFS with options. A consistency setting that conflicts with a live
+    /// mount returns [`Error::Conflict`]. Cache settings apply only when a new mount is
     /// made.
     pub fn mount_dfs_with(&self, options: &MountOptions) -> Result<Dfs> {
         self.conn.stamp.check()?;

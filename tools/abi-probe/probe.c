@@ -82,6 +82,7 @@ main(void)
 	CONST(DAOS_ANCHOR_BUF_MAX);
 	CONST(DFS_MAX_NAME);
 	CONST(DFS_MAX_PATH);
+	CONST(DFS_BALANCED);
 	CONST(OC_UNKNOWN);
 
 	/* Pool, container, object, array and transaction declarations. */
