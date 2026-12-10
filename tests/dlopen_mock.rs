@@ -3409,8 +3409,12 @@ mod queues {
         dfs.close(T).unwrap();
     }
 
-    pub(crate) fn eq_submit_beside_a_blocking_poll_on_the_mock() {
-        let (ctl, dfs) = setup();
+    /// Two writes on the main queue, the second submitted while that
+    /// queue's poll is held inside the mock (a write on a caller-mode queue
+    /// comes in between), then 4 threads submit `ops()` writes to a thread-mode queue that
+    /// polls with a slice of 50 ms, completed on the mock's thread after
+    /// 1 ms; the statistics of the queue at the end.
+    fn submit_beside_a_blocking_poll(ctl: &MockCtl, dfs: &Dfs, path: &str) -> daos::eq::EqStats {
         ctl.eq_mode(2);
         ctl.eq_delay(1);
         let q = Eq::new(
@@ -3419,7 +3423,7 @@ mod queues {
                 .poll_slice(Duration::from_millis(50)),
         )
         .unwrap();
-        let file = std::sync::Arc::new(dfs.create("/beside").unwrap());
+        let file = std::sync::Arc::new(dfs.create(path).unwrap());
         // One test that meets the poll for sure, whatever the scheduling: a
         // held write keeps the queue's thread polling, that poll is held
         // inside the mock as a waiting one, and then a second write on the
@@ -3442,9 +3446,15 @@ mod queues {
                 ctl.eq_poll_parked(),
                 "the park ended by a poll of another queue"
             );
-            let m0 = ctl.eq_overlaps();
+            let (c0, m0) = (q.stats().tests_beside_poll, ctl.eq_overlaps());
             let second = q.write_at(&file, pattern(1, 64), 64).unwrap();
+            // The one test counts once on both sides.
             assert_eq!(ctl.eq_overlaps(), m0 + 1, "the test beside the parked poll");
+            assert_eq!(
+                q.stats().tests_beside_poll,
+                c0 + 1,
+                "the same test by the crate"
+            );
             (first, second, third)
         };
         done(first).0.unwrap();
@@ -3481,15 +3491,52 @@ mod queues {
             h.join().unwrap();
         }
         let s = q.stats();
+        assert_eq!(s.completed, (each * threads + 2) as u64);
+        q.close(T5).unwrap();
+        ctl.eq_mode(0);
+        s
+    }
+
+    pub(crate) fn eq_submit_beside_a_blocking_poll_on_the_mock() {
+        let (ctl, dfs) = setup();
+        let s = submit_beside_a_blocking_poll(&ctl, &dfs, "/beside");
         let overlaps = ctl.eq_overlaps();
         println!(
             "submitted {}, claimed at submit {}, tests beside a poll on the mock {overlaps}",
             s.submitted, s.claimed_at_submit
         );
-        assert_eq!(s.completed, (each * threads + 2) as u64);
         assert!(overlaps > 0, "no test ran beside a blocking poll");
+        dfs.close(T).unwrap();
+    }
+
+    pub(crate) fn eq_overlap_count_matches_the_mock() {
+        let (ctl, dfs) = setup();
+        // Caller mode and completions inside the submitting call: nothing
+        // polls, so no test can be beside a poll.
+        ctl.eq_mode(1);
+        let q = queue(Reaper::Caller);
+        let file = dfs.create("/nopoll").unwrap();
+        for i in 0..100u64 {
+            let op = q.write_at(&file, pattern(i, 8), i * 8).unwrap();
+            assert!(op.is_done());
+            done(op).0.unwrap();
+        }
+        assert_eq!(ctl.calls("daos_eq_poll"), 0);
+        assert_eq!(q.stats().tests_beside_poll, 0);
+        assert_eq!(ctl.eq_overlaps(), 0);
         q.close(T5).unwrap();
         ctl.eq_mode(0);
+        // The load of the case beside a blocking poll: the crate counts too.
+        let s = submit_beside_a_blocking_poll(&ctl, &dfs, "/beside");
+        println!(
+            "tests beside a poll: {} by the crate, {} on the mock",
+            s.tests_beside_poll,
+            ctl.eq_overlaps()
+        );
+        // The crate marks the poll from before its call to after it, a span
+        // that holds the mock's, so every test the mock counts it counts too.
+        assert!(ctl.eq_overlaps() > 0);
+        assert!(s.tests_beside_poll >= ctl.eq_overlaps());
         dfs.close(T).unwrap();
     }
 
@@ -4035,6 +4082,10 @@ fn main() {
         case(
             "eq_submit_beside_a_blocking_poll_on_the_mock",
             queues::eq_submit_beside_a_blocking_poll_on_the_mock,
+        ),
+        case(
+            "eq_overlap_count_matches_the_mock",
+            queues::eq_overlap_count_matches_the_mock,
         ),
         case(
             "eq_failed_test_and_failed_poll",

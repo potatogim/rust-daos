@@ -4,7 +4,7 @@
 //! Cases of the operations: submit, finalising, reaping, waking, drop and
 //! close.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -1490,4 +1490,110 @@ fn operation_types_keep_their_auto_traits() {
     send_unpin::<super::Timeout<usize, Vec<u8>>>();
     // Not Sync: a second `Op` method on another thread would race the
     // waker slot. Checked by the doc tests of `Op` and `Timeout`.
+}
+
+#[test]
+fn test_beside_a_blocking_poll_is_counted() {
+    let s = setup(&EqOptions::new().poll_slice(Duration::from_secs(10)), 32);
+    let hold = s.m.hold_completions();
+    // The queue's thread enters its poll and stays there: nothing completes.
+    let pause = s.m.pause_next("daos_eq_poll");
+    let a = accepted(s.eq.read_at(&s.f, vec![0u8; 16], 0));
+    assert!(pause.wait_entered(LIMIT));
+    // The first test may have met that poll already.
+    let v = s.eq.stats().tests_beside_poll;
+    assert!(v <= 1, "{v}");
+    let b = accepted(s.eq.read_at(&s.f, vec![0u8; 16], 16));
+    assert_eq!(s.eq.stats().tests_beside_poll, v + 1);
+    // Each test counts, also a second one beside the same poll.
+    let c = accepted(s.eq.read_at(&s.f, vec![0u8; 16], 0));
+    assert_eq!(s.eq.stats().tests_beside_poll, v + 2);
+    pause.release();
+    hold.release_all();
+    drop(hold);
+    assert_eq!(done(a.wait(T5)).result.unwrap(), 16);
+    assert_eq!(done(b.wait(T5)).result.unwrap(), 16);
+    assert_eq!(done(c.wait(T5)).result.unwrap(), 16);
+}
+
+#[test]
+fn poll_that_begins_during_the_test_is_counted() {
+    let s = setup(&caller(), 32);
+    let hold = s.m.hold_completions();
+    let pause = Arc::new(s.m.pause_next("daos_eq_poll"));
+    let (tx, rx) = channel();
+    {
+        let (eq, pause) = (s.eq.clone(), Arc::clone(&pause));
+        // Between the first read of the epoch and the test: a poll of
+        // another thread begins and waits inside the backend.
+        hooks(&s.m).set("SubmitTesting", move |_| {
+            let eq = eq.clone();
+            tx.send(std::thread::spawn(move || eq.poll(T5))).unwrap();
+            assert!(pause.wait_entered(LIMIT));
+        });
+    }
+    let before = s.eq.stats().tests_beside_poll;
+    let op = accepted(s.eq.read_at(&s.f, vec![0u8; 16], 0));
+    assert_eq!(s.eq.stats().tests_beside_poll, before + 1);
+    pause.release();
+    hold.release_all();
+    drop(hold);
+    let t = rx.recv().unwrap();
+    assert_eq!(t.join().unwrap().unwrap(), 1);
+    assert_eq!(done(op.wait(T5)).result.unwrap(), 16);
+}
+
+#[test]
+fn tests_without_a_blocking_poll_are_not_counted() {
+    let submits = |s: &Setup| {
+        for i in 0..100u64 {
+            let op = accepted(s.eq.write_at(&s.f, vec![1u8; 8], i * 8));
+            assert!(op.is_done());
+        }
+    };
+    // Caller mode, no poll at all.
+    let s = setup(&caller(), 0);
+    s.m.complete_inline(true);
+    submits(&s);
+    assert_eq!(s.eq.stats().tests_beside_poll, 0);
+
+    // Caller mode, a poll with a timeout of zero on another thread, inside
+    // the backend while the test runs.
+    let s = setup(&caller(), 0);
+    s.m.complete_inline(true);
+    let pause = Arc::new(s.m.pause_next("daos_eq_poll"));
+    let (tx, rx) = channel();
+    {
+        let (eq, pause) = (s.eq.clone(), Arc::clone(&pause));
+        hooks(&s.m).set("SubmitTesting", move |_| {
+            let eq = eq.clone();
+            tx.send(std::thread::spawn(move || eq.poll(ZERO))).unwrap();
+            assert!(pause.wait_entered(LIMIT));
+        });
+    }
+    let polls = s.m.calls("daos_eq_poll");
+    let op = accepted(s.eq.write_at(&s.f, vec![1u8; 8], 0));
+    assert!(op.is_done());
+    assert_eq!(s.eq.stats().tests_beside_poll, 0);
+    pause.release();
+    rx.recv().unwrap().join().unwrap().unwrap();
+    assert_eq!(s.m.calls("daos_eq_poll"), polls + 1);
+    assert_eq!(s.eq.stats().tests_beside_poll, 0);
+
+    // Thread mode, the queue's thread held before each of its polls.
+    let s = setup(&EqOptions::new(), 0);
+    s.m.complete_inline(true);
+    let held = Arc::new(AtomicBool::new(true));
+    {
+        let held = Arc::clone(&held);
+        hooks(&s.m).record("ReaperBeforePoll", move |_| {
+            while held.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+    }
+    submits(&s);
+    assert_eq!(s.m.calls("daos_eq_poll"), 0);
+    held.store(false, Ordering::SeqCst);
+    assert_eq!(s.eq.stats().tests_beside_poll, 0);
 }

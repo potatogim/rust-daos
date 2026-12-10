@@ -11,7 +11,11 @@ use std::time::{Duration, Instant};
 #[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct EqStats {
-    /// Operations accepted (length above zero).
+    /// Operations that used an event of the queue and were accepted as an
+    /// `Op`. An operation that completes in the crate (a file or array
+    /// operation of length zero) is not counted, and neither is one that
+    /// came back as `Rejected`; an operation without a buffer and a size
+    /// query are counted.
     pub submitted: u64,
     /// Operations finalised with a success.
     pub completed: u64,
@@ -37,6 +41,12 @@ pub struct EqStats {
     /// Operations the submitting thread found complete right after its
     /// call.
     pub claimed_at_submit: u64,
+    /// Tests of an event at submit whose measured span overlapped the
+    /// measured span of a `daos_eq_poll` with a timeout above zero on this
+    /// queue. The spans are marked by this crate around the two calls: the
+    /// number shows how often a submit ran beside a waiting poll, not how
+    /// often both threads were inside the library at one moment.
+    pub tests_beside_poll: u64,
     /// Failed `daos_event_test` calls.
     pub event_test_errors: u64,
     /// Failed `daos_eq_poll` calls.
@@ -68,6 +78,7 @@ pub(crate) struct Counters {
     /// `base` plus one; 0 without one. Written under the queue mutex.
     pub(crate) oldest: AtomicU64,
     pub(crate) claimed_at_submit: AtomicU64,
+    pub(crate) tests_beside_poll: AtomicU64,
     pub(crate) event_test_errors: AtomicU64,
     pub(crate) poll_errors: AtomicU64,
     pub(crate) fini_errors: AtomicU64,

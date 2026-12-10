@@ -143,6 +143,10 @@ pub(crate) struct EqInner {
     /// Operations whose `Op` was dropped before they completed.
     pub(crate) abandoned: AtomicUsize,
     pub(crate) counters: Counters,
+    /// Odd while the poll owner is inside a `daos_eq_poll` with a timeout
+    /// above zero: raised right before such a poll and right after it
+    /// returned, by the poll owner alone.
+    pub(crate) poll_epoch: AtomicU64,
     /// The origin of the oldest-operation counter.
     pub(crate) base: Instant,
     state: Mutex<QueueState>,
@@ -232,6 +236,7 @@ impl EqInner {
                 c.oldest_at(self.base, crate::gate::now())
             },
             claimed_at_submit: l(&c.claimed_at_submit),
+            tests_beside_poll: l(&c.tests_beside_poll),
             event_test_errors: l(&c.event_test_errors),
             poll_errors: l(&c.poll_errors),
             fini_errors: l(&c.fini_errors),
@@ -409,6 +414,7 @@ pub(crate) fn create(backend: Arc<dyn Raw>, stamp: Stamp, options: &EqOptions) -
         in_flight: AtomicUsize::new(0),
         abandoned: AtomicUsize::new(0),
         counters: Counters::default(),
+        poll_epoch: AtomicU64::new(0),
         base: crate::gate::now(),
         #[cfg(all(test, feature = "mock"))]
         freed: Arc::default(),

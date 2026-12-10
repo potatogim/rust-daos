@@ -793,9 +793,14 @@ happened. One queue is enough for most programs.
 Statistics: `Eq::stats()` (`EqStats`, atomic reads) counts the operations
 of one queue; `stats().async_in_flight` and `stats().async_abandoned` count
 those of the process, and the file counters of `stats().io` count each
-asynchronous read and write once. The in-memory backend decides when an
-operation completes: at the next poll of its queue by default, in the order
-set with `MemDfs::complete_order`, inside the submit with
+asynchronous read and write once. `submitted` counts the operations that
+used an event of the queue and were accepted. `tests_beside_poll` counts the
+tests of an event at submit whose span overlapped the span of a poll that
+may wait on the same queue; the spans are marked by the crate around the two
+calls, so the number is a sign of the load of a run, not a count of moments
+at which both threads were inside the library. The in-memory backend decides
+when an operation completes: at the next poll of its queue by default, in
+the order set with `MemDfs::complete_order`, inside the submit with
 `MemDfs::complete_inline`, or when a `MemDfs::hold_completions` lets it go;
 `fail_completion` and `leave_unlaunched` inject results.
 

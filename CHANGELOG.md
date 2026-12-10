@@ -169,6 +169,8 @@ minor-version change and are listed here.
   `Waited::Pending` with the same operation when its deadline passes
   first. The deadline is fixed when `timeout` is called; the operation
   goes on.
+- `EqStats::tests_beside_poll` (feature `eq`): the tests of an event at
+  submit that ran beside a poll of the same queue that may wait.
 - In-memory backend (feature `eq`): `MemDfs::hold_completions`,
   `complete_order`, `complete_inline`, `fail_completion`,
   `leave_unlaunched` and `queued_events`, `CompletionHold` and

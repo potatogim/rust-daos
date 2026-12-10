@@ -6,6 +6,7 @@
 
 use std::os::raw::c_uint;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
 use std::task::Waker;
 use std::time::{Duration, Instant};
@@ -205,12 +206,21 @@ pub(crate) fn pass<'a>(
     drop(s);
     let n = q.options.reap_batch;
     let mut events: Vec<*mut daos_event_t> = vec![std::ptr::null_mut(); n];
+    // The span of a poll that may wait, for the count of the tests at
+    // submit beside it.
+    let marked = timeout > 0;
+    if marked {
+        q.poll_epoch.fetch_add(1, Ordering::SeqCst);
+    }
     // SAFETY: the array has `n` entries; the queue exists and has entries
     // (no pass runs on an empty table); wait_running 0.
     let rc = unsafe {
         q.backend
             .daos_eq_poll(q.eqh(), 0, timeout, n as c_uint, events.as_mut_ptr())
     };
+    if marked {
+        q.poll_epoch.fetch_add(1, Ordering::SeqCst);
+    }
     #[cfg(all(test, feature = "mock"))]
     q.backend.registry().hook("PollReturned", &());
     let mut done = 0;
@@ -380,6 +390,12 @@ fn run(q: Arc<EqInner>) {
         #[cfg(all(test, feature = "mock"))]
         {
             reported = false;
+            drop(s);
+            q.backend.registry().hook("ReaperBeforePoll", &());
+            s = q.lock();
+            if s.reaper_may_leave() || s.table.is_empty() {
+                continue;
+            }
         }
         let mut after = After::default();
         let (g, _, r) = pass(&q, s, micros(q.options.poll_slice), &mut after);

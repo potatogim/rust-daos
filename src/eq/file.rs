@@ -3,6 +3,7 @@
 
 //! Submits of file reads and writes (`Eq::read_at`, `Eq::write_at`).
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::block::{Block, BlockRef, Keep, Kind, NATIVE_DONE, SUBMIT_RETURNED};
@@ -462,12 +463,21 @@ where
     Counters::add(&q.counters.submitted);
     // 11. The claim at submit.
     let mut flag = false;
+    let e0 = q.poll_epoch.load(Ordering::SeqCst);
+    #[cfg(all(test, feature = "mock"))]
+    q.backend.registry().hook("SubmitTesting", &id);
     // SAFETY: an initialised event whose submit has not returned; the poll
     // owner does not test it.
     let trc = unsafe {
         q.backend
             .daos_event_test(at.ev(), DAOS_EQ_NOWAIT, &mut flag)
     };
+    // The test overlapped the span of a poll that may wait: one was open
+    // before it, or one began or ended during it.
+    let e1 = q.poll_epoch.load(Ordering::SeqCst);
+    if e0 & 1 == 1 || e1 != e0 {
+        Counters::add(&q.counters.tests_beside_poll);
+    }
     #[cfg(all(test, feature = "mock"))]
     q.backend.registry().hook("SubmitTested", &id);
     if trc != 0 {
