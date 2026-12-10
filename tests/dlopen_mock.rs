@@ -842,6 +842,39 @@ fn mount_modes_through_the_library() {
     assert_eq!(ctl.live_conts(), 0);
 }
 
+/// The flags that reach `dfs_mount` across the library for each request.
+fn mount_flags_reach_libdfs() {
+    // Written out here, not taken from the crate, so that the value checked
+    // is the one the library receives.
+    const DFS_BALANCED: libc::c_int = 1 << 2;
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let auto = Dfs::connect("pool", "cont").unwrap();
+    assert_eq!(ctl.last_mount_flags(), libc::O_RDWR);
+    let options = ConnectOptions::new("pool", "cont").consistency(Consistency::Balanced);
+    let balanced = Dfs::connect_with(&options).unwrap();
+    assert_eq!(ctl.last_mount_flags(), libc::O_RDWR | DFS_BALANCED);
+    let options = ConnectOptions::new("pool", "cont")
+        .read_only(true)
+        .consistency(Consistency::Balanced);
+    let read_only = Dfs::connect_with(&options).unwrap();
+    assert_eq!(ctl.last_mount_flags(), libc::O_RDONLY | DFS_BALANCED);
+    // A container created balanced refuses the first mount of the default
+    // request; the second one carries the flag.
+    ctl.set_next_create_mode(DFS_BALANCED as u32);
+    let pool = Pool::connect("pool").unwrap();
+    pool.create_container(&ContainerCreate::new().label("bal").layout(Layout::Posix))
+        .unwrap();
+    let mounts = ctl.calls("dfs_mount");
+    let on_balanced = Dfs::connect("pool", "bal").unwrap();
+    assert_eq!(ctl.calls("dfs_mount"), mounts + 2);
+    assert_eq!(ctl.last_mount_flags(), libc::O_RDWR | DFS_BALANCED);
+    for d in [auto, balanced, read_only, on_balanced] {
+        d.close(T).unwrap();
+    }
+    pool.close(T).unwrap();
+}
+
 /// Structures and argument lists as the C side lays them out: the object
 /// information of a file and of a directory, the entries and stat buffers
 /// of one listing batch, and the arguments of a move.
@@ -3201,6 +3234,11 @@ fn main() {
         Case {
             name: "mount_modes_through_the_library",
             run: mount_modes_through_the_library,
+            env: &[("DFS_USE_DTX", None)],
+        },
+        Case {
+            name: "mount_flags_reach_libdfs",
+            run: mount_flags_reach_libdfs,
             env: &[("DFS_USE_DTX", None)],
         },
         case(

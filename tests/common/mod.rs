@@ -1079,6 +1079,21 @@ impl MockCtl {
         String::from_utf8(buf).unwrap()
     }
 
+    /// The flags of the last `dfs_mount` that succeeded.
+    pub fn last_mount_flags(&self) -> libc::c_int {
+        let f: unsafe extern "C" fn() -> libc::c_int = self.sym("mock_last_mount_flags");
+        // SAFETY: no arguments; reads a value under the lock of the mock.
+        unsafe { f() }
+    }
+
+    /// Make the next POSIX container creation keep `mode` as its `da_mode`
+    /// (`DFS_BALANCED` for a container created balanced).
+    pub fn set_next_create_mode(&self, mode: u32) {
+        let f: unsafe extern "C" fn(u32) = self.sym("mock_set_next_create_mode");
+        // SAFETY: a plain value; stored under the lock of the mock.
+        unsafe { f(mode) }
+    }
+
     pub fn trace(&self) -> String {
         let f: unsafe extern "C" fn(*mut libc::c_char, libc::size_t) -> libc::size_t =
             self.sym("mock_trace");

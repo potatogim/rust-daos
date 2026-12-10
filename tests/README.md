@@ -135,6 +135,10 @@ set to `0`, `1`, `00` and `0` followed by a space. `balanced_container_mounts`
 --mode balanced`: the default request mounts it with DTX and a relaxed
 request gets `EPERM`. It needs the `daos` tool (`RUST_DAOS_TOOL`) and is
 skipped without it, or fails with `RUST_DAOS_REQUIRE_REAL=1`.
+`mount_flags_reach_libdfs` (`dlopen_mock`) reads the flags that the C mock
+received at the last successful `dfs_mount` for the default, balanced and
+read-only balanced requests, and for the default request on a container
+created balanced, which takes two `dfs_mount` calls.
 
 ## Symbolic links
 

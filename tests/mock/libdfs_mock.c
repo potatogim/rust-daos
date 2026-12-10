@@ -312,6 +312,20 @@ dfs_fini(void)
 	return 0;
 }
 
+/*
+ * A da_mode that the next POSIX container creation keeps in place of the
+ * one it is given, for mock_set_next_create_mode; -1 when none is set.
+ */
+static long long next_create_mode = -1;
+
+void
+mock_set_next_create_mode(uint32_t mode)
+{
+	pthread_mutex_lock(&lock);
+	next_create_mode = mode;
+	pthread_mutex_unlock(&lock);
+}
+
 /* Create a POSIX container and keep its attributes. */
 static int
 cont_create(daos_handle_t poh, const char *label, dfs_attr_t *attr, unsigned char *uuid)
@@ -329,10 +343,29 @@ cont_create(daos_handle_t poh, const char *label, dfs_attr_t *attr, unsigned cha
 	if (attr)
 		kept = *attr;
 	kept.da_props = NULL;
+	pthread_mutex_lock(&lock);
+	if (next_create_mode >= 0)
+		kept.da_mode = (uint32_t)next_create_mode;
+	next_create_mode = -1;
+	pthread_mutex_unlock(&lock);
 	rc = mock_cont_dfs_attr_store(made, &kept, sizeof(kept));
 	if (uuid)
 		memcpy(uuid, made, 16);
 	return rc;
+}
+
+/* The flags of the last dfs_mount that succeeded, for mock_last_mount_flags. */
+static int last_mount_flags;
+
+int
+mock_last_mount_flags(void)
+{
+	int flags;
+
+	pthread_mutex_lock(&lock);
+	flags = last_mount_flags;
+	pthread_mutex_unlock(&lock);
+	return flags;
 }
 
 int
@@ -366,6 +399,9 @@ dfs_mount(daos_handle_t poh, daos_handle_t coh, int flags, dfs_t **dfs)
 	(*dfs)->ro  = (flags & O_ACCMODE) == O_RDONLY;
 	(*dfs)->poh = poh;
 	(*dfs)->coh = coh;
+	pthread_mutex_lock(&lock);
+	last_mount_flags = flags;
+	pthread_mutex_unlock(&lock);
 	return 0;
 }
 
