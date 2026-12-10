@@ -24,6 +24,10 @@
 // exists, so a test can fork while another thread is inside dlopen. Without
 // the variable the constructor does nothing.
 //
+// dfs_read and dfs_write with an event are checked when they are made and
+// handed to mock_event_submit of libdaos_mock; their I/O runs when the event
+// completes.
+//
 // Calls and error paths only; layouts are checked by the ABI probe.
 
 #include <dirent.h>
@@ -87,6 +91,9 @@ mock_load_pause(void)
 int mock_enter(const char *name, int *rc);
 int mock_partial_take(const char *name, uint64_t *bytes, int *rc);
 int mock_thread_event_check(void);
+int mock_event_submit(const char *name, void *ev, int is_errno, int (*run)(void *arg, int go),
+		      void *arg);
+void mock_eq_note_sum(uint64_t sum);
 int mock_daos_initialized(void);
 int mock_cont_use(daos_handle_t poh, daos_handle_t coh, int delta, int *posix, int *rw);
 int mock_cont_create(daos_handle_t poh, const char *label, void *prop, unsigned char *uuid,
@@ -557,24 +564,13 @@ obj_entry(dfs_obj_t *obj, int *rc)
 	return e;
 }
 
-int
-dfs_read(dfs_t *dfs, dfs_obj_t *obj, d_sg_list_t *sgl, uint64_t off, uint64_t *read_size, void *ev)
+/* The I/O of a read, following the pointers it was given. */
+static int
+read_body(dfs_obj_t *obj, d_sg_list_t *sgl, uint64_t off, uint64_t *read_size, int partial,
+	  uint64_t limit, int prc)
 {
 	int rc;
 
-	ENTER("dfs_read");
-	EVENT();
-	if (!dfs || !obj || !S_ISREG(obj->mode) || !sgl || !read_size || ev != NULL)
-		return EINVAL;
-	if ((obj->flags & O_ACCMODE) == O_WRONLY)
-		return EPERM;
-	if (sgl->sg_nr != 1 || !sgl->sg_iovs || sgl->sg_iovs[0].iov_len > sgl->sg_iovs[0].iov_buf_len)
-		return EINVAL;
-	/* A partial failure: only the leading bytes of the request are handled,
-	 * and the count is not reported. */
-	uint64_t limit   = 0;
-	int      prc     = 0;
-	int      partial = mock_partial_take("dfs_read", &limit, &prc);
 	pthread_mutex_lock(&lock);
 	struct entry *e = obj_entry(obj, &rc);
 	if (e) {
@@ -584,7 +580,10 @@ dfs_read(dfs_t *dfs, dfs_obj_t *obj, d_sg_list_t *sgl, uint64_t off, uint64_t *r
 		size_t n = off >= e->size ? 0 : e->size - off;
 		if (n > want)
 			n = want;
-		memcpy(sgl->sg_iovs[0].iov_buf, e->data + off, n);
+		/* At or past the end there is nothing to copy, and an empty
+		 * entry has no data at all. */
+		if (n > 0)
+			memcpy(sgl->sg_iovs[0].iov_buf, e->data + off, n);
 		if (partial)
 			rc = prc;
 		else
@@ -594,27 +593,13 @@ dfs_read(dfs_t *dfs, dfs_obj_t *obj, d_sg_list_t *sgl, uint64_t off, uint64_t *r
 	return rc;
 }
 
-int
-dfs_write(dfs_t *dfs, dfs_obj_t *obj, d_sg_list_t *sgl, uint64_t off, void *ev)
+/* The I/O of a write; *sum gets the byte sum of what it read. */
+static int
+write_body(dfs_obj_t *obj, d_sg_list_t *sgl, uint64_t off, int partial, uint64_t limit, int prc,
+	   uint64_t *sum)
 {
 	int rc;
 
-	ENTER("dfs_write");
-	EVENT();
-	if (!dfs || ev != NULL)
-		return EINVAL;
-	if (dfs->ro)
-		return EPERM;
-	if (!obj || !S_ISREG(obj->mode) || !sgl)
-		return EINVAL;
-	if ((obj->flags & O_ACCMODE) == O_RDONLY)
-		return EPERM;
-	if (sgl->sg_nr != 1 || !sgl->sg_iovs || sgl->sg_iovs[0].iov_len > sgl->sg_iovs[0].iov_buf_len)
-		return EINVAL;
-	/* A partial failure: only the leading bytes of the request are stored. */
-	uint64_t limit   = 0;
-	int      prc     = 0;
-	int      partial = mock_partial_take("dfs_write", &limit, &prc);
 	pthread_mutex_lock(&lock);
 	struct entry *e = obj_entry(obj, &rc);
 	if (e) {
@@ -631,9 +616,118 @@ dfs_write(dfs_t *dfs, dfs_obj_t *obj, d_sg_list_t *sgl, uint64_t off, void *ev)
 		}
 		if (len > 0)
 			memcpy(e->data + off, sgl->sg_iovs[0].iov_buf, len);
+		if (sum) {
+			const unsigned char *b = sgl->sg_iovs[0].iov_buf;
+			*sum                   = 0;
+			for (size_t i = 0; i < len; i++)
+				*sum += b[i];
+		}
 	}
 	pthread_mutex_unlock(&lock);
 	return rc;
+}
+
+/* A read or write made with an event: what its completion needs. The
+ * pointers are followed when it completes, not copied now. */
+struct io_req {
+	int          write;
+	dfs_obj_t   *obj;
+	d_sg_list_t *sgl;
+	uint64_t     off;
+	uint64_t    *read_size;
+	int          partial;
+	uint64_t     limit;
+	int          prc;
+};
+
+static int
+io_run(void *arg, int go)
+{
+	struct io_req *r  = arg;
+	int            rc = 0;
+
+	if (go) {
+		if (r->write) {
+			uint64_t sum = 0;
+
+			rc = write_body(r->obj, r->sgl, r->off, r->partial, r->limit, r->prc, &sum);
+			mock_eq_note_sum(sum);
+		} else {
+			rc = read_body(r->obj, r->sgl, r->off, r->read_size, r->partial, r->limit,
+				       r->prc);
+		}
+	}
+	free(r);
+	return rc;
+}
+
+static int
+io_submit(int write, dfs_obj_t *obj, d_sg_list_t *sgl, uint64_t off, uint64_t *read_size, void *ev)
+{
+	struct io_req *r = calloc(1, sizeof(*r));
+	int            rc;
+
+	if (!r)
+		return ENOMEM;
+	r->write     = write;
+	r->obj       = obj;
+	r->sgl       = sgl;
+	r->off       = off;
+	r->read_size = read_size;
+	r->partial   = mock_partial_take(write ? "dfs_write" : "dfs_read", &r->limit, &r->prc);
+	rc = mock_event_submit(write ? "dfs_write" : "dfs_read", ev, 1, io_run, r);
+	return rc < 0 ? EIO : rc;
+}
+
+int
+dfs_read(dfs_t *dfs, dfs_obj_t *obj, d_sg_list_t *sgl, uint64_t off, uint64_t *read_size, void *ev)
+{
+	ENTER("dfs_read");
+	EVENT();
+	if (!dfs || !obj || !S_ISREG(obj->mode) || !sgl || !read_size)
+		return EINVAL;
+	if ((obj->flags & O_ACCMODE) == O_WRONLY)
+		return EPERM;
+	if (sgl->sg_nr != 1 || !sgl->sg_iovs || sgl->sg_iovs[0].iov_len > sgl->sg_iovs[0].iov_buf_len)
+		return EINVAL;
+	if (ev)
+		return io_submit(0, obj, sgl, off, read_size, ev);
+	/* A partial failure: only the leading bytes of the request are handled,
+	 * and the count is not reported. */
+	uint64_t limit   = 0;
+	int      prc     = 0;
+	int      partial = mock_partial_take("dfs_read", &limit, &prc);
+	return read_body(obj, sgl, off, read_size, partial, limit, prc);
+}
+
+int
+dfs_write(dfs_t *dfs, dfs_obj_t *obj, d_sg_list_t *sgl, uint64_t off, void *ev)
+{
+	ENTER("dfs_write");
+	EVENT();
+	if (!dfs)
+		return EINVAL;
+	if (dfs->ro)
+		return EPERM;
+	if (!obj || !S_ISREG(obj->mode) || !sgl)
+		return EINVAL;
+	if ((obj->flags & O_ACCMODE) == O_RDONLY)
+		return EPERM;
+	if (sgl->sg_nr != 1 || !sgl->sg_iovs || sgl->sg_iovs[0].iov_len > sgl->sg_iovs[0].iov_buf_len)
+		return EINVAL;
+	if (ev) {
+		int rc = io_submit(1, obj, sgl, off, NULL, ev);
+
+		/* libdfs reads the mount once more after the submit: a mount
+		 * freed before this call returned is read after its free. */
+		(void)*(volatile int *)&dfs->ro;
+		return rc;
+	}
+	/* A partial failure: only the leading bytes of the request are stored. */
+	uint64_t limit   = 0;
+	int      prc     = 0;
+	int      partial = mock_partial_take("dfs_write", &limit, &prc);
+	return write_body(obj, sgl, off, partial, limit, prc, NULL);
 }
 
 int

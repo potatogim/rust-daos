@@ -23,7 +23,20 @@
 // daos_cont_query abort on a list that did not come from daos_prop_alloc.
 //
 // Build variants: -DNO_REINIT drops daos_reinit; -DNO_V2_NAMES exports only
-// the plain names (daos_pool_connect, daos_cont_open) instead of the *2 names.
+// the plain names (daos_pool_connect, daos_cont_open) instead of the *2 names;
+// -DNO_EQ drops the seven event queue functions.
+//
+// Event queues: daos_eq_create, _destroy, _poll, _query and daos_event_init,
+// _fini, _test, with the return codes of the library. A call made with an
+// event (mock_event_submit) is checked when it is made and runs when it
+// completes, so its arguments, its buffer and the event are read and
+// written then: memory freed too early is touched after its free. When a
+// running event completes is set by mock_eq_mode: when a thread makes
+// progress for its queue (inside daos_eq_poll, or inside daos_event_test of
+// any event of the queue), inside the submitting call, or on a thread of
+// the mock after mock_eq_delay milliseconds. A use the library would assert
+// on or that would corrupt its memory aborts with a line on stderr that
+// names the rule.
 //
 // The event model: daos_init with a zero count creates a new network context
 // (generation++); daos_fini with the last reference destroys it. Every thread
@@ -42,10 +55,12 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAX_OPS 64
@@ -3307,3 +3322,965 @@ daos_tx_hdl2epoch(daos_handle_t th, uint64_t *epoch)
 	pthread_mutex_unlock(&lock);
 	return t ? 0 : -DER_NO_HDL;
 }
+
+/* ------------------------------------------------------------------------ */
+/* Event queues and events */
+
+/*
+ * daos_event_t as in daos_types.h. The mock writes its own record into the
+ * private space of every event it initialised: status, queue cookie, the
+ * event's own address, a canary and the pending call. One mutex, eq_lock,
+ * guards every queue and event; it is never held while a call runs at its
+ * completion, and `lock` is never taken while it is held.
+ */
+typedef struct {
+	int ev_error;
+	struct {
+		uint64_t space[20];
+	} ev_private;
+	uint64_t ev_debug;
+} daos_event_t;
+
+/* Writes the byte sum of the buffer a completion read (eq_last_sum). */
+static uint64_t eq_sum;
+static pthread_mutex_t eq_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void
+mock_eq_note_sum(uint64_t sum)
+{
+	pthread_mutex_lock(&eq_lock);
+	eq_sum = sum;
+	pthread_mutex_unlock(&eq_lock);
+}
+
+#ifdef NO_EQ
+
+int
+mock_event_submit(const char *name, void *ev, int is_errno, int (*run)(void *arg, int go),
+		  void *arg)
+{
+	(void)ev;
+	(void)is_errno;
+	(void)run;
+	(void)arg;
+	fprintf(stderr, "libdaos_mock: %s: a call with an event in a build without queues\n",
+		name);
+	abort();
+}
+
+#else /* NO_EQ */
+
+#define DER_UNINIT    1015
+#define EQ_BASE       0x5000000000ull
+#define MAX_EQS       256
+#define MAX_EQ_NAMES  16
+#define EV_CANARY     0x6d6f636b2d657631ull
+#define EV_READY      1
+#define EV_RUNNING    2
+#define EV_COMPLETED  3
+#define EQR_COMPLETED 1u
+#define EQR_WAITING   2u
+
+/* When a running event completes (mock_eq_mode). */
+#define EQ_PROGRESS 0 /* when a thread makes progress: a poll or a test */
+#define EQ_INLINE   1 /* inside the submitting call */
+#define EQ_THREAD   2 /* on a thread of the mock, mock_eq_delay ms later */
+
+/* The order in which released operations complete (mock_eq_order). */
+#define EQ_FIFO    0
+#define EQ_LIFO    1
+#define EQ_SHUFFLE 2
+
+#define EVR(ev) ((ev)->ev_private.space)
+
+/* A call made with an event, from its submit until it is reaped. */
+struct eq_call {
+	struct eq_call *prev, *next;
+	daos_event_t   *ev;
+	char            name[32];
+	int             is_errno;
+	int (*run)(void *arg, int go);
+	void    *arg;
+	uint64_t seq;
+	int      released;
+	int      fixed; /* complete with fixed_rc without running the call */
+	int      fixed_rc;
+	uint64_t due; /* thread mode: monotonic nanoseconds */
+};
+
+struct eq_list {
+	struct eq_call *head, *tail;
+	size_t          n;
+};
+
+struct eq {
+	uint64_t       cookie; /* 0: the slot is free */
+	struct eq_list running;
+	struct eq_list completed;
+	size_t         completing; /* taken off running, the call is running */
+	long           inited;     /* events initialised and not finalised */
+	int            inside;     /* a thread is inside daos_eq_poll */
+	int            waiting;    /* that poll has a timeout above zero */
+	pthread_t      poller;
+	int            polled;      /* a thread has polled the queue */
+	pthread_t      last_poller; /* the thread of the last poll */
+};
+
+/* Per call name: the next unlaunched or failed completion, and a count. */
+struct eq_named {
+	char          name[32];
+	int           unlaunched, unlaunched_rc;
+	int           fail, fail_rc;
+	unsigned long completions;
+};
+
+static pthread_cond_t  eq_cv;
+static pthread_once_t  eq_once = PTHREAD_ONCE_INIT;
+static struct eq       eqs[MAX_EQS];
+static uint64_t        eq_next;
+static uint64_t        eq_seq;
+static int             eq_mode_now = EQ_PROGRESS;
+static unsigned        eq_delay_ms;
+static int             eq_holding;
+static int             eq_order_now = EQ_FIFO;
+static uint64_t        eq_rng = 1;
+static long            eq_live;
+static unsigned long   eq_overlap_count;
+static unsigned long   eq_foreign_tests;
+static int             eq_park_on; /* polls with a timeout wait inside */
+static int             eq_parked;  /* polls that wait inside */
+static unsigned long   eq_unreaped_count;
+static unsigned long   eq_forced_count;
+static int             eq_thread_started;
+static struct eq_named eq_names[MAX_EQ_NAMES];
+static int             eq_nnames;
+
+static void
+eq_init_once(void)
+{
+	pthread_condattr_t a;
+
+	pthread_condattr_init(&a);
+	pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+	pthread_cond_init(&eq_cv, &a);
+	pthread_condattr_destroy(&a);
+}
+
+static void
+eq_take(void)
+{
+	pthread_once(&eq_once, eq_init_once);
+	pthread_mutex_lock(&eq_lock);
+}
+
+static uint64_t
+mono_ns(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+/* Wait on eq_cv until `until` (monotonic nanoseconds; 0: no limit). */
+static void
+eq_wait(uint64_t until)
+{
+	struct timespec t;
+
+	if (until == 0) {
+		pthread_cond_wait(&eq_cv, &eq_lock);
+		return;
+	}
+	t.tv_sec  = (time_t)(until / 1000000000ull);
+	t.tv_nsec = (long)(until % 1000000000ull);
+	pthread_cond_timedwait(&eq_cv, &eq_lock, &t);
+}
+
+static void
+eq_broken(const char *call, const char *rule)
+{
+	fprintf(stderr, "libdaos_mock: %s: %s\n", call, rule);
+	abort();
+}
+
+static void
+l_push(struct eq_list *l, struct eq_call *c)
+{
+	c->next = NULL;
+	c->prev = l->tail;
+	if (l->tail)
+		l->tail->next = c;
+	else
+		l->head = c;
+	l->tail = c;
+	l->n++;
+}
+
+static void
+l_cut(struct eq_list *l, struct eq_call *c)
+{
+	if (c->prev)
+		c->prev->next = c->next;
+	else
+		l->head = c->next;
+	if (c->next)
+		c->next->prev = c->prev;
+	else
+		l->tail = c->prev;
+	c->prev = c->next = NULL;
+	l->n--;
+}
+
+static struct eq *
+eq_find(uint64_t cookie)
+{
+	if (cookie == 0)
+		return NULL;
+	for (int i = 0; i < MAX_EQS; i++)
+		if (eqs[i].cookie == cookie)
+			return &eqs[i];
+	return NULL;
+}
+
+static struct eq_named *
+eq_named(const char *name)
+{
+	for (int i = 0; i < eq_nnames; i++)
+		if (strcmp(eq_names[i].name, name) == 0)
+			return &eq_names[i];
+	if (eq_nnames == MAX_EQ_NAMES)
+		abort();
+	snprintf(eq_names[eq_nnames].name, sizeof(eq_names[0].name), "%s", name);
+	return &eq_names[eq_nnames++];
+}
+
+/* The queue of an event this mock initialised, and its status; aborts on an
+ * event it does not know at this address. */
+static uint64_t
+ev_check(daos_event_t *ev, const char *call, uint64_t *status)
+{
+	if (EVR(ev)[3] != EV_CANARY)
+		eq_broken(call, "an event that is not initialised or was finalised");
+	if (EVR(ev)[2] != (uint64_t)(uintptr_t)ev)
+		eq_broken(call, "an event at another address than it was initialised at");
+	*status = EVR(ev)[0];
+	return EVR(ev)[1];
+}
+
+/* Who tests an event, before a failure is injected, so a failed test counts
+ * as well. The thread that launched the event tests it once, right after the
+ * launch; any other test must come from the thread that made the last poll
+ * of its queue, or that thread may test an event that the poller finalises
+ * at the same time. */
+static void
+eq_note_tester(daos_event_t *ev)
+{
+	struct eq *q;
+	int        poller, launcher, earlier = 0;
+
+	eq_take();
+	if (EVR(ev)[3] != EV_CANARY || EVR(ev)[2] != (uint64_t)(uintptr_t)ev) {
+		pthread_mutex_unlock(&eq_lock);
+		return; /* the call itself reports it */
+	}
+	q        = eq_find(EVR(ev)[1]);
+	poller   = q && q->polled && pthread_equal(q->last_poller, pthread_self());
+	launcher = EVR(ev)[5] == (uint64_t)pthread_self();
+	/* The launcher's tests are counted whether or not it also polls. */
+	if (launcher)
+		earlier = EVR(ev)[6]++ > 0;
+	if (!poller && (!launcher || earlier))
+		eq_foreign_tests++;
+	pthread_mutex_unlock(&eq_lock);
+}
+
+/* Run the call of `c`, which is off the running list and counted in
+ * q->completing, with eq_lock released; then it is completed. */
+static void
+eq_run(struct eq *q, struct eq_call *c)
+{
+	int rc;
+
+	pthread_mutex_unlock(&eq_lock);
+	if (c->fixed) {
+		c->run(c->arg, 0);
+		rc = c->fixed_rc;
+	} else {
+		rc = c->run(c->arg, 1);
+	}
+	pthread_mutex_lock(&eq_lock);
+	q->completing--;
+	/* Written into the caller's event, as the library does. */
+	c->ev->ev_error  = rc;
+	EVR(c->ev)[0]    = EV_COMPLETED;
+	l_push(&q->completed, c);
+	eq_named(c->name)->completions++;
+	pthread_cond_broadcast(&eq_cv);
+}
+
+static int
+eq_due(const struct eq_call *c, int thread_side, uint64_t now)
+{
+	if (!c->released)
+		return 0;
+	if (eq_mode_now == EQ_THREAD)
+		return thread_side && c->due <= now;
+	return 1;
+}
+
+/* Complete what may complete on `q` now, in the order set. */
+static void
+eq_progress(struct eq *q, int thread_side)
+{
+	uint64_t         now = mono_ns();
+	size_t           n   = 0, i;
+	struct eq_call **pick, *c, *next;
+
+	for (c = q->running.head; c; c = c->next)
+		if (eq_due(c, thread_side, now))
+			n++;
+	if (n == 0)
+		return;
+	pick = malloc(n * sizeof(*pick));
+	if (!pick)
+		abort();
+	n = 0;
+	for (c = q->running.head; c; c = next) {
+		next = c->next;
+		if (eq_due(c, thread_side, now)) {
+			l_cut(&q->running, c);
+			pick[n++] = c;
+		}
+	}
+	q->completing += n;
+	if (eq_order_now == EQ_LIFO) {
+		for (i = 0; i < n / 2; i++) {
+			c               = pick[i];
+			pick[i]         = pick[n - 1 - i];
+			pick[n - 1 - i] = c;
+		}
+	} else if (eq_order_now == EQ_SHUFFLE) {
+		for (i = n; i > 1; i--) {
+			eq_rng ^= eq_rng << 13;
+			eq_rng ^= eq_rng >> 7;
+			eq_rng ^= eq_rng << 17;
+			size_t j    = (size_t)(eq_rng % i);
+			c           = pick[i - 1];
+			pick[i - 1] = pick[j];
+			pick[j]     = c;
+		}
+	}
+	for (i = 0; i < n; i++)
+		eq_run(q, pick[i]);
+	free(pick);
+}
+
+/* The thread of thread mode: completes released calls when they are due. */
+static void *
+eq_thread_main(void *unused)
+{
+	(void)unused;
+	pthread_mutex_lock(&eq_lock);
+	for (;;) {
+		uint64_t now = mono_ns(), next = 0;
+		int      due = 0;
+
+		if (eq_mode_now == EQ_THREAD) {
+			for (int i = 0; i < MAX_EQS; i++) {
+				if (!eqs[i].cookie)
+					continue;
+				for (struct eq_call *c = eqs[i].running.head; c; c = c->next) {
+					if (!c->released)
+						continue;
+					if (c->due <= now)
+						due = 1;
+					else if (next == 0 || c->due < next)
+						next = c->due;
+				}
+			}
+		}
+		if (due) {
+			for (int i = 0; i < MAX_EQS; i++)
+				if (eqs[i].cookie)
+					eq_progress(&eqs[i], 1);
+			continue;
+		}
+		eq_wait(next);
+	}
+	return NULL;
+}
+
+int
+mock_event_submit(const char *name, void *evp, int is_errno, int (*run)(void *arg, int go),
+		  void *arg)
+{
+	daos_event_t    *ev = evp;
+	struct eq       *q;
+	struct eq_call  *c;
+	struct eq_named *nm;
+	uint64_t         status, cookie;
+
+	eq_take();
+	cookie = ev_check(ev, name, &status);
+	if (status != EV_READY) {
+		pthread_mutex_unlock(&eq_lock);
+		run(arg, 0);
+		return -DER_NO_PERM;
+	}
+	q = eq_find(cookie);
+	if (!q) {
+		pthread_mutex_unlock(&eq_lock);
+		run(arg, 0);
+		return -DER_NONEXIST;
+	}
+	/* The thread that launched the event, and its tests so far. */
+	EVR(ev)[5] = (uint64_t)pthread_self();
+	EVR(ev)[6] = 0;
+	nm         = eq_named(name);
+	if (nm->unlaunched) {
+		/* Never launched: the error is on the event, nothing is queued. */
+		nm->unlaunched = 0;
+		ev->ev_error   = nm->unlaunched_rc;
+		pthread_mutex_unlock(&eq_lock);
+		run(arg, 0);
+		return 0;
+	}
+	c = calloc(1, sizeof(*c));
+	if (!c)
+		abort();
+	c->ev = ev;
+	snprintf(c->name, sizeof(c->name), "%s", name);
+	c->is_errno = is_errno;
+	c->run      = run;
+	c->arg      = arg;
+	c->seq      = ++eq_seq;
+	c->released = !eq_holding;
+	c->due      = mono_ns() + (uint64_t)eq_delay_ms * 1000000ull;
+	if (nm->fail) {
+		nm->fail    = 0;
+		c->fixed    = 1;
+		c->fixed_rc = nm->fail_rc;
+	}
+	ev->ev_error = 0;
+	EVR(ev)[0]   = EV_RUNNING;
+	EVR(ev)[4]   = (uint64_t)(uintptr_t)c;
+	if (eq_mode_now == EQ_INLINE && c->released) {
+		q->completing++;
+		eq_run(q, c);
+	} else {
+		l_push(&q->running, c);
+		if (eq_mode_now == EQ_THREAD && !eq_thread_started) {
+			pthread_t t;
+
+			if (pthread_create(&t, NULL, eq_thread_main, NULL) != 0)
+				abort();
+			pthread_detach(t);
+			eq_thread_started = 1;
+		}
+		pthread_cond_broadcast(&eq_cv);
+	}
+	pthread_mutex_unlock(&eq_lock);
+	return 0;
+}
+
+#define EQ_ENTER(name)                                                                             \
+	do {                                                                                       \
+		int _rc;                                                                           \
+		if (mock_enter(name, &_rc))                                                        \
+			return _rc;                                                                \
+	} while (0)
+
+int
+daos_eq_create(daos_handle_t *eqh)
+{
+	EQ_ENTER("daos_eq_create");
+	if (!eqh)
+		return -DER_INVAL;
+	if (!mock_daos_initialized())
+		return -DER_UNINIT;
+	eq_take();
+	for (int i = 0; i < MAX_EQS; i++) {
+		if (eqs[i].cookie || eqs[i].inside)
+			continue;
+		memset(&eqs[i], 0, sizeof(eqs[i]));
+		eqs[i].cookie = EQ_BASE + ++eq_next;
+		eqh->cookie   = eqs[i].cookie;
+		pthread_mutex_unlock(&eq_lock);
+		return 0;
+	}
+	pthread_mutex_unlock(&eq_lock);
+	return -DER_NOMEM;
+}
+
+int
+daos_eq_destroy(daos_handle_t eqh, int flags)
+{
+	struct eq *q;
+
+	EQ_ENTER("daos_eq_destroy");
+	eq_take();
+	if (flags != 0)
+		eq_forced_count++;
+	q = eq_find(eqh.cookie);
+	if (!q) {
+		pthread_mutex_unlock(&eq_lock);
+		return -DER_NONEXIST;
+	}
+	if (flags != 0 && (q->running.n || q->completing))
+		eq_broken("daos_eq_destroy", "the force flag while events run");
+	if (q->running.n || q->completing || q->completed.n) {
+		pthread_mutex_unlock(&eq_lock);
+		return -DER_BUSY;
+	}
+	if (q->inited)
+		eq_broken("daos_eq_destroy", "an event of the queue is initialised");
+	/* The handle is gone at once; a poll still inside returns
+	 * -DER_NONEXIST, and only then is the slot free again (as DAOS keeps
+	 * the queue until its last reference). */
+	q->cookie = 0;
+	pthread_cond_broadcast(&eq_cv);
+	pthread_mutex_unlock(&eq_lock);
+	return 0;
+}
+
+int
+daos_eq_poll(daos_handle_t eqh, int wait_running, int64_t timeout, unsigned int n,
+	     daos_event_t **events)
+{
+	struct eq *q;
+	uint64_t   until = 0;
+	int        k     = 0;
+
+	EQ_ENTER("daos_eq_poll");
+	if (n == 0 || !events)
+		return -DER_INVAL;
+	eq_take();
+	q = eq_find(eqh.cookie);
+	if (!q) {
+		pthread_mutex_unlock(&eq_lock);
+		return -DER_NONEXIST;
+	}
+	if (q->inside)
+		eq_broken("daos_eq_poll", "a second thread inside the poll of one queue");
+	q->inside      = 1;
+	q->waiting     = timeout > 0;
+	q->poller      = pthread_self();
+	q->polled      = 1;
+	q->last_poller = q->poller;
+	/* Held inside, as a waiting poll, until the hold is lifted or the
+	 * queue is destroyed. Counted once on the way in and once on the way
+	 * out, so a poll of another queue changes nothing. */
+	if (eq_park_on && timeout > 0 && q->cookie == eqh.cookie) {
+		eq_parked++;
+		while (eq_park_on && q->cookie == eqh.cookie)
+			pthread_cond_wait(&eq_cv, &eq_lock);
+		eq_parked--;
+	}
+	if (timeout > 0)
+		until = mono_ns() + (uint64_t)timeout * 1000ull;
+	for (;;) {
+		if (q->cookie != eqh.cookie) {
+			/* Destroyed while this poll waited: -DER_NONEXIST, as the
+			 * library returns for a queue that is finalising. */
+			q->inside  = 0;
+			q->waiting = 0;
+			pthread_mutex_unlock(&eq_lock);
+			return -DER_NONEXIST;
+		}
+		if (eq_mode_now != EQ_THREAD)
+			eq_progress(q, 0);
+		if (q->completed.n)
+			break;
+		if (wait_running && !q->running.n && !q->completing)
+			break;
+		if (timeout == 0 || (timeout > 0 && mono_ns() >= until))
+			break;
+		eq_wait(until);
+	}
+	while ((unsigned int)k < n && q->completed.head) {
+		struct eq_call *c = q->completed.head;
+
+		l_cut(&q->completed, c);
+		EVR(c->ev)[0] = EV_READY;
+		EVR(c->ev)[4] = 0;
+		events[k++]   = c->ev;
+		free(c);
+	}
+	q->inside  = 0;
+	q->waiting = 0;
+	pthread_mutex_unlock(&eq_lock);
+	return k;
+}
+
+int
+daos_eq_query(daos_handle_t eqh, unsigned int query, unsigned int n, daos_event_t **events)
+{
+	struct eq      *q;
+	struct eq_call *c;
+	unsigned int    k = 0;
+	int             count = 0;
+
+	EQ_ENTER("daos_eq_query");
+	eq_take();
+	q = eq_find(eqh.cookie);
+	if (!q) {
+		pthread_mutex_unlock(&eq_lock);
+		return -DER_NONEXIST;
+	}
+	if (query & EQR_COMPLETED) {
+		count += (int)q->completed.n;
+		for (c = q->completed.head; c && events && k < n; c = c->next)
+			events[k++] = c->ev;
+	}
+	if (query & EQR_WAITING) {
+		/* A call that is running at its completion is still waiting. */
+		count += (int)(q->running.n + q->completing);
+		for (c = q->running.head; c && events && k < n; c = c->next)
+			events[k++] = c->ev;
+	}
+	pthread_mutex_unlock(&eq_lock);
+	/* With an array, the number of events written to it, as DAOS does. */
+	return events && n > 0 ? (int)k : count;
+}
+
+int
+daos_event_init(daos_event_t *ev, daos_handle_t eqh, daos_event_t *parent)
+{
+	struct eq *q;
+
+	EQ_ENTER("daos_event_init");
+	if (!ev || parent)
+		return -DER_INVAL;
+	eq_take();
+	if (EVR(ev)[3] == EV_CANARY && EVR(ev)[2] == (uint64_t)(uintptr_t)ev &&
+	    (EVR(ev)[0] == EV_RUNNING || EVR(ev)[0] == EV_COMPLETED))
+		eq_broken("daos_event_init", "an event that runs or is completed and not reaped");
+	q = eq_find(eqh.cookie);
+	if (!q) {
+		pthread_mutex_unlock(&eq_lock);
+		return -DER_NONEXIST;
+	}
+	memset(ev, 0, sizeof(*ev));
+	EVR(ev)[0] = EV_READY;
+	EVR(ev)[1] = q->cookie;
+	EVR(ev)[2] = (uint64_t)(uintptr_t)ev;
+	EVR(ev)[3] = EV_CANARY;
+	EVR(ev)[5] = 0;
+	EVR(ev)[6] = 0;
+	q->inited++;
+	eq_live++;
+	pthread_mutex_unlock(&eq_lock);
+	return 0;
+}
+
+int
+daos_event_fini(daos_event_t *ev)
+{
+	struct eq *q;
+	uint64_t   status, cookie;
+
+	EQ_ENTER("daos_event_fini");
+	eq_take();
+	cookie = ev_check(ev, "daos_event_fini", &status);
+	q      = eq_find(cookie);
+	if (!q) {
+		pthread_mutex_unlock(&eq_lock);
+		return -DER_NONEXIST;
+	}
+	if (status == EV_RUNNING) {
+		pthread_mutex_unlock(&eq_lock);
+		return -DER_BUSY;
+	}
+	if (status == EV_COMPLETED) {
+		/* Completed and not reaped: the library takes it off its list. */
+		struct eq_call *c = (struct eq_call *)(uintptr_t)EVR(ev)[4];
+
+		eq_unreaped_count++;
+		l_cut(&q->completed, c);
+		free(c);
+	}
+	memset(EVR(ev), 0, 5 * sizeof(uint64_t));
+	q->inited--;
+	eq_live--;
+	pthread_mutex_unlock(&eq_lock);
+	return 0;
+}
+
+int
+daos_event_test(daos_event_t *ev, int64_t timeout, bool *flag)
+{
+	struct eq *q;
+	uint64_t   status, cookie;
+
+	(void)timeout;
+	eq_note_tester(ev);
+	EQ_ENTER("daos_event_test");
+	if (!flag)
+		return -DER_INVAL;
+	eq_take();
+	cookie = ev_check(ev, "daos_event_test", &status);
+	q      = eq_find(cookie);
+	if (!q) {
+		pthread_mutex_unlock(&eq_lock);
+		return -DER_NONEXIST;
+	}
+	if (q->inside && q->waiting && !pthread_equal(q->poller, pthread_self()))
+		eq_overlap_count++;
+	if (eq_mode_now != EQ_THREAD)
+		eq_progress(q, 0);
+	status = EVR(ev)[0];
+	if (status == EV_COMPLETED) {
+		struct eq_call *c = (struct eq_call *)(uintptr_t)EVR(ev)[4];
+
+		l_cut(&q->completed, c);
+		free(c);
+		EVR(ev)[0] = EV_READY;
+		EVR(ev)[4] = 0;
+		*flag      = true;
+	} else {
+		*flag = status == EV_READY;
+	}
+	pthread_mutex_unlock(&eq_lock);
+	return 0;
+}
+
+/* Controls of the queue cases. */
+
+void
+mock_eq_mode(int mode)
+{
+	eq_take();
+	eq_mode_now = mode;
+	pthread_cond_broadcast(&eq_cv);
+	pthread_mutex_unlock(&eq_lock);
+}
+
+void
+mock_eq_delay(unsigned ms)
+{
+	eq_take();
+	eq_delay_ms = ms;
+	pthread_mutex_unlock(&eq_lock);
+}
+
+/* Keep every later submit running until it is released (on != 0). */
+void
+mock_eq_hold(int on)
+{
+	eq_take();
+	eq_holding = on != 0;
+	pthread_mutex_unlock(&eq_lock);
+}
+
+/* Let `n` held calls go, oldest first (0: all); how many. */
+unsigned
+mock_eq_release(unsigned n)
+{
+	unsigned done = 0;
+
+	eq_take();
+	while (n == 0 || done < n) {
+		struct eq_call *oldest = NULL;
+
+		for (int i = 0; i < MAX_EQS; i++) {
+			if (!eqs[i].cookie)
+				continue;
+			for (struct eq_call *c = eqs[i].running.head; c; c = c->next)
+				if (!c->released && (!oldest || c->seq < oldest->seq))
+					oldest = c;
+		}
+		if (!oldest)
+			break;
+		oldest->released = 1;
+		done++;
+	}
+	pthread_cond_broadcast(&eq_cv);
+	pthread_mutex_unlock(&eq_lock);
+	return done;
+}
+
+/* The order of what is let go: 0 as submitted, 1 newest first, 2 shuffled
+ * from `seed`. */
+void
+mock_eq_order(int order, uint64_t seed)
+{
+	eq_take();
+	eq_order_now = order;
+	eq_rng       = seed | 1;
+	pthread_mutex_unlock(&eq_lock);
+}
+
+/* The next call of `name` with an event returns 0, stores `rc` in ev_error,
+ * leaves the event ready and queues nothing. */
+void
+mock_eq_unlaunched(const char *name, int rc)
+{
+	eq_take();
+	struct eq_named *nm = eq_named(name);
+	nm->unlaunched      = 1;
+	nm->unlaunched_rc   = rc;
+	pthread_mutex_unlock(&eq_lock);
+}
+
+/* The next call of `name` with an event is accepted and completes with `rc`
+ * without running. */
+void
+mock_eq_fail_completion(const char *name, int rc)
+{
+	eq_take();
+	struct eq_named *nm = eq_named(name);
+	nm->fail            = 1;
+	nm->fail_rc         = rc;
+	pthread_mutex_unlock(&eq_lock);
+}
+
+static long
+eq_read(const long *v)
+{
+	long r;
+
+	eq_take();
+	r = *v;
+	pthread_mutex_unlock(&eq_lock);
+	return r;
+}
+
+/* Queues that exist. */
+long
+mock_eq_open(void)
+{
+	long n = 0;
+
+	eq_take();
+	for (int i = 0; i < MAX_EQS; i++)
+		if (eqs[i].cookie)
+			n++;
+	pthread_mutex_unlock(&eq_lock);
+	return n;
+}
+
+/* The cookie of the i-th queue that exists, 0 when there is none. */
+uint64_t
+mock_eq_handle(int i)
+{
+	uint64_t cookie = 0;
+
+	eq_take();
+	for (int j = 0; j < MAX_EQS; j++) {
+		if (!eqs[j].cookie)
+			continue;
+		if (i-- == 0) {
+			cookie = eqs[j].cookie;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&eq_lock);
+	return cookie;
+}
+
+/* Events initialised and not finalised. */
+long
+mock_live_events(void)
+{
+	return eq_read(&eq_live);
+}
+
+/* Tests that began while another thread was inside a poll of the same
+ * queue with a timeout above zero. */
+unsigned long
+mock_eq_overlaps(void)
+{
+	unsigned long n;
+
+	eq_take();
+	n = eq_overlap_count;
+	pthread_mutex_unlock(&eq_lock);
+	return n;
+}
+
+/* With `on`, a poll with a timeout above zero stays inside the mock, as a
+ * waiting poll, until the hold is lifted; a test of another thread meanwhile
+ * meets it for sure. */
+void
+mock_eq_poll_park(int on)
+{
+	eq_take();
+	eq_park_on = on;
+	pthread_cond_broadcast(&eq_cv);
+	pthread_mutex_unlock(&eq_lock);
+}
+
+/* 1 while at least one poll is held inside by mock_eq_poll_park. */
+int
+mock_eq_poll_parked(void)
+{
+	int n;
+
+	eq_take();
+	n = eq_parked > 0;
+	pthread_mutex_unlock(&eq_lock);
+	return n;
+}
+
+/* Tests of an event by a thread other than the one that made the last poll
+ * of its queue, apart from the one test by the thread that launched it. */
+unsigned long
+mock_eq_foreign_tests(void)
+{
+	unsigned long n;
+
+	eq_take();
+	n = eq_foreign_tests;
+	pthread_mutex_unlock(&eq_lock);
+	return n;
+}
+
+/* daos_event_fini calls on an event that was completed and not reaped. */
+unsigned long
+mock_eq_fini_unreaped(void)
+{
+	unsigned long n;
+
+	eq_take();
+	n = eq_unreaped_count;
+	pthread_mutex_unlock(&eq_lock);
+	return n;
+}
+
+/* daos_eq_destroy calls with flags other than 0. */
+unsigned long
+mock_eq_forced_destroys(void)
+{
+	unsigned long n;
+
+	eq_take();
+	n = eq_forced_count;
+	pthread_mutex_unlock(&eq_lock);
+	return n;
+}
+
+uint64_t
+mock_eq_last_sum(void)
+{
+	uint64_t s;
+
+	eq_take();
+	s = eq_sum;
+	pthread_mutex_unlock(&eq_lock);
+	return s;
+}
+
+/* Completions made for calls of `name`. */
+unsigned long
+mock_eq_completions(const char *name)
+{
+	unsigned long n;
+
+	eq_take();
+	n = eq_named(name)->completions;
+	pthread_mutex_unlock(&eq_lock);
+	return n;
+}
+
+#endif /* NO_EQ */

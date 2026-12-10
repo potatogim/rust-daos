@@ -607,6 +607,8 @@ pub enum MockVariant {
     /// Has `dfs_connect_snap`, by which the crate recognises DAOS 2.8 (the
     /// other variants look like DAOS 2.6.4, `NoReinit` like an older one).
     ConnectSnap,
+    /// Lacks the seven event queue functions.
+    NoEq,
 }
 
 impl MockVariant {
@@ -619,6 +621,7 @@ impl MockVariant {
             MockVariant::NoKv => "nokv",
             MockVariant::FewerOptional => "feweropt",
             MockVariant::ConnectSnap => "snap",
+            MockVariant::NoEq => "noeq",
         }
     }
 }
@@ -636,6 +639,7 @@ pub fn build_mocks(root: &Path) -> bool {
         MockVariant::NoKv,
         MockVariant::FewerOptional,
         MockVariant::ConnectSnap,
+        MockVariant::NoEq,
     ] {
         let dir = root.join(v.dir_name());
         std::fs::create_dir_all(&dir).unwrap();
@@ -657,6 +661,9 @@ pub fn build_mocks(root: &Path) -> bool {
         }
         if matches!(v, MockVariant::NoKv) {
             daos.arg("-DNO_KV");
+        }
+        if matches!(v, MockVariant::NoEq) {
+            daos.arg("-DNO_EQ");
         }
         daos.arg("-o")
             .arg(dir.join("libdaos_mock.so.2"))
@@ -905,6 +912,17 @@ pub fn raw_punch_records(
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         )
+    }
+}
+
+/// See [`MockCtl::park_polls`].
+pub struct PollPark<'a>(&'a MockCtl);
+
+impl Drop for PollPark<'_> {
+    fn drop(&mut self) {
+        self.0.eq_poll_park(false);
+        self.0.eq_hold(false);
+        self.0.eq_release(0);
     }
 }
 
@@ -1223,6 +1241,169 @@ impl MockCtl {
     /// `daos_obj_query_key` of the mock, for [`raw_query`].
     pub fn query_fn(&self) -> RawQueryFn {
         self.sym("daos_obj_query_key")
+    }
+
+    /// How running events complete: 0 when a thread makes progress for
+    /// the queue, 1 inside the submitting call, 2 on a thread of the mock
+    /// after [`MockCtl::eq_delay`].
+    pub fn eq_mode(&self, mode: i32) {
+        let f: unsafe extern "C" fn(libc::c_int) = self.sym("mock_eq_mode");
+        // SAFETY: plain value.
+        unsafe { f(mode) }
+    }
+
+    /// The delay of a completion in thread mode.
+    pub fn eq_delay(&self, ms: u32) {
+        let f: unsafe extern "C" fn(libc::c_uint) = self.sym("mock_eq_delay");
+        // SAFETY: plain value.
+        unsafe { f(ms) }
+    }
+
+    /// Keep every later submit running until it is released.
+    pub fn eq_hold(&self, on: bool) {
+        let f: unsafe extern "C" fn(libc::c_int) = self.sym("mock_eq_hold");
+        // SAFETY: plain value.
+        unsafe { f(on as libc::c_int) }
+    }
+
+    /// Let `n` held operations go, oldest first (0: all); how many.
+    pub fn eq_release(&self, n: u32) -> u32 {
+        let f: unsafe extern "C" fn(libc::c_uint) -> libc::c_uint = self.sym("mock_eq_release");
+        // SAFETY: plain value.
+        unsafe { f(n) }
+    }
+
+    /// The order of what is let go: 0 as submitted, 1 newest first, 2
+    /// shuffled from `seed`.
+    pub fn eq_order(&self, order: i32, seed: u64) {
+        let f: unsafe extern "C" fn(libc::c_int, u64) = self.sym("mock_eq_order");
+        // SAFETY: plain values.
+        unsafe { f(order, seed) }
+    }
+
+    /// The next call of `op` with an event returns 0 and leaves `rc` on the
+    /// event, which stays ready.
+    pub fn eq_unlaunched(&self, op: &str, rc: i32) {
+        let f: unsafe extern "C" fn(*const libc::c_char, libc::c_int) =
+            self.sym("mock_eq_unlaunched");
+        let c = std::ffi::CString::new(op).unwrap();
+        // SAFETY: NUL-terminated name.
+        unsafe { f(c.as_ptr(), rc) }
+    }
+
+    /// The next call of `op` with an event completes with `rc` without
+    /// running.
+    pub fn eq_fail_completion(&self, op: &str, rc: i32) {
+        let f: unsafe extern "C" fn(*const libc::c_char, libc::c_int) =
+            self.sym("mock_eq_fail_completion");
+        let c = std::ffi::CString::new(op).unwrap();
+        // SAFETY: NUL-terminated name.
+        unsafe { f(c.as_ptr(), rc) }
+    }
+
+    /// Queues that exist.
+    pub fn eq_open(&self) -> i64 {
+        let f: unsafe extern "C" fn() -> libc::c_long = self.sym("mock_eq_open");
+        // SAFETY: no arguments.
+        unsafe { f() as i64 }
+    }
+
+    /// Running and completed events of the `i`-th queue that exists, read
+    /// with two calls of `daos_eq_query` of the mock.
+    pub fn eq_query(&self, i: i32) -> (i32, i32) {
+        let h: unsafe extern "C" fn(libc::c_int) -> u64 = self.sym("mock_eq_handle");
+        let q: unsafe extern "C" fn(
+            RawHandle,
+            libc::c_uint,
+            libc::c_uint,
+            *mut *mut libc::c_void,
+        ) -> libc::c_int = self.sym("daos_eq_query");
+        // SAFETY: plain value.
+        let cookie = unsafe { h(i) };
+        assert_ne!(cookie, 0, "no queue {i}");
+        // SAFETY: no array; the mock only counts.
+        let running = unsafe { q(RawHandle { cookie }, 2, 0, std::ptr::null_mut()) };
+        // SAFETY: as above.
+        let completed = unsafe { q(RawHandle { cookie }, 1, 0, std::ptr::null_mut()) };
+        (running, completed)
+    }
+
+    /// Events initialised and not finalised.
+    pub fn live_events(&self) -> i64 {
+        let f: unsafe extern "C" fn() -> libc::c_long = self.sym("mock_live_events");
+        // SAFETY: no arguments.
+        unsafe { f() as i64 }
+    }
+
+    /// Tests of an event that began while another thread was inside a poll
+    /// of the same queue with a timeout above zero.
+    pub fn eq_overlaps(&self) -> u64 {
+        let f: unsafe extern "C" fn() -> libc::c_ulong = self.sym("mock_eq_overlaps");
+        // SAFETY: no arguments.
+        unsafe { f() as u64 }
+    }
+
+    /// Hold every poll with a timeout above zero inside the mock, as a
+    /// waiting poll, until it is called with `false`.
+    pub fn eq_poll_park(&self, on: bool) {
+        let f: unsafe extern "C" fn(libc::c_int) = self.sym("mock_eq_poll_park");
+        // SAFETY: a plain integer argument.
+        unsafe { f(on as libc::c_int) }
+    }
+
+    /// Whether a poll is held inside the mock by `eq_poll_park`.
+    pub fn eq_poll_parked(&self) -> bool {
+        let f: unsafe extern "C" fn() -> libc::c_int = self.sym("mock_eq_poll_parked");
+        // SAFETY: no arguments.
+        unsafe { f() != 0 }
+    }
+
+    /// Hold the completions and park the polls until the returned guard is
+    /// dropped, also by a failed assertion or a panic; then both are lifted
+    /// and every held operation is let go, so no thread stays parked.
+    pub fn park_polls(&self) -> PollPark<'_> {
+        self.eq_hold(true);
+        self.eq_poll_park(true);
+        PollPark(self)
+    }
+
+    /// Tests of an event by a thread other than the one that made the last
+    /// poll of its queue, apart from the one test by the thread that
+    /// launched it; failed tests count too.
+    pub fn eq_foreign_tests(&self) -> u64 {
+        let f: unsafe extern "C" fn() -> libc::c_ulong = self.sym("mock_eq_foreign_tests");
+        // SAFETY: no arguments.
+        unsafe { f() as u64 }
+    }
+
+    /// `daos_event_fini` calls on an event that was completed and not reaped.
+    pub fn eq_fini_unreaped(&self) -> u64 {
+        let f: unsafe extern "C" fn() -> libc::c_ulong = self.sym("mock_eq_fini_unreaped");
+        // SAFETY: no arguments.
+        unsafe { f() as u64 }
+    }
+
+    /// `daos_eq_destroy` calls with flags other than 0.
+    pub fn eq_forced_destroys(&self) -> u64 {
+        let f: unsafe extern "C" fn() -> libc::c_ulong = self.sym("mock_eq_forced_destroys");
+        // SAFETY: no arguments.
+        unsafe { f() as u64 }
+    }
+
+    /// The byte sum of the last buffer a completion read.
+    pub fn eq_last_sum(&self) -> u64 {
+        let f: unsafe extern "C" fn() -> u64 = self.sym("mock_eq_last_sum");
+        // SAFETY: no arguments.
+        unsafe { f() }
+    }
+
+    /// Completions made for calls of `op`.
+    pub fn eq_completions(&self, op: &str) -> u64 {
+        let f: unsafe extern "C" fn(*const libc::c_char) -> libc::c_ulong =
+            self.sym("mock_eq_completions");
+        let c = std::ffi::CString::new(op).unwrap();
+        // SAFETY: NUL-terminated name.
+        unsafe { f(c.as_ptr()) as u64 }
     }
 
     /// Call the mock's daos_fini / daos_init directly (not through the crate).

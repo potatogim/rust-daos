@@ -7,7 +7,7 @@
 | `mem_daos` | feature `mock` | Pool, container, object, KV, array and transaction API over the in-memory backend |
 | `mem_eq` | features `mock` and `eq` | Asynchronous file reads and writes over the in-memory backend; no DAOS needed |
 | `process` | feature `mock` | Fork rules, each case in a subprocess |
-| `dlopen_mock` | a C compiler | The dlopen path against the C mock pair in `tests/mock`, including the init state, the MR cache request and the strict option |
+| `dlopen_mock` | a C compiler | The dlopen path against the C mock pair in `tests/mock`, including the init state, the MR cache request, the strict option and, with feature `eq`, event queues through the loaded library |
 | `real_daos` | `DAOS_POOL`, `DAOS_CONT` (POSIX) | DFS against a real DAOS system |
 | `real_daos_obj` | `DAOS_POOL` | libdaos layer against a real DAOS system; creates and destroys `rust-daos-test-*` containers |
 
@@ -139,6 +139,30 @@ skipped without it, or fails with `RUST_DAOS_REQUIRE_REAL=1`.
 received at the last successful `dfs_mount` for the default, balanced and
 read-only balanced requests, and for the default request on a container
 created balanced, which takes two `dfs_mount` calls.
+
+## Event queues through the C mock
+
+With feature `eq`, the `eq_` cases of `dlopen_mock` and
+`fork_child_refuses_queues` run the queue through the seven event queue
+functions of `libdaos_mock`. A call of `dfs_read` or `dfs_write` with an
+event is checked when it is made and runs when the event completes: the
+mock reads and writes the buffer, the scatter list and the event then, so
+memory that the crate freed too early is touched after its free. The mock
+completes a running event when a thread makes progress for its queue
+(inside `daos_eq_poll`, or inside `daos_event_test` of any of its events),
+inside the submitting call, or on a thread of its own after a delay; the
+cases use each. It aborts with a line on stderr where the library would
+assert or corrupt memory, for example a second thread inside one poll or a
+destroy while an event of the queue is initialised. It counts the tests
+of an event by a thread other than the one that made the last poll of its
+queue, apart from the one test by the thread that launched it; failed tests
+count too, so only the poller may repeat a test that failed. A waiting poll
+can be held inside the mock, so that a case makes a test beside it for sure
+whatever the scheduling, also when the threads run one at a time. `RUST_DAOS_EQ_OPS`
+sets the number of operations of the stress parts (2,000 by default, at least
+4; rounded down to a multiple of 4). The
+variant built with `-DNO_EQ` lacks the seven functions;
+`queue_functions_are_optional_at_load` loads it.
 
 ## Symbolic links
 

@@ -6,7 +6,8 @@
 //! missing symbol errors, init order (no fini ever), the connect and close
 //! sequence on crate-owned pool and container handles, errno and DER
 //! injection, error classes and scopes, the registry rules, fork refusal, the
-//! init state, and the thread sequence of the "runtime outlives mounts" rule.
+//! init state, the thread sequence of the "runtime outlives mounts" rule, and
+//! event queues through the loaded library (feature `eq`).
 //! Each case runs in its own subprocess.
 
 mod common;
@@ -689,7 +690,7 @@ fn plain_names_variant() {
 /// function with the library the loader found `daos_init` through.
 #[cfg(feature = "eq")]
 fn queue_functions_are_optional_at_load() {
-    init_mock(MockVariant::Full);
+    init_mock(MockVariant::NoEq);
     let dfs = Dfs::connect("pool", "cont").unwrap();
     dfs.write("/q", b"bytes").unwrap();
     assert_eq!(dfs.read("/q").unwrap(), b"bytes");
@@ -698,7 +699,7 @@ fn queue_functions_are_optional_at_load() {
             assert_eq!(name, "daos_eq_create");
             assert_eq!(
                 std::path::Path::new(&library),
-                mock_lib(MockVariant::Full).as_path()
+                mock_lib(MockVariant::NoEq).as_path()
             );
         }
         other => panic!("{other:?}"),
@@ -710,11 +711,7 @@ fn queue_functions_are_optional_at_load() {
 /// loads and serves every call that does not need them.
 fn optional_functions_are_resolved_one_by_one() {
     let r = init_mock(MockVariant::FewerOptional);
-    assert!(
-        r.library.missing_symbols == ["daos_eq_create"],
-        "{:?}",
-        r.library
-    );
+    assert!(r.library.missing_symbols.is_empty(), "{:?}", r.library);
     let dfs = Dfs::connect("pool", "cont").unwrap();
     dfs.write("/d/f", b"bytes").unwrap();
     assert_eq!(dfs.read("/d/f").unwrap(), b"bytes");
@@ -3027,6 +3024,693 @@ fn child_of_a_parent_that_only_loaded_the_library() {
     assert_eq!(code, 0);
 }
 
+/// Cases of event queues through the C mock: the queue functions of the
+/// loaded library, with real memory and completions made by other threads.
+#[cfg(feature = "eq")]
+mod queues {
+    use super::*;
+    use daos::eq::{Done, Eq, EqOptions, Op, Reaper, Waited};
+
+    pub(crate) const T5: Duration = Duration::from_secs(5);
+
+    /// Operations of the stress parts (`RUST_DAOS_EQ_OPS`, 2,000 by default),
+    /// rounded down to a multiple of 4, so that the cases that halve it into
+    /// writes and reads and those that deal it to 4 threads make exactly
+    /// this many.
+    pub(crate) fn ops() -> usize {
+        std::env::var("RUST_DAOS_EQ_OPS")
+            .ok()
+            .map(|v| {
+                let n: usize = v
+                    .parse()
+                    .unwrap_or_else(|_| panic!("RUST_DAOS_EQ_OPS is no number: {v:?}"));
+                assert!(n >= 4, "RUST_DAOS_EQ_OPS must be at least 4, not {n}");
+                n - n % 4
+            })
+            .unwrap_or(2000)
+    }
+
+    pub(crate) fn pattern(seed: u64, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u64).wrapping_mul(131).wrapping_add(seed * 7 + 1) as u8)
+            .collect()
+    }
+
+    pub(crate) fn setup() -> (MockCtl, Dfs) {
+        init_mock(MockVariant::Full);
+        let ctl = MockCtl::open(MockVariant::Full);
+        let dfs = Dfs::connect("pool", "cont").unwrap();
+        (ctl, dfs)
+    }
+
+    pub(crate) fn queue(reaper: Reaper) -> Eq {
+        Eq::new(&EqOptions::new().reaper(reaper)).unwrap()
+    }
+
+    /// The result and the buffer of an operation that must complete in `T5`.
+    pub(crate) fn done<T: std::fmt::Debug, B>(op: Op<T, B>) -> (Result<T, Error>, B) {
+        match op.wait(T5) {
+            Waited::Done(d) => {
+                let Done { result, buf, .. } = d;
+                (result, buf)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Wait at most `T5` for `cond`.
+    pub(crate) fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let end = Instant::now() + T5;
+        while !cond() {
+            assert!(Instant::now() < end, "{what}: not within {T5:?}");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    const MODES: [Reaper; 2] = [Reaper::Thread, Reaper::Caller];
+
+    pub(crate) fn eq_file_io_through_the_library() {
+        let (ctl, dfs) = setup();
+        for (m, reaper) in MODES.into_iter().enumerate() {
+            let creates = ctl.calls("daos_eq_create");
+            let destroys = ctl.calls("daos_eq_destroy");
+            let q = queue(reaper);
+            let file = dfs.create(&format!("/eqio{m}")).unwrap();
+            let mut off = 0u64;
+            for (i, size) in [1usize, 4096, (1 << 20) + 1].into_iter().enumerate() {
+                let data = pattern(i as u64 + 10 * m as u64, size);
+                let (r, back) = done(q.write_at(&file, data.clone(), off).unwrap());
+                r.unwrap();
+                assert_eq!(back, data);
+                let (r, back) = done(q.read_at(&file, vec![0u8; size], off).unwrap());
+                assert_eq!(r.unwrap(), size);
+                assert_eq!(back, data);
+                let mut twin = vec![0u8; size];
+                assert_eq!(file.read_at(&mut twin, off).unwrap(), size);
+                assert_eq!(twin, data);
+                // A read past the end gives the count the blocking call gives.
+                let (r, _) = done(q.read_at(&file, vec![0u8; size + 7], off).unwrap());
+                let mut twin = vec![0u8; size + 7];
+                assert_eq!(r.unwrap(), file.read_at(&mut twin, off).unwrap());
+                off += size as u64;
+            }
+            q.close(T5).unwrap();
+            assert_eq!(ctl.calls("daos_eq_create"), creates + 1);
+            assert_eq!(ctl.calls("daos_eq_destroy"), destroys + 1);
+        }
+        assert_eq!(ctl.eq_forced_destroys(), 0);
+        assert_eq!(ctl.eq_open(), 0);
+        assert_eq!(ctl.live_events(), 0);
+        assert_eq!(ctl.eq_fini_unreaped(), 0);
+        assert_eq!(ctl.calls("daos_event_init"), ctl.calls("daos_event_fini"));
+        dfs.close(T).unwrap();
+    }
+
+    pub(crate) fn eq_completion_modes() {
+        let (ctl, dfs) = setup();
+        let n = ops();
+        let size = 64usize;
+        // progress, inline, thread
+        for mode in 0..3 {
+            ctl.eq_mode(mode);
+            ctl.eq_delay(if mode == 2 { 5 } else { 0 });
+            for reaper in MODES {
+                for (order, seed) in [(0, 0u64), (1, 0), (2, 7 + mode as u64)] {
+                    ctl.eq_order(order, seed);
+                    let slice = if mode == 2 && reaper == Reaper::Thread {
+                        Duration::from_secs(10)
+                    } else {
+                        Duration::from_millis(1)
+                    };
+                    let q = Eq::new(
+                        &EqOptions::new()
+                            .reaper(reaper)
+                            .max_in_flight(256)
+                            .poll_slice(slice),
+                    )
+                    .unwrap();
+                    let path = format!("/modes-{mode}-{order}-{reaper:?}");
+                    let file = dfs.create(&path).unwrap();
+                    let inits = ctl.calls("daos_event_init");
+                    let finis = ctl.calls("daos_event_fini");
+                    let comps = ctl.eq_completions("dfs_write") + ctl.eq_completions("dfs_read");
+                    let t0 = Instant::now();
+                    // Writes first, then the reads of the same places; each
+                    // batch is held and let go at once, so the order applies
+                    // (inline mode is not held: it completes in the submit).
+                    let writes = n / 2;
+                    let mut i = 0;
+                    while i < n {
+                        // A batch holds writes or reads, never both: a
+                        // read may complete before a write of its batch.
+                        let end = if i < writes { writes } else { n };
+                        let batch = (end - i).min(128);
+                        if mode != 1 {
+                            ctl.eq_hold(true);
+                        }
+                        let mut w = Vec::new();
+                        let mut r = Vec::new();
+                        for k in i..i + batch {
+                            if k < writes {
+                                let op = q
+                                    .write_at(&file, pattern(k as u64, size), (k * size) as u64)
+                                    .unwrap();
+                                w.push(op);
+                            } else {
+                                let j = k - writes;
+                                let op = q
+                                    .read_at(&file, vec![0u8; size], (j * size) as u64)
+                                    .unwrap();
+                                r.push((j, op));
+                            }
+                        }
+                        if mode != 1 {
+                            ctl.eq_hold(false);
+                            ctl.eq_release(0);
+                        }
+                        for op in w {
+                            done(op).0.unwrap();
+                        }
+                        for (j, op) in r {
+                            let (res, buf) = done(op);
+                            assert_eq!(res.unwrap(), size);
+                            assert_eq!(buf, pattern(j as u64, size), "read {j}");
+                        }
+                        i += batch;
+                    }
+                    let took = t0.elapsed();
+                    let s = q.stats();
+                    println!(
+                        "mode {mode} order {order} {reaper:?}: {n} operations in {took:?}, claimed at submit {}",
+                        s.claimed_at_submit
+                    );
+                    assert_eq!(s.submitted, n as u64);
+                    assert_eq!(s.completed, n as u64);
+                    assert_eq!(s.failed, 0);
+                    assert_eq!(
+                        ctl.eq_completions("dfs_write") + ctl.eq_completions("dfs_read") - comps,
+                        n as u64
+                    );
+                    assert_eq!(ctl.calls("daos_event_init") - inits, n as u64);
+                    assert_eq!(ctl.calls("daos_event_fini") - finis, n as u64);
+                    if mode == 1 && reaper == Reaper::Caller {
+                        assert_eq!(s.claimed_at_submit, n as u64);
+                    }
+                    if mode == 2 && reaper == Reaper::Thread {
+                        // The blocking poll of the queue's thread was woken by
+                        // the completions; it did not wait out its slice.
+                        assert!(took < T5, "{took:?}");
+                    }
+                    q.close(T5).unwrap();
+                    file.close().unwrap();
+                }
+            }
+        }
+        ctl.eq_mode(0);
+        assert_eq!(ctl.eq_open(), 0);
+        assert_eq!(ctl.live_events(), 0);
+        assert_eq!(ctl.eq_fini_unreaped(), 0);
+        dfs.close(T).unwrap();
+    }
+
+    pub(crate) fn eq_progress_by_a_test_of_another_event() {
+        let (ctl, dfs) = setup();
+        let q = queue(Reaper::Caller);
+        let file = dfs.create("/another").unwrap();
+        ctl.eq_hold(true);
+        let a = q.write_at(&file, pattern(1, 16), 0).unwrap();
+        // A may complete at the next progress of its queue; nothing makes any.
+        assert_eq!(ctl.eq_release(1), 1);
+        assert_eq!(ctl.eq_query(0), (1, 0));
+        let finis = ctl.calls("daos_event_fini");
+        // B is held; its own test at submit makes the progress that
+        // completes A.
+        let b = q.write_at(&file, pattern(2, 16), 16).unwrap();
+        assert_eq!(ctl.eq_query(0), (1, 1));
+        assert!(!a.is_done(), "A was finalised before a poll");
+        assert_eq!(ctl.calls("daos_event_fini"), finis);
+        assert_eq!(q.poll(Duration::ZERO).unwrap(), 1);
+        assert!(a.is_done());
+        assert_eq!(ctl.calls("daos_event_fini"), finis + 1);
+        done(a).0.unwrap();
+        ctl.eq_hold(false);
+        ctl.eq_release(0);
+        done(b).0.unwrap();
+        assert_eq!(ctl.eq_query(0), (0, 0));
+        q.close(T5).unwrap();
+        assert_eq!(ctl.live_events(), 0);
+        dfs.close(T).unwrap();
+    }
+
+    pub(crate) fn eq_buffer_is_read_at_completion() {
+        let (ctl, dfs) = setup();
+        let q = queue(Reaper::Thread);
+        let file = dfs.create("/late").unwrap();
+        let data = pattern(3, 4096);
+        let sum: u64 = data.iter().map(|b| *b as u64).sum();
+        ctl.eq_hold(true);
+        drop(q.write_at(&file, data.clone(), 0).unwrap());
+        assert_eq!(q.abandoned(), 1);
+        ctl.eq_hold(false);
+        ctl.eq_release(0);
+        // The entry leaves the table before the abandoned count goes down.
+        until("the dropped write", || {
+            q.in_flight() == 0 && q.abandoned() == 0
+        });
+        assert_eq!(ctl.eq_last_sum(), sum);
+        let mut back = vec![0u8; 4096];
+        file.read_at(&mut back, 0).unwrap();
+        assert_eq!(back, data);
+        // A read whose `Op` is dropped: its buffer stays until it completed.
+        ctl.eq_hold(true);
+        drop(q.read_at(&file, vec![0u8; 4096], 0).unwrap());
+        assert_eq!(q.abandoned(), 1);
+        ctl.eq_hold(false);
+        ctl.eq_release(0);
+        until("the dropped read", || {
+            q.in_flight() == 0 && q.abandoned() == 0
+        });
+        q.close(T5).unwrap();
+        assert_eq!(ctl.live_events(), 0);
+        dfs.close(T).unwrap();
+    }
+
+    pub(crate) fn eq_unlaunched_event_is_claimed() {
+        let (ctl, dfs) = setup();
+        let q = queue(Reaper::Caller);
+        let file = dfs.create("/unlaunched").unwrap();
+        file.write_all_at(b"bytes", 0).unwrap();
+        ctl.eq_unlaunched("dfs_read", 5);
+        let polls = ctl.calls("daos_eq_poll");
+        let op = q.read_at(&file, vec![0u8; 5], 0).unwrap();
+        assert_eq!(ctl.eq_query(0), (0, 0));
+        match done(op).0 {
+            Err(Error::Dfs { op, errno, .. }) => {
+                assert_eq!(op, "dfs_read");
+                assert_eq!(errno, 5);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(ctl.eq_query(0), (0, 0));
+        assert_eq!(ctl.calls("daos_eq_poll"), polls);
+        assert_eq!(q.stats().claimed_at_submit, 1);
+        assert_eq!(ctl.live_events(), 0);
+        q.close(T5).unwrap();
+        dfs.close(T).unwrap();
+    }
+
+    pub(crate) fn eq_table_and_library_agree() {
+        let (ctl, dfs) = setup();
+        // Completions on the mock's thread, so nothing polls the queue
+        // unless the case does.
+        ctl.eq_mode(2);
+        let q = queue(Reaper::Caller);
+        let file = dfs.create("/agree").unwrap();
+        ctl.eq_hold(true);
+        let mut ops: Vec<_> = (0..5)
+            .map(|i| q.write_at(&file, pattern(i, 8), i * 8).unwrap())
+            .collect();
+        assert_eq!(ctl.eq_query(0), (5, 0));
+        assert_eq!(q.in_flight(), 5);
+        assert_eq!(ctl.eq_release(2), 2);
+        until("two completions", || ctl.eq_query(0) == (3, 2));
+        assert_eq!(q.in_flight(), 5);
+        assert_eq!(q.poll(T5).unwrap(), 2);
+        assert_eq!(ctl.eq_query(0), (3, 0));
+        assert_eq!(q.in_flight(), 3);
+        ctl.eq_hold(false);
+        ctl.eq_release(0);
+        while q.in_flight() > 0 {
+            q.poll(T5).unwrap();
+        }
+        assert_eq!(ctl.eq_query(0), (0, 0));
+        for op in ops.drain(..) {
+            done(op).0.unwrap();
+        }
+        q.close(T5).unwrap();
+        ctl.eq_mode(0);
+        dfs.close(T).unwrap();
+    }
+
+    pub(crate) fn eq_close_and_destroy_rules() {
+        let (ctl, dfs) = setup();
+        let file = dfs.create("/rules").unwrap();
+        let q = queue(Reaper::Thread);
+        let destroys = ctl.calls("daos_eq_destroy");
+        ctl.eq_hold(true);
+        let a = q.write_at(&file, pattern(1, 8), 0).unwrap();
+        match q.close(Duration::ZERO) {
+            Err(Error::Busy {
+                async_in_flight, ..
+            }) => assert_eq!(async_in_flight, 1),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(ctl.calls("daos_eq_destroy"), destroys);
+        // The queue takes submits again.
+        let b = q.write_at(&file, pattern(2, 8), 8).unwrap();
+        ctl.eq_hold(false);
+        ctl.eq_release(0);
+        q.close(T5).unwrap();
+        assert_eq!(ctl.calls("daos_eq_destroy"), destroys + 1);
+        done(a).0.unwrap();
+        done(b).0.unwrap();
+        // The last handle dropped while an operation is held: the destroy
+        // waits for the completion.
+        let q = queue(Reaper::Thread);
+        ctl.eq_hold(true);
+        let c = q.write_at(&file, pattern(3, 8), 16).unwrap();
+        drop(q);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(ctl.calls("daos_eq_destroy"), destroys + 1);
+        ctl.eq_hold(false);
+        ctl.eq_release(0);
+        done(c).0.unwrap();
+        until("the destroy of the dropped queue", || {
+            ctl.calls("daos_eq_destroy") == destroys + 2
+        });
+        until("no queue", || ctl.eq_open() == 0);
+        // The same in caller mode, where no thread of the queue holds it:
+        // the `Op` reaps, and only then is the queue destroyed.
+        let q = queue(Reaper::Caller);
+        ctl.eq_hold(true);
+        let c = q.write_at(&file, pattern(4, 8), 24).unwrap();
+        drop(q);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(ctl.calls("daos_eq_destroy"), destroys + 2);
+        ctl.eq_hold(false);
+        ctl.eq_release(0);
+        done(c).0.unwrap();
+        until("the destroy of the dropped queue", || {
+            ctl.calls("daos_eq_destroy") == destroys + 3
+        });
+        until("no queue", || ctl.eq_open() == 0);
+        assert_eq!(ctl.eq_forced_destroys(), 0);
+        assert_eq!(ctl.live_events(), 0);
+        dfs.close(T).unwrap();
+    }
+
+    pub(crate) fn eq_submit_beside_a_blocking_poll_on_the_mock() {
+        let (ctl, dfs) = setup();
+        ctl.eq_mode(2);
+        ctl.eq_delay(1);
+        let q = Eq::new(
+            &EqOptions::new()
+                .reaper(Reaper::Thread)
+                .poll_slice(Duration::from_millis(50)),
+        )
+        .unwrap();
+        let file = std::sync::Arc::new(dfs.create("/beside").unwrap());
+        // One test that meets the poll for sure, whatever the scheduling: a
+        // held write keeps the queue's thread polling, that poll is held
+        // inside the mock as a waiting one, and then a second write on the
+        // same queue is submitted (a write on a caller-mode queue comes in
+        // between). The count is read after the first write returned (its
+        // own test may already have met the poll), so the one test measured
+        // is that of the second write.
+        let other = queue(Reaper::Caller);
+        let (first, second, third) = {
+            let _park = ctl.park_polls();
+            let first = q.write_at(&file, pattern(0, 64), 0).unwrap();
+            until("a poll held in the mock", || ctl.eq_poll_parked());
+            // A poll with timeout zero of another queue leaves the park as
+            // it is.
+            let third = other.write_at(&file, pattern(2, 64), 128).unwrap();
+            let polls = ctl.calls("daos_eq_poll");
+            other.poll(Duration::ZERO).unwrap();
+            assert!(ctl.calls("daos_eq_poll") > polls);
+            assert!(
+                ctl.eq_poll_parked(),
+                "the park ended by a poll of another queue"
+            );
+            let m0 = ctl.eq_overlaps();
+            let second = q.write_at(&file, pattern(1, 64), 64).unwrap();
+            assert_eq!(ctl.eq_overlaps(), m0 + 1, "the test beside the parked poll");
+            (first, second, third)
+        };
+        done(first).0.unwrap();
+        done(second).0.unwrap();
+        done(third).0.unwrap();
+        other.close(T5).unwrap();
+        let mut back = vec![0u8; 128];
+        assert_eq!(file.read_at(&mut back, 0).unwrap(), 128);
+        assert_eq!(back[..64], pattern(0, 64)[..]);
+        assert_eq!(back[64..], pattern(1, 64)[..]);
+        let n = ops();
+        let threads = 4;
+        let each = n / threads;
+        assert!(each > 0);
+        let mut hs = Vec::new();
+        for t in 0..threads {
+            let q = q.clone();
+            let file = std::sync::Arc::clone(&file);
+            hs.push(thread::spawn(move || {
+                let mut ring = std::collections::VecDeque::new();
+                for k in 0..each {
+                    let i = (t * each + k) as u64;
+                    ring.push_back(q.write_at(&file, pattern(i, 64), i * 64).unwrap());
+                    if ring.len() >= 16 {
+                        done(ring.pop_front().unwrap()).0.unwrap();
+                    }
+                }
+                for op in ring {
+                    done(op).0.unwrap();
+                }
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let s = q.stats();
+        let overlaps = ctl.eq_overlaps();
+        println!(
+            "submitted {}, claimed at submit {}, tests beside a poll on the mock {overlaps}",
+            s.submitted, s.claimed_at_submit
+        );
+        assert_eq!(s.completed, (each * threads + 2) as u64);
+        assert!(overlaps > 0, "no test ran beside a blocking poll");
+        q.close(T5).unwrap();
+        ctl.eq_mode(0);
+        dfs.close(T).unwrap();
+    }
+
+    pub(crate) fn eq_failed_test_and_failed_poll() {
+        let (ctl, dfs) = setup();
+        let file = dfs.create("/failed").unwrap();
+        // A failed test at submit: the poll owner finds the completion.
+        let q = queue(Reaper::Thread);
+        ctl.set_fail("daos_event_test", -1003, 0, 1);
+        done(q.write_at(&file, pattern(1, 8), 0).unwrap())
+            .0
+            .unwrap();
+        assert_eq!(q.stats().event_test_errors, 1);
+        q.close(T5).unwrap();
+        // A failed poll in caller mode: the wait goes on and completes.
+        let q = queue(Reaper::Caller);
+        ctl.eq_hold(true);
+        let op = q.write_at(&file, pattern(2, 8), 8).unwrap();
+        ctl.eq_hold(false);
+        ctl.eq_release(0);
+        ctl.set_fail("daos_eq_poll", -1003, 0, 1);
+        done(op).0.unwrap();
+        let s = q.stats();
+        assert_eq!(s.poll_errors, 1);
+        assert_eq!(s.event_test_errors, 0);
+        q.close(T5).unwrap();
+        // A failed test at submit of an event that was never launched: no
+        // poll returns it, so only the repeated test finds it.
+        let q = queue(Reaper::Caller);
+        ctl.eq_unlaunched("dfs_write", 5);
+        ctl.set_fail("daos_event_test", -1003, 0, 1);
+        match done(q.write_at(&file, pattern(3, 8), 16).unwrap()).0 {
+            Err(Error::Dfs { op, errno, .. }) => {
+                assert_eq!(op, "dfs_write");
+                assert_eq!(errno, 5);
+            }
+            other => panic!("{other:?}"),
+        }
+        let s = q.stats();
+        assert_eq!(s.event_test_errors, 1);
+        assert_eq!(s.claimed_at_submit, 0);
+        q.close(T5).unwrap();
+        assert_eq!(ctl.live_events(), 0);
+        dfs.close(T).unwrap();
+    }
+
+    /// 4 threads submit writes while tests at submit fail: only the thread
+    /// that owns the poll repeats a failed test, never another submitter.
+    pub(crate) fn eq_only_the_poller_repeats_a_failed_test() {
+        let (ctl, dfs) = setup();
+        ctl.eq_mode(2);
+        ctl.eq_delay(1);
+        let failures = 32;
+        ctl.set_fail("daos_event_test", -1003, 0, failures);
+        let q = queue(Reaper::Thread);
+        let file = std::sync::Arc::new(dfs.create("/repeat").unwrap());
+        let threads = 4;
+        let each = 32;
+        let mut hs = Vec::new();
+        for t in 0..threads {
+            let q = q.clone();
+            let file = std::sync::Arc::clone(&file);
+            hs.push(thread::spawn(move || {
+                let ops: Vec<_> = (0..each)
+                    .map(|k| {
+                        let i = (t * each + k) as u64;
+                        q.write_at(&file, pattern(i, 8), i * 8).unwrap()
+                    })
+                    .collect();
+                for op in ops {
+                    done(op).0.unwrap();
+                }
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let s = q.stats();
+        assert_eq!(s.completed, (threads * each) as u64);
+        assert_eq!(s.event_test_errors, u64::from(failures));
+        assert_eq!(ctl.eq_foreign_tests(), 0);
+        q.close(T5).unwrap();
+        ctl.eq_mode(0);
+        assert_eq!(ctl.live_events(), 0);
+        dfs.close(T).unwrap();
+    }
+
+    pub(crate) fn eq_stuck_event_keeps_its_queue_through_the_library() {
+        let (ctl, dfs) = setup();
+        let file = dfs.create("/stuck").unwrap();
+        let q = queue(Reaper::Caller);
+        let destroys = ctl.calls("daos_eq_destroy");
+        ctl.set_fail("daos_event_fini", -1012, 0, 1);
+        match q.write_at(&file, pattern(1, 8), 0).unwrap().wait(T5) {
+            Waited::Lost(Error::Daos { op, .. }) => assert_eq!(op, "daos_event_fini"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(q.stats().stuck, 1);
+        assert!(matches!(q.close(Duration::ZERO), Err(Error::Busy { .. })));
+        assert_eq!(ctl.calls("daos_eq_destroy"), destroys);
+        assert_eq!(ctl.live_events(), 1);
+    }
+
+    pub(crate) fn eq_never_launched_with_a_failed_fini() {
+        let (ctl, dfs) = setup();
+        let file = dfs.create("/never").unwrap();
+        let destroys = ctl.calls("daos_eq_destroy");
+        // Only the call fails: the submit gives the buffer back.
+        let q = queue(Reaper::Caller);
+        ctl.set_fail("dfs_write", 5, 0, 1);
+        match q.write_at(&file, pattern(1, 8), 0) {
+            Err(r) => {
+                assert_eq!(r.buf, pattern(1, 8));
+                assert!(
+                    matches!(r.error, Error::Dfs { errno: 5, .. }),
+                    "{:?}",
+                    r.error
+                );
+            }
+            Ok(op) => panic!("{op:?}"),
+        }
+        assert_eq!(ctl.live_events(), 0);
+        q.close(T5).unwrap();
+        // The call and the fini fail: the event keeps the block, and the
+        // operation is accepted and lost.
+        let q = queue(Reaper::Caller);
+        ctl.set_fail("dfs_write", 5, 0, 1);
+        ctl.set_fail("daos_event_fini", -1012, 0, 1);
+        let op = q.write_at(&file, pattern(2, 8), 0).unwrap();
+        match op.wait(T5) {
+            Waited::Lost(Error::Daos { op, .. }) => assert_eq!(op, "daos_event_fini"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(q.stats().stuck, 1);
+        assert_eq!(ctl.live_events(), 1);
+        assert!(matches!(q.close(Duration::ZERO), Err(Error::Busy { .. })));
+        assert_eq!(ctl.calls("daos_eq_destroy"), destroys + 1);
+    }
+
+    pub(crate) fn eq_shutdown_through_the_library() {
+        let (ctl, dfs) = setup();
+        let file = dfs.create("/down").unwrap();
+        let q = queue(Reaper::Thread);
+        done(q.write_at(&file, pattern(1, 8), 0).unwrap())
+            .0
+            .unwrap();
+        let report = daos::shutdown(T5);
+        assert_eq!(report.remaining.queues, 1, "{report:?}");
+        match q.write_at(&file, vec![0u8; 8], 0) {
+            Err(r) => assert!(matches!(r.error, Error::ShuttingDown), "{:?}", r.error),
+            Ok(op) => panic!("{op:?}"),
+        }
+        assert!(matches!(
+            Eq::new(&EqOptions::new()),
+            Err(Error::ShuttingDown)
+        ));
+        q.close(T5).unwrap();
+        assert_eq!(ctl.eq_open(), 0);
+        drop(file);
+        drop(dfs);
+    }
+
+    pub(crate) fn fork_child_refuses_queues() {
+        let (ctl, dfs) = setup();
+        let file = dfs.create("/forked").unwrap();
+        let q = queue(Reaper::Caller);
+        ctl.eq_hold(true);
+        let op = q.write_at(&file, pattern(1, 8), 0).unwrap();
+        let names = [
+            "daos_eq_create",
+            "daos_eq_destroy",
+            "daos_eq_poll",
+            "daos_eq_query",
+            "daos_event_init",
+            "daos_event_fini",
+            "daos_event_test",
+            "dfs_write",
+            "dfs_release",
+        ];
+        let at_fork: Vec<u64> = names.iter().map(|n| ctl.calls(n)).collect();
+        let events = ctl.live_events();
+        // The child takes these out and drops them; the parent keeps its own.
+        let mut slots = Some((op, q.clone(), dfs.open("/forked").unwrap()));
+        let code = fork_and_wait(|| {
+            let (op, q2, f2) = slots.take().unwrap();
+            let mut ok = true;
+            match q2.write_at(&f2, pattern(2, 8), 8) {
+                Err(r) => {
+                    ok &= matches!(r.error, Error::Forked { .. });
+                    ok &= r.buf == pattern(2, 8);
+                }
+                Ok(_) => ok = false,
+            }
+            ok &= matches!(q2.poll(Duration::ZERO), Err(Error::Forked { .. }));
+            ok &= matches!(q2.close(Duration::ZERO), Err(Error::Forked { .. }));
+            drop(op);
+            drop(q2);
+            drop(f2);
+            let after: Vec<u64> = names.iter().map(|n| ctl.calls(n)).collect();
+            ok &= after == at_fork;
+            ok &= ctl.live_events() == events;
+            if ok {
+                0
+            } else {
+                1
+            }
+        });
+        assert_eq!(code, 0, "child checks failed");
+        let (op, q2, f2) = slots.take().unwrap();
+        ctl.eq_hold(false);
+        ctl.eq_release(0);
+        done(op).0.unwrap();
+        drop(q2);
+        f2.close().unwrap();
+        q.close(T5).unwrap();
+        assert_eq!(ctl.live_events(), 0);
+        file.close().unwrap();
+        dfs.close(T).unwrap();
+    }
+}
+
 fn main() {
     let cases = [
         case("close_all_then_connect_again", close_all_then_connect_again),
@@ -3305,10 +3989,65 @@ fn main() {
     ];
     let mut cases = Vec::from(cases);
     #[cfg(feature = "eq")]
-    cases.push(case(
-        "queue_functions_are_optional_at_load",
-        queue_functions_are_optional_at_load,
-    ));
+    cases.extend([
+        case(
+            "queue_functions_are_optional_at_load",
+            queue_functions_are_optional_at_load,
+        ),
+        case(
+            "eq_file_io_through_the_library",
+            queues::eq_file_io_through_the_library,
+        ),
+        case("eq_completion_modes", queues::eq_completion_modes),
+        case(
+            "eq_progress_by_a_test_of_another_event",
+            queues::eq_progress_by_a_test_of_another_event,
+        ),
+        case(
+            "eq_buffer_is_read_at_completion",
+            queues::eq_buffer_is_read_at_completion,
+        ),
+        case(
+            "eq_unlaunched_event_is_claimed",
+            queues::eq_unlaunched_event_is_claimed,
+        ),
+        case(
+            "eq_table_and_library_agree",
+            queues::eq_table_and_library_agree,
+        ),
+        case(
+            "eq_close_and_destroy_rules",
+            queues::eq_close_and_destroy_rules,
+        ),
+        case(
+            "eq_submit_beside_a_blocking_poll_on_the_mock",
+            queues::eq_submit_beside_a_blocking_poll_on_the_mock,
+        ),
+        case(
+            "eq_failed_test_and_failed_poll",
+            queues::eq_failed_test_and_failed_poll,
+        ),
+        case(
+            "eq_only_the_poller_repeats_a_failed_test",
+            queues::eq_only_the_poller_repeats_a_failed_test,
+        ),
+        case(
+            "eq_stuck_event_keeps_its_queue_through_the_library",
+            queues::eq_stuck_event_keeps_its_queue_through_the_library,
+        ),
+        case(
+            "eq_never_launched_with_a_failed_fini",
+            queues::eq_never_launched_with_a_failed_fini,
+        ),
+        case(
+            "eq_shutdown_through_the_library",
+            queues::eq_shutdown_through_the_library,
+        ),
+        case(
+            "fork_child_refuses_queues",
+            queues::fork_child_refuses_queues,
+        ),
+    ]);
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
