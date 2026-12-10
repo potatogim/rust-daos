@@ -444,6 +444,50 @@ What to know:
   process. Other processes keep theirs until they notice (see "Directory
   handle cache"). Handles a caller holds follow their object.
 
+#### Publishing a file with rename
+
+To publish a file under its final name in one step, write it under a
+staging name in the same container, close it, and move it over the final
+name on a mount that runs with DTX. Lookups of the final name then see the
+old file or the new one.
+
+```rust,no_run
+use daos::{ConnectOptions, Consistency, Dfs, EffectiveConsistency, Error, OpenOptions};
+
+fn publish(staging: &str, data: &[u8]) -> daos::Result<()> {
+    let options = ConnectOptions::new("tank", "data").consistency(Consistency::Balanced);
+    let dfs = Dfs::connect_with(&options)?;
+    // The request alone is not enough: DFS_USE_DTX=0 overrides it on a
+    // container created relaxed.
+    if dfs.effective_consistency() != EffectiveConsistency::Dtx {
+        return Err(Error::InvalidArgument("this mount does not run with DTX"));
+    }
+    dfs.create_dir_all("/checkpoints")?;
+    let file = dfs.open_with(staging, OpenOptions::new().write(true).create_new(true))?;
+    file.write_all_at(data, 0)?;
+    file.close()?;
+    dfs.rename(staging, "/checkpoints/latest")
+}
+```
+
+Use a staging name that no other writer uses, for example
+`/checkpoints/.worker-17-step-42.tmp`. Three things to know:
+
+- A reader that opened the final name before the move keeps the old
+  object, which the move empties: its later `read_at` calls return no data
+  and no error, and `read_exact_at` returns `Error::ShortRead`. A reader
+  that needs the old content has to finish before the move. A reader that
+  can take the new content instead drops what it has read, opens the name
+  again and reads from the start.
+- On DAOS 2.8.1, when the move replaced an existing final name, that name
+  can afterwards be removed or moved only through a mount with DTX. A mount
+  without it, such as a default dfuse mount, gets `ENOENT` for the removal
+  while the entry exists. A first publish, which only enters the name, is
+  not affected.
+- Nothing may remove or replace the destination directory, or swap the
+  staging name for a directory or a symbolic link, while the move runs
+  (see the list above).
+
 ### Consistency
 
 libdfs changes several objects for one namespace change. In its balanced
