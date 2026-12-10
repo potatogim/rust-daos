@@ -39,6 +39,10 @@ fn addr(lib: &Library, name: &str) -> *mut c_void {
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Every library this process opened. They are never closed; the list
+/// keeps them reachable for as long as the process runs.
+static OPENED: std::sync::Mutex<Vec<&'static Library>> = std::sync::Mutex::new(Vec::new());
+
 fn open_lib(name: &str) -> std::result::Result<&'static Library, String> {
     // SAFETY: loading libdfs runs its ELF constructors and those of its
     // dependencies (libdaos, libgurt, libcart). They only set up library
@@ -46,7 +50,9 @@ fn open_lib(name: &str) -> std::result::Result<&'static Library, String> {
     let lib =
         unsafe { Library::open(Some(name), RTLD_NOW | RTLD_LOCAL) }.map_err(|e| e.to_string())?;
     // Never unloaded (see LibDfs).
-    Ok(Box::leak(Box::new(lib)))
+    let lib: &'static Library = Box::leak(Box::new(lib));
+    OPENED.lock().unwrap_or_else(|e| e.into_inner()).push(lib);
+    Ok(lib)
 }
 
 impl LibDfs {
