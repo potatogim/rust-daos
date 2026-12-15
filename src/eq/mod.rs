@@ -29,6 +29,7 @@ mod options;
 mod queue;
 mod reap;
 mod stats;
+mod submit;
 mod timer;
 
 pub use buf::{IoBuf, IoBufMut};

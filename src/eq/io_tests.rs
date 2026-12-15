@@ -1597,3 +1597,77 @@ fn tests_without_a_blocking_poll_are_not_counted() {
     held.store(false, Ordering::SeqCst);
     assert_eq!(s.eq.stats().tests_beside_poll, 0);
 }
+
+#[test]
+fn kind_is_not_borrowed_again_while_the_library_has_it() {
+    use super::block::Block;
+    use super::file::FileRead;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    fn message(r: std::thread::Result<()>) -> String {
+        let p = r.expect_err("a reference to the kind of a block in flight was given out");
+        p.downcast_ref::<&str>()
+            .map(|m| m.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_default()
+    }
+
+    for mode in MODES {
+        // Completions held: a read in flight, its block taken from the table.
+        let s = setup(&EqOptions::new().reaper(mode), 64);
+        let hold = s.m.hold_completions();
+        let r = accepted(s.eq.read_at(&s.f, vec![0u8; 16], 0));
+        let b = {
+            let g = s.eq.inner().lock();
+            assert_eq!(g.table.len(), 1);
+            g.table.values().next().unwrap().block.clone()
+        };
+        let kind = message(catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: the check of the mark comes first and panics here,
+            // before any reference to the kind is made.
+            let _ = unsafe { Block::<FileRead<Vec<u8>>>::kind(&b) };
+        })));
+        assert_eq!(kind, "the kind is with the library");
+        let parts = message(catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: as above.
+            let _ = unsafe { Block::<FileRead<Vec<u8>>>::parts(&b) };
+        })));
+        assert_eq!(parts, "the kind is with the library");
+        drop(b);
+        let w = accepted(s.eq.write_at(&s.f, vec![5u8; 8], 64));
+        hold.release_all();
+        drop(hold);
+        let d = done(r.wait(T5));
+        assert_eq!(d.result.unwrap(), 16);
+        assert_eq!(d.buf, pattern(64, 7)[..16].to_vec());
+        done(w.wait(T5)).result.unwrap();
+
+        // Completions held and released from another thread.
+        let hold = s.m.hold_completions();
+        let r = accepted(s.eq.read_at(&s.f, vec![0u8; 8], 64));
+        let w = accepted(s.eq.write_at(&s.f, vec![6u8; 8], 0));
+        std::thread::spawn(move || {
+            hold.release_all();
+            drop(hold);
+        })
+        .join()
+        .unwrap();
+        let d = done(r.wait(T5));
+        assert_eq!(d.result.unwrap(), 8);
+        assert_eq!(d.buf, vec![5u8; 8]);
+        done(w.wait(T5)).result.unwrap();
+
+        // Completed inside the native call and published before submit returns.
+        s.m.complete_inline(true);
+        let r = accepted(s.eq.read_at(&s.f, vec![0u8; 8], 0));
+        assert!(r.is_done());
+        let w = accepted(s.eq.write_at(&s.f, vec![7u8; 8], 8));
+        assert!(w.is_done());
+        let d = done(r.wait(ZERO));
+        assert_eq!(d.result.unwrap(), 8);
+        assert_eq!(d.buf, vec![6u8; 8]);
+        done(w.wait(ZERO)).result.unwrap();
+        assert_eq!(s.eq.stats().failed, 0);
+        assert_eq!(s.eq.in_flight(), 0);
+    }
+}

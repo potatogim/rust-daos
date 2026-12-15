@@ -35,6 +35,11 @@ pub(crate) const NATIVE_DONE: u8 = 2;
 pub(crate) const FINALIZED: u8 = 4;
 /// The result is published (set under the wait mutex).
 pub(crate) const PUBLISHED: u8 = 8;
+/// The submit gave the kind to the library and the finaliser has not taken
+/// it back. Test builds only: a reference to the kind made in that span
+/// panics.
+#[cfg(all(test, feature = "mock"))]
+const LENT: u8 = 16;
 
 /// What a waiting side of an operation shares with its finaliser.
 #[derive(Default)]
@@ -90,6 +95,20 @@ impl Header {
 
     pub(crate) fn has(&self, bit: u8) -> bool {
         self.state.load(Ordering::SeqCst) & bit != 0
+    }
+
+    /// The kind goes to the library: called by the submit right before the
+    /// native call. Marks the block in test builds only.
+    pub(crate) fn lend(&self) {
+        #[cfg(all(test, feature = "mock"))]
+        self.set(LENT);
+    }
+
+    /// The kind is back with the crate: the finaliser, or the submit that
+    /// takes the block back after a call that was never launched.
+    pub(crate) fn unlend(&self) {
+        #[cfg(all(test, feature = "mock"))]
+        self.state.fetch_and(!LENT, Ordering::SeqCst);
     }
 
     /// Take the uses that keep the file open.
@@ -196,6 +215,7 @@ impl<K: Kind> Block<K> {
         // SAFETY: the finaliser alone reads the event and the kind, after
         // the library is done with both.
         unsafe {
+            (*b).header.unlend();
             let ev_error = (*(*b).header.ev.get()).ev_error;
             let r = (*(*b).kind.get()).finish(ev_error, (*b).header.len);
             let ok = r.is_ok();
@@ -232,6 +252,7 @@ impl<K: Kind> Block<K> {
     /// `r` is a reference to a block of this kind that nobody else uses.
     #[allow(clippy::mut_from_ref)]
     pub(crate) unsafe fn kind(r: &BlockRef) -> &mut K {
+        not_lent(r);
         let b = r.0.cast::<Block<K>>().as_ptr();
         // SAFETY: as the caller promises.
         unsafe { &mut *(*b).kind.get() }
@@ -244,9 +265,19 @@ impl<K: Kind> Block<K> {
     /// As for [`Block::kind`].
     #[allow(clippy::mut_from_ref)]
     pub(crate) unsafe fn parts(r: &BlockRef) -> (&mut K, &mut Option<K::Buf>) {
+        not_lent(r);
         let b = r.0.cast::<Block<K>>().as_ptr();
         // SAFETY: as the caller promises.
         unsafe { (&mut *(*b).kind.get(), &mut *(*b).out.buf.get()) }
+    }
+}
+
+/// In test builds: panics when the kind of the block is with the library.
+#[cfg_attr(not(all(test, feature = "mock")), allow(unused_variables))]
+fn not_lent(r: &BlockRef) {
+    #[cfg(all(test, feature = "mock"))]
+    if r.header().has(LENT) {
+        panic!("the kind is with the library");
     }
 }
 
