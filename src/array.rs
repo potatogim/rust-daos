@@ -29,7 +29,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::conn::{require, ContConn};
+use crate::conn::{require, ContConn, Native};
 use crate::cont::Container;
 use crate::error::{Error, Result};
 use crate::gate::Pass;
@@ -86,6 +86,70 @@ impl ArrayRead {
     pub fn counts(&self) -> Option<ArrayCounts> {
         self.counts
     }
+
+    /// The result of a read of zero cells, which makes no call.
+    pub(crate) fn empty(byte: bool) -> ArrayRead {
+        ArrayRead {
+            counts: byte.then_some(ArrayCounts::default()),
+        }
+    }
+}
+
+/// `e`, unchanged; a `-DER_NO_HDL` marks the connection of `native`.
+fn noted(native: &Native, e: Error) -> Error {
+    if e.is_no_handle() {
+        native.mark();
+    }
+    e
+}
+
+/// What a `daos_array_read` that returned or completed with `rc` gives:
+/// the error, or the counters that the library wrote into `iod` (byte
+/// arrays only). The blocking read and a read through an event queue use
+/// this one mapping.
+pub(crate) fn read_result(
+    native: &Native,
+    rc: i32,
+    byte: bool,
+    iod: &daos_array_iod_t,
+) -> Result<ArrayRead> {
+    if rc != 0 {
+        return Err(noted(native, Error::daos("daos_array_read", rc)));
+    }
+    Ok(ArrayRead {
+        // Only byte arrays have counters; others are never read.
+        counts: byte.then_some(ArrayCounts {
+            cells_read: iod.arr_nr_read,
+            short_read_cells: iod.arr_nr_short_read,
+        }),
+    })
+}
+
+/// What a `daos_array_write` that returned or completed with `rc` gives,
+/// for the blocking write and a write through an event queue.
+pub(crate) fn write_result(native: &Native, rc: i32) -> Result<()> {
+    if rc != 0 {
+        return Err(noted(native, Error::daos("daos_array_write", rc)));
+    }
+    Ok(())
+}
+
+/// The cells of a buffer of `len` bytes.
+pub(crate) fn cells_of(len: usize, cell_size: u64) -> Result<u64> {
+    if len as u64 % cell_size != 0 {
+        return Err(Error::InvalidArgument(
+            "the buffer length must be a multiple of the cell size",
+        ));
+    }
+    Ok(len as u64 / cell_size)
+}
+
+/// Refuses a range whose end does not fit the index range.
+pub(crate) fn range_fits(index: u64, cells: u64) -> Result<()> {
+    index
+        .checked_add(cells)
+        .map(|_| ())
+        .ok_or(Error::InvalidArgument("a range overflows the index range"))
 }
 
 /// Size and last modification of an array (`daos_array_stat`).
@@ -159,9 +223,7 @@ fn effective_ranges(ranges: &[ArrayRange]) -> Result<Ranges<'_>> {
     }
     let mut nonempty = 0usize;
     for r in ranges {
-        r.index
-            .checked_add(r.len)
-            .ok_or(Error::InvalidArgument("a range overflows the index range"))?;
+        range_fits(r.index, r.len)?;
         if r.len > 0 {
             nonempty += 1;
         }
@@ -212,8 +274,14 @@ impl Array {
         self.chunk_size
     }
 
-    fn is_byte_array(&self) -> bool {
+    pub(crate) fn is_byte_array(&self) -> bool {
         self.inner.oid.object_type() == Some(ObjectType::ArrayByte)
+    }
+
+    /// The shared open handle.
+    #[cfg(feature = "eq")]
+    pub(crate) fn obj(&self) -> &Arc<ObjInner> {
+        &self.inner
     }
 
     fn check_len(&self, ranges: &[ArrayRange], len: usize) -> Result<()> {
@@ -248,12 +316,7 @@ impl Array {
     }
 
     fn cells_of(&self, len: usize) -> Result<u64> {
-        if len as u64 % self.cell_size != 0 {
-            return Err(Error::InvalidArgument(
-                "the buffer length must be a multiple of the cell size",
-            ));
-        }
-        Ok(len as u64 / self.cell_size)
+        cells_of(len, self.cell_size)
     }
 
     /// Write `data` at cell `index`.
@@ -330,8 +393,9 @@ impl Array {
         };
         tx::note(tx, rc);
         let gauge = &inner.cont.gauges.array_write;
-        gauge.count(data.len(), (rc == 0).then_some(data.len()));
-        ok(&inner.cont, "daos_array_write", rc)
+        gauge.io_called(data.len());
+        gauge.io_done((rc == 0).then_some(data.len()));
+        write_result(&inner.cont.native, rc)
     }
 
     /// Read the cells of `ranges` into `buf`, in range order. See the
@@ -359,11 +423,7 @@ impl Array {
         let byte = self.is_byte_array();
         let mut rgs = effective_ranges(ranges)?;
         let (arr_nr, arr_rgs) = match rgs.iod_parts() {
-            None => {
-                return Ok(ArrayRead {
-                    counts: byte.then_some(ArrayCounts::default()),
-                })
-            }
+            None => return Ok(ArrayRead::empty(byte)),
             Some(p) => p,
         };
         let mut iod = daos_array_iod_t {
@@ -396,15 +456,9 @@ impl Array {
         };
         tx::note(tx, rc);
         let gauge = &inner.cont.gauges.array_read;
-        gauge.count(buf.len(), (rc == 0).then_some(buf.len()));
-        ok(&inner.cont, "daos_array_read", rc)?;
-        Ok(ArrayRead {
-            // Only byte arrays have counters; others are never read.
-            counts: byte.then_some(ArrayCounts {
-                cells_read: iod.arr_nr_read,
-                short_read_cells: iod.arr_nr_short_read,
-            }),
-        })
+        gauge.io_called(buf.len());
+        gauge.io_done((rc == 0).then_some(buf.len()));
+        read_result(&inner.cont.native, rc, byte, &iod)
     }
 
     /// File-like read of a byte array ([`ObjectType::ArrayByte`] only):

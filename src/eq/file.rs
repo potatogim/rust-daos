@@ -92,7 +92,7 @@ impl Target for File {
     }
     fn keep(&self, pass: &FilePass<'_>) -> Result<Keep> {
         match (Lease::new(self.mount(), pass.op.pass()), self.begin_use()) {
-            (Some(lease), Some(slot)) => Ok(Keep { lease, slot }),
+            (Some(lease), Some(slot)) => Ok(Keep::File { lease, slot }),
             (lease, slot) => {
                 let e = if lease.is_none() {
                     Error::InvalidArgument("a submit inside another call of the same mount")
@@ -154,7 +154,12 @@ impl<B: IoBufMut> Launch for FileRead<B> {
         self.sgl = sgl_of(&mut self.iov, ptr, len);
     }
     fn sent<'a>(file: &'a File, q: &'a EqInner) -> Sent<'a> {
-        Sent::new(Some(&q.gauges().file_read), Self::OP, Some(file.path()))
+        Sent::new(
+            Some(&q.gauges().file_read),
+            Self::OP,
+            Some(file.path()),
+            None,
+        )
     }
     unsafe fn call(
         &mut self,
@@ -199,7 +204,12 @@ impl<B: IoBuf> Launch for FileWrite<B> {
         self.sgl = sgl_of(&mut self.iov, ptr, len);
     }
     fn sent<'a>(file: &'a File, q: &'a EqInner) -> Sent<'a> {
-        Sent::new(Some(&q.gauges().file_write), Self::OP, Some(file.path()))
+        Sent::new(
+            Some(&q.gauges().file_write),
+            Self::OP,
+            Some(file.path()),
+            None,
+        )
     }
     unsafe fn call(
         &mut self,
@@ -221,15 +231,22 @@ pub(crate) fn read_at<B: IoBufMut>(
     buf: B,
     offset: u64,
 ) -> Submit<usize, B> {
-    submit(stamp, q, file, buf, || FileRead {
-        iov: empty_iov(),
-        sgl: empty_sgl(),
-        off: offset,
-        read_size: 0,
-        gauges: Arc::clone(file.mount().gauges()),
-        path: file.path().to_string(),
-        _buf: std::marker::PhantomData,
-    })
+    submit(
+        stamp,
+        q,
+        file,
+        buf,
+        |_| Ok(()),
+        || FileRead {
+            iov: empty_iov(),
+            sgl: empty_sgl(),
+            off: offset,
+            read_size: 0,
+            gauges: Arc::clone(file.mount().gauges()),
+            path: file.path().to_string(),
+            _buf: std::marker::PhantomData,
+        },
+    )
 }
 
 pub(crate) fn write_at<B: IoBuf>(
@@ -239,12 +256,19 @@ pub(crate) fn write_at<B: IoBuf>(
     buf: B,
     offset: u64,
 ) -> Submit<(), B> {
-    submit(stamp, q, file, buf, || FileWrite {
-        iov: empty_iov(),
-        sgl: empty_sgl(),
-        off: offset,
-        gauges: Arc::clone(file.mount().gauges()),
-        path: file.path().to_string(),
-        _buf: std::marker::PhantomData,
-    })
+    submit(
+        stamp,
+        q,
+        file,
+        buf,
+        |_| Ok(()),
+        || FileWrite {
+            iov: empty_iov(),
+            sgl: empty_sgl(),
+            off: offset,
+            gauges: Arc::clone(file.mount().gauges()),
+            path: file.path().to_string(),
+            _buf: std::marker::PhantomData,
+        },
+    )
 }

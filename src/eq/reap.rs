@@ -11,12 +11,16 @@ use std::sync::{Arc, MutexGuard};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
-use super::block::{At, BlockRef, Header, FINALIZED, NATIVE_DONE, PUBLISHED, SUBMIT_RETURNED};
+use super::block::{
+    At, BlockRef, Header, Keep, FINALIZED, NATIVE_DONE, PUBLISHED, SUBMIT_RETURNED,
+};
 use super::queue::{EqInner, QueueState};
 use super::stats::Counters;
+use crate::conn::{ContConn, Work};
 use crate::dfs::{MountRef, SlotUse};
 use crate::error::{Error, Result};
 use crate::gate::Deadline;
+use crate::obj::ObjInner;
 use crate::stats::Gauges;
 use crate::sys::{daos_event_t, DAOS_EQ_NOWAIT};
 
@@ -27,6 +31,10 @@ use crate::sys::{daos_event_t, DAOS_EQ_NOWAIT};
 pub(crate) struct After {
     mounts: Vec<Arc<MountRef>>,
     uses: Vec<SlotUse>,
+    /// The object handles of finalised operations.
+    objects: Vec<Arc<ObjInner>>,
+    /// The containers whose leases those operations held.
+    conts: Vec<Arc<ContConn>>,
     pub(crate) blocks: Vec<BlockRef>,
     wakers: Vec<Waker>,
     /// The destroy condition held.
@@ -38,12 +46,15 @@ pub(crate) struct After {
 }
 
 impl After {
-    /// Step 6: give the mounts and file uses to the registry, drop the
-    /// blocks, call the wakers; with no lock held and no poll ownership.
+    /// Step 6: give the mounts and file uses to the registry, then the
+    /// object handles and after them the containers, drop the blocks, call
+    /// the wakers; with no lock held and no poll ownership.
     pub(crate) fn run(self, q: &Arc<EqInner>) {
         let After {
             mounts,
             uses,
+            objects,
+            conts,
             blocks,
             wakers,
             ask,
@@ -60,6 +71,29 @@ impl After {
             crate::dfs::hand_off(m);
         }
         drop(uses);
+        // The last reference to a handle or a container goes to the helper:
+        // its close is a blocking call, and nothing of the kind runs on a
+        // thread that reaps. Any other reference is only given up.
+        #[cfg(all(test, feature = "mock"))]
+        let had_objects = !objects.is_empty();
+        for o in objects {
+            let (backend, stamp) = (Arc::clone(&o.cont.backend), o.cont.stamp);
+            if let Some(last) = Arc::into_inner(o) {
+                backend.registry().give(stamp, Work::Object(last));
+            }
+        }
+        #[cfg(all(test, feature = "mock"))]
+        if had_objects {
+            q.backend.registry().hook("AfterObjects", &());
+        }
+        for c in conts {
+            let (backend, stamp) = (Arc::clone(&c.backend), c.stamp);
+            if let Some(last) = Arc::into_inner(c) {
+                backend
+                    .registry()
+                    .give(stamp, Work::Container(Box::new(last)));
+            }
+        }
         for b in blocks {
             if catch_unwind(AssertUnwindSafe(|| drop(b))).is_err() {
                 Counters::add(&q.counters.drop_panics);
@@ -123,9 +157,16 @@ pub(crate) fn finalise(q: &EqInner, at: At, by_poller: bool, after: &mut After) 
         &q.counters.failed
     });
     // SAFETY: the finaliser alone.
-    if let Some(k) = unsafe { h.take_keep() } {
-        after.mounts.push(k.lease.into_owner());
-        after.uses.push(k.slot);
+    match unsafe { h.take_keep() } {
+        Some(Keep::File { lease, slot }) => {
+            after.mounts.push(lease.into_owner());
+            after.uses.push(slot);
+        }
+        Some(Keep::Object { lease, obj }) => {
+            after.conts.push(lease.into_owner());
+            after.objects.push(obj);
+        }
+        None => {}
     }
     {
         let mut s = q.lock();

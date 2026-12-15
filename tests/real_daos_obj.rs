@@ -2657,6 +2657,245 @@ fn container_redundancy(pool: &Pool, rf: u8, level: RedundancyLevel) {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Event queues (feature `eq`)
+
+#[cfg(feature = "eq")]
+fn eq_done<T: std::fmt::Debug, B>(op: daos::eq::Op<T, B>) -> daos::eq::Done<T, B> {
+    match op.wait(T) {
+        daos::eq::Waited::Done(d) => d,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The checks that every case with queues makes, as in `real_daos`.
+#[cfg(feature = "eq")]
+mod eq_checks {
+    use super::*;
+    use daos::eq::{Eq, EqOptions, EqStats};
+    use std::path::PathBuf;
+
+    /// The client log of the case, when `RUST_DAOS_EQ_LOG_DIR` is set.
+    fn log_file() -> Option<PathBuf> {
+        let dir = std::env::var_os("RUST_DAOS_EQ_LOG_DIR")?;
+        let case = std::env::var("RUST_DAOS_CASE").unwrap_or_default();
+        Some(PathBuf::from(dir).join(format!("{case}-{}.log", std::process::id())))
+    }
+
+    /// The counts of the process when a case began.
+    pub(crate) struct Start {
+        queues_open: usize,
+        queues_leaked: u64,
+    }
+
+    /// Before the runtime starts: a client log of this case alone at level
+    /// WARN. Then init and connect, and the check that every symbol of the
+    /// library was found.
+    pub(crate) fn start() -> (Env, Pool, Start) {
+        if let Some(log) = log_file() {
+            std::env::set_var("D_LOG_FILE", &log);
+            std::env::set_var("D_LOG_MASK", "WARN");
+        }
+        let (e, pool) = setup();
+        let info = daos::library_info().unwrap();
+        assert!(
+            info.missing_symbols.is_empty(),
+            "missing symbols: {:?}",
+            info.missing_symbols
+        );
+        let s = daos::stats();
+        let st = Start {
+            queues_open: s.queues_open,
+            queues_leaked: s.queues_leaked,
+        };
+        (e, pool, st)
+    }
+
+    /// Make a queue and print which context it got, from what the client
+    /// log gained during `Eq::new`: "shared" when the warning of the
+    /// fallback to the global context was added, "own" when it was not,
+    /// "unknown" without a log to read.
+    pub(crate) fn queue(name: &str, o: &EqOptions) -> Eq {
+        let log = log_file();
+        let before = log
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len() as usize);
+        let q = Eq::new(o).unwrap_or_else(|e| panic!("{name}: Eq::new: {e}"));
+        let ctx = match (&log, before) {
+            (Some(p), Some(b)) => match std::fs::read(p) {
+                Ok(t) if t.len() >= b => {
+                    let added = String::from_utf8_lossy(&t[b..]);
+                    if added.contains("Failed to create CART context") {
+                        "shared"
+                    } else {
+                        "own"
+                    }
+                }
+                _ => "unknown",
+            },
+            _ => "unknown",
+        };
+        println!("{name}: context: {ctx}");
+        q
+    }
+
+    /// The checks at the end of every queue, then its close. `submitted`:
+    /// the submits that were given an event; `failed`: those of them that
+    /// the case makes fail.
+    pub(crate) fn end_queue(name: &str, q: &Eq, submitted: u64, failed: u64) -> EqStats {
+        let t0 = Instant::now();
+        while q.in_flight() > 0 && t0.elapsed() < T {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let s = q.stats();
+        println!("{name}: {s:?}");
+        println!(
+            "{name}: claimed_at_submit {}, tests_beside_poll {}",
+            s.claimed_at_submit, s.tests_beside_poll
+        );
+        assert_eq!(s.submitted, submitted, "{name}: submitted");
+        assert_eq!(s.submitted, s.completed + s.failed, "{name}: reaped");
+        assert_eq!(s.failed, failed, "{name}: failed");
+        assert_eq!(s.poll_errors, 0, "{name}: poll_errors");
+        assert_eq!(s.event_test_errors, 0, "{name}: event_test_errors");
+        assert_eq!(s.fini_errors, 0, "{name}: fini_errors");
+        assert_eq!(s.stuck, 0, "{name}: stuck");
+        assert_eq!(q.in_flight(), 0, "{name}: in_flight");
+        assert_eq!(q.abandoned(), 0, "{name}: abandoned");
+        q.close(T).unwrap_or_else(|e| panic!("{name}: close: {e}"));
+        s
+    }
+
+    /// After every queue of the case was closed.
+    pub(crate) fn end(st: &Start) {
+        let s = daos::stats();
+        assert_eq!(s.queues_open, st.queues_open, "queues_open");
+        assert_eq!(s.queues_leaked, st.queues_leaked, "queues_leaked");
+    }
+}
+
+/// Byte arrays and arrays of 8-byte cells of class `S1` and `SX` through
+/// queues of both reapers, in batches of 1, 64 and 256 operations submitted
+/// before the first wait. Operations may complete while a batch is
+/// submitted, so the batch size is not a measured number of operations in
+/// flight. Each write must succeed; each read of a batch gives the result
+/// and the buffer of the blocking read of the same range, and the bytes
+/// read are the pattern written. A read past the end gives the result and
+/// the buffer of the blocking read of the same range; for a byte array its
+/// counters cover the whole length, and an array of 8-byte cells has none.
+/// A length that is no multiple of
+/// the cell is refused, and a write through a read-only handle resolves to the error
+/// the blocking write gives on that handle. Each queue prints its context
+/// and its statistics and ends with the counter checks of every queue case;
+/// the only failed operation is the read-only write.
+#[cfg(feature = "eq")]
+fn eq_array_io() {
+    use daos::eq::{EqOptions, Reaper};
+    use eq_checks::{end, end_queue, queue, start};
+
+    const LEN: usize = 4096;
+    let (_e, pool, st) = start();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let open = |id: ObjectId, cell: u64, mode: OpenMode| match id.object_type() {
+        Some(ObjectType::Array) => c.array_open(id, mode).unwrap(),
+        _ => c.array_open_with_attr(id, mode, cell, 1 << 20).unwrap(),
+    };
+    for class in [ObjectClass::S1, ObjectClass::SX] {
+        for (ty, cell) in [(ObjectType::ArrayByte, 1u64), (ObjectType::Array, 8)] {
+            let id = oid(&c, ty, class);
+            let a = match ty {
+                ObjectType::Array => c.array_create(id, cell, 1 << 20).unwrap(),
+                _ => open(id, cell, OpenMode::ReadWrite),
+            };
+            println!("{ty:?}, cell {cell}, class {:?}", class.name());
+            let per = LEN as u64 / cell;
+            let mut next = 0u64;
+            for reaper in [Reaper::Thread, Reaper::Caller] {
+                let name = format!("{ty:?} {:?} {reaper:?}", class.name());
+                let q = queue(&name, &EqOptions::new().reaper(reaper));
+                let mut submitted = 0u64;
+                for batch in [1usize, 64, 256] {
+                    let first = next;
+                    next += batch as u64;
+                    let seed = |i: u64| (i % 251) as u8;
+                    let writes: Vec<_> = (first..next)
+                        .map(|i| {
+                            q.array_write_at(&a, i * per, pattern(LEN, seed(i)))
+                                .unwrap()
+                        })
+                        .collect();
+                    submitted += writes.len() as u64;
+                    for w in writes {
+                        eq_done(w).result.unwrap();
+                    }
+                    let reads: Vec<_> = (first..next)
+                        .map(|i| (i, q.array_read_at(&a, i * per, vec![0u8; LEN]).unwrap()))
+                        .collect();
+                    submitted += reads.len() as u64;
+                    for (i, r) in reads {
+                        let d = eq_done(r);
+                        let mut twin = vec![0u8; LEN];
+                        let blocking = a.read_at(None, i * per, &mut twin).unwrap();
+                        assert_eq!(d.result.unwrap(), blocking);
+                        assert_eq!(d.buf, twin);
+                        assert!(d.buf == pattern(LEN, seed(i)));
+                    }
+                }
+                // A read past the end: half of it is stored.
+                let at = next * per - per / 2;
+                let d = eq_done(q.array_read_at(&a, at, vec![0xEEu8; LEN]).unwrap());
+                submitted += 1;
+                let mut twin = vec![0xEEu8; LEN];
+                let blocking = a.read_at(None, at, &mut twin).unwrap();
+                let got = d.result.unwrap();
+                assert_eq!(got, blocking);
+                assert_eq!(d.buf, twin);
+                println!("{reaper:?}: past the end {:?}", got.counts());
+                if ty == ObjectType::ArrayByte {
+                    let n = got.counts().unwrap();
+                    assert_eq!(n.cells_read + n.short_read_cells, LEN as u64);
+                } else {
+                    assert_eq!(got.counts(), None);
+                }
+                end_queue(&name, &q, submitted, 0);
+            }
+            let name = format!("{ty:?} {:?} refusals", class.name());
+            let q = queue(&name, &EqOptions::new());
+            if cell > 1 {
+                let r = q.array_write_at(&a, 0, vec![0u8; 12]).unwrap_err();
+                assert!(
+                    matches!(r.error, Error::InvalidArgument(_)),
+                    "{:?}",
+                    r.error
+                );
+                assert_eq!(r.buf.len(), 12);
+            }
+            // A write through a read-only handle.
+            let ro = open(id, cell, OpenMode::ReadOnly);
+            let twin = ro.write_at(None, 0, &pattern(LEN, 1)).unwrap_err();
+            let e = eq_done(q.array_write_at(&ro, 0, pattern(LEN, 1)).unwrap())
+                .result
+                .unwrap_err();
+            println!("read-only write: through the queue {e}, blocking {twin}");
+            assert_eq!(e.der(), twin.der());
+            assert_eq!(e.class(), twin.class());
+            match (&e, &twin) {
+                (Error::Daos { op: a, .. }, Error::Daos { op: b, .. }) => assert_eq!(a, b),
+                _ => panic!("{e:?} {twin:?}"),
+            }
+            // The refused length is given no event; the read-only write
+            // fails at completion.
+            end_queue(&name, &q, 1, 1);
+            drop(ro);
+            a.close().unwrap();
+        }
+    }
+    drop(c);
+    end(&st);
+}
+
 fn main() {
     let cases = [
         case("sweep_leftovers", sweep_leftovers),
@@ -2748,5 +2987,11 @@ fn main() {
             multi_engine_container_redundancy_node,
         ),
     ];
+    #[cfg(feature = "eq")]
+    let cases = {
+        let mut cases = Vec::from(cases);
+        cases.push(case("eq_array_io", eq_array_io));
+        cases
+    };
     run_main(&cases, Vec::new);
 }

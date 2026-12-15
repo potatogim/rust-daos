@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use super::daos::{DER_BUSY, DER_INVAL, DER_NONEXIST, DER_NO_PERM};
 use crate::fork::Stamp;
-use crate::sys::{d_sg_list_t, daos_event_t, DAOS_EQR_COMPLETED, DAOS_EQR_WAITING};
+use crate::sys::{daos_event_t, DAOS_EQR_COMPLETED, DAOS_EQR_WAITING};
 
 /// `DER_UNINIT`: `daos_eq_create` before `daos_init`.
 pub(super) const DER_UNINIT: c_int = 1015;
@@ -50,34 +50,23 @@ pub enum CompletionOrder {
     Random(u64),
 }
 
-/// The work of an operation with an event, run when it completes.
+/// The work of an operation with an event, run when it completes: the
+/// function and its arguments, pointers as addresses. The body of the
+/// blocking call runs then, and its result is the error of the event.
 pub(super) struct Pending {
-    pub(super) read: bool,
-    pub(super) obj: usize,
-    pub(super) sgl: usize,
-    pub(super) off: u64,
-    pub(super) read_size: usize,
+    pub(super) op: &'static str,
+    pub(super) args: [u64; 4],
     pub(super) partial: Option<(u64, c_int)>,
-    /// `fail_completion`: the result, without touching the file.
+    /// `fail_completion`: the result, without running the body.
     fixed: Option<c_int>,
     released: bool,
 }
 
 impl Pending {
-    pub(super) fn new(
-        read: bool,
-        obj: *mut crate::sys::dfs_obj_t,
-        sgl: *mut d_sg_list_t,
-        off: u64,
-        read_size: *mut u64,
-        partial: Option<(u64, c_int)>,
-    ) -> Pending {
+    pub(super) fn new(op: &'static str, args: [u64; 4], partial: Option<(u64, c_int)>) -> Pending {
         Pending {
-            read,
-            obj: obj as usize,
-            sgl: sgl as usize,
-            off,
-            read_size: read_size as usize,
+            op,
+            args,
             partial,
             fixed: None,
             released: false,
@@ -110,6 +99,10 @@ struct Shared {
     polls: Vec<(c_int, i64, c_uint)>,
     #[cfg(all(test, feature = "mock"))]
     destroy_flags: Vec<u64>,
+    /// Each launch: the function, the address of its event and the queue
+    /// that event was initialised on.
+    #[cfg(all(test, feature = "mock"))]
+    launches: Vec<(String, usize, u64)>,
 }
 
 /// The queues of one backend.
@@ -136,6 +129,8 @@ impl Default for Events {
                 polls: Vec::new(),
                 #[cfg(all(test, feature = "mock"))]
                 destroy_flags: Vec::new(),
+                #[cfg(all(test, feature = "mock"))]
+                launches: Vec::new(),
             }),
             cv: Condvar::new(),
         }
@@ -232,6 +227,12 @@ impl Events {
         if let CompletionOrder::Random(seed) = order {
             sh.rng = seed | 1;
         }
+    }
+
+    /// Every launch so far: function, event address, queue.
+    #[cfg(all(test, feature = "mock"))]
+    pub(super) fn launches(&self) -> Vec<(String, usize, u64)> {
+        self.lock().launches.clone()
     }
 
     pub(super) fn set_inline(&self, yes: bool) {
@@ -341,6 +342,8 @@ impl Events {
         if !sh.queues.contains_key(&cookie) {
             return -DER_NONEXIST;
         }
+        #[cfg(all(test, feature = "mock"))]
+        sh.launches.push((op.to_string(), ev as usize, cookie));
         if let Some(rc) = sh.unlaunched.remove(op) {
             // SAFETY: the caller's event.
             unsafe { (*ev).ev_error = rc };

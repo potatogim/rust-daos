@@ -691,15 +691,18 @@ transaction from several threads. `Container::snapshot_tx(epoch)` reads a
 snapshot made with `create_snapshot`; named snapshots are not offered (the
 DAOS client returns `DER_NOSYS` for them).
 
-## Asynchronous file I/O (feature `eq`, experimental)
+## Asynchronous I/O (feature `eq`, experimental)
 
 With feature `eq`, `daos::eq::Eq` is a DAOS event queue (`daos_eq_create`).
-`Eq::read_at` and `Eq::write_at` submit a file read or write to it and return
-an `Op` at once. An `Op` is a future that needs no runtime; `Op::wait`
-waits for it without an executor. File reads and writes are the only
-operations for now. A queue works with the in-memory backend and with a
-loaded DAOS library; file reads and writes through a queue were run against
-DAOS 2.8.1.
+`Eq::read_at` and `Eq::write_at` submit a file read or write to it, and
+`Eq::array_read_at` and `Eq::array_write_at` an array read or write of one
+range; each returns an `Op` at once. An `Op` is a future that needs no
+runtime; `Op::wait` waits for it without an executor. An operation takes
+no transaction and returns the value and the error of its blocking call
+(`File::read_at`, `File::write_all_at`, `Array::read_at` and
+`Array::write_at` with no transaction). A queue works with the in-memory
+backend and with a loaded DAOS library; file reads and writes through a
+queue were run against DAOS 2.8.1.
 
 ```rust,ignore
 use daos::eq::{Eq, EqOptions, Waited};
@@ -745,8 +748,8 @@ when someone polls the queue (a zero wait is enough) or polls the future
 again, so it depends on progress.
 
 A timeout or a drop ends the wait, not the I/O: nothing can be cancelled.
-An operation keeps its buffer, its file, its mount and one slot of
-`max_in_flight` until the library completes it, also when its `Op` was
+An operation keeps its buffer, its file and mount (or its object handle and
+container), and one slot of `max_in_flight` until the library completes it, also when its `Op` was
 dropped (`Op::abandon` says so in the code); `Eq::abandoned()`,
 `Eq::in_flight()` and `EqStats::oldest_in_flight` show such operations.
 
@@ -770,12 +773,24 @@ ended at the deadline is `Error::TimedOut`, and a later `close` returns its
 outcome; a failed destroy is not tried again and is counted in
 `stats().queues_leaked`. `Dfs::close` and `Container::close` are `Busy` while
 operations of the mount run; `File::close` returns `Ok` and the file is
-released when its last operation completed. A queue dropped in caller mode
+released when its last operation completed. In the same way an array handle
+can be closed or dropped while its operations run: `Array::close` returns
+`Ok`, the handle is closed after the last of them completed, and
+`Container::close` is `Busy` meanwhile. Normally the helper thread closes
+it after the last operation, and a failure of that close is counted in
+`stats().deferred_release_errors`. A close of its container can come
+first: `Container::close` closes the remaining handles of the container on
+its own thread and returns a failure of such a close, and `close_all` hands
+the close of each container to the helper thread, waits for it and reports
+such a failure in its `CloseReport`. Neither of these counts in
+`deferred_release_errors`. A queue dropped in caller mode
 with operations in flight and no `Op` left can never be reaped and stays
 open (`stats().queues_open`, `remaining.queues`). When `daos_event_fini`
 fails, the library still owns the event: the operation resolves to that
 error (`Waited::Lost` from `wait`), and its buffer, its mount and its queue
-are kept for the life of the process (`EqStats::stuck`).
+(for an array operation: its buffer, the array handle, the lease on its
+container and its queue) are kept for the life of the process
+(`EqStats::stuck`).
 
 `close_all` and `shutdown` refuse new queues and new submits while they run
 (after `shutdown`: for good), also a creation that began before the call,
@@ -786,7 +801,9 @@ destructor: close every queue with `Eq::close` (or drop it) before
 as busy.
 
 Threads: one per queue in thread mode; the helper thread also runs deferred
-releases and queue destroys. Processes: in a fork child every queue call and
+releases and queue destroys, and closes the object handles and containers
+that an operation was the last user of, unless a close of their container
+came first. Processes: in a fork child every queue call and
 every submit returns `Error::Forked` (with the buffer, in `Rejected`), and
 clones and drops touch nothing. Contexts: DAOS tries to give each queue a
 network context of its own; when it cannot, it writes a warning to its log
@@ -796,8 +813,8 @@ when the client log has warnings. One queue is enough for most programs.
 
 Statistics: `Eq::stats()` (`EqStats`, atomic reads) counts the operations
 of one queue; `stats().async_in_flight` and `stats().async_abandoned` count
-those of the process, and the file counters of `stats().io` count each
-asynchronous read and write once. `submitted` counts the operations that
+those of the process, and the file and array counters of `stats().io` count
+each asynchronous read and write once. `submitted` counts the operations that
 used an event of the queue and were accepted. `tests_beside_poll` counts the
 tests of an event at submit whose span overlapped the span of a poll that
 may wait on the same queue; the spans are marked by the crate around the two

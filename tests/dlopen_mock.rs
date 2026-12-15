@@ -3126,6 +3126,84 @@ mod queues {
         dfs.close(T).unwrap();
     }
 
+    /// A byte array and an array of 8-byte cells in a container of the
+    /// mock.
+    fn arrays() -> (MockCtl, Container, daos::Array, daos::Array) {
+        init_mock(MockVariant::Full);
+        let ctl = MockCtl::open(MockVariant::Full);
+        let c = Container::open("pool", "eq-arrays").unwrap();
+        let byte = c
+            .array_open_with_attr(
+                super::new_oid(&c, ObjectType::ArrayByte),
+                OpenMode::ReadWrite,
+                1,
+                64,
+            )
+            .unwrap();
+        let cells = c
+            .array_create(super::new_oid(&c, ObjectType::Array), 8, 64)
+            .unwrap();
+        (ctl, c, byte, cells)
+    }
+
+    pub(crate) fn eq_array_io_through_the_library() {
+        let (ctl, c, byte, cells) = arrays();
+        for (m, reaper) in MODES.into_iter().enumerate() {
+            let q = queue(reaper);
+            let data = pattern(20 + m as u64, 100);
+            done(q.array_write_at(&byte, 0, data.clone()).unwrap())
+                .0
+                .unwrap();
+            for (index, len) in [(0u64, 100usize), (50, 100), (200, 16)] {
+                let (r, back) = done(q.array_read_at(&byte, index, vec![0xEEu8; len]).unwrap());
+                let mut twin = vec![0xEEu8; len];
+                let blocking = byte.read_at(None, index, &mut twin).unwrap();
+                assert_eq!(r.unwrap(), blocking, "{index} {len}");
+                assert_eq!(back, twin, "{index} {len}");
+            }
+            let data = pattern(30 + m as u64, 32);
+            done(q.array_write_at(&cells, 2, data.clone()).unwrap())
+                .0
+                .unwrap();
+            let (r, back) = done(q.array_read_at(&cells, 0, vec![0xEEu8; 48]).unwrap());
+            let mut twin = vec![0xEEu8; 48];
+            let blocking = cells.read_at(None, 0, &mut twin).unwrap();
+            let r = r.unwrap();
+            assert_eq!(r, blocking);
+            assert_eq!(r.counts(), None);
+            assert_eq!(back, twin);
+            assert_eq!(&back[16..], &data[..]);
+            q.close(T5).unwrap();
+        }
+        assert_eq!(ctl.live_events(), 0);
+        assert_eq!(ctl.calls("daos_event_init"), ctl.calls("daos_event_fini"));
+        drop((byte, cells));
+        c.close(T).unwrap();
+        assert_eq!(ctl.live_objs(), 0);
+    }
+
+    pub(crate) fn eq_closed_handle_through_the_library() {
+        let (ctl, c, byte, cells) = arrays();
+        let q = queue(Reaper::Caller);
+        let closes = ctl.calls("daos_array_close");
+        ctl.eq_hold(true);
+        let op = q.array_write_at(&byte, 0, pattern(5, 64)).unwrap();
+        byte.close().unwrap();
+        assert_eq!(ctl.calls("daos_array_close"), closes);
+        ctl.eq_hold(false);
+        ctl.eq_release(0);
+        done(op).0.unwrap();
+        until("the deferred close", || {
+            ctl.calls("daos_array_close") == closes + 1 && daos::stats().deferred_pending == 0
+        });
+        assert_eq!(ctl.calls("daos_array_close"), closes + 1);
+        q.close(T5).unwrap();
+        assert_eq!(ctl.live_events(), 0);
+        drop(cells);
+        c.close(T).unwrap();
+        assert_eq!(ctl.live_objs(), 0);
+    }
+
     pub(crate) fn eq_completion_modes() {
         let (ctl, dfs) = setup();
         let n = ops();
@@ -4059,6 +4137,14 @@ fn main() {
             queues::eq_file_io_through_the_library,
         ),
         case("eq_completion_modes", queues::eq_completion_modes),
+        case(
+            "eq_array_io_through_the_library",
+            queues::eq_array_io_through_the_library,
+        ),
+        case(
+            "eq_closed_handle_through_the_library",
+            queues::eq_closed_handle_through_the_library,
+        ),
         case(
             "eq_progress_by_a_test_of_another_event",
             queues::eq_progress_by_a_test_of_another_event,

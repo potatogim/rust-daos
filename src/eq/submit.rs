@@ -14,6 +14,7 @@ use super::op::{Op, Rejected, Submit};
 use super::queue::{next_op_id, EqInner, Life, QueueState};
 use super::reap::{finalise, stuck, After};
 use super::stats::Counters;
+use crate::conn::Native;
 use crate::error::{Error, Result};
 use crate::fork::Stamp;
 use crate::stats::IoGauge;
@@ -77,13 +78,25 @@ pub(crate) struct Sent<'a> {
     gauge: Option<&'a IoGauge>,
     op: &'static str,
     path: Option<&'a str>,
+    native: Option<&'a Native>,
 }
 
 impl<'a> Sent<'a> {
     /// `gauge`: the counter of the kind, if it has one. `path`: the path in
-    /// the error of a refused call, for a file.
-    pub(crate) fn new(gauge: Option<&'a IoGauge>, op: &'static str, path: Option<&'a str>) -> Self {
-        Sent { gauge, op, path }
+    /// the error of a refused call, for a file. `native`: the record of the
+    /// connection that a `-DER_NO_HDL` marks, for an object.
+    pub(crate) fn new(
+        gauge: Option<&'a IoGauge>,
+        op: &'static str,
+        path: Option<&'a str>,
+        native: Option<&'a Native>,
+    ) -> Self {
+        Sent {
+            gauge,
+            op,
+            path,
+            native,
+        }
     }
 
     fn io_called(&self, len: usize) {
@@ -101,10 +114,16 @@ impl<'a> Sent<'a> {
     /// The error of a native call that returned `rc` and was never
     /// launched.
     fn refused(&self, rc: i32) -> Error {
-        match self.path {
+        let e = match self.path {
             Some(path) => Error::dfs(self.op, rc, path),
             None => Error::daos(self.op, rc),
+        };
+        if let Some(native) = self.native {
+            if e.is_no_handle() {
+                native.mark();
+            }
         }
+        e
     }
 }
 
@@ -177,13 +196,15 @@ fn claim_at_submit(q: &EqInner, h: &Header, at: At, id: u64) -> i32 {
     trc
 }
 
-/// Submit one operation of kind `K` on `target`; `make` builds the kind
-/// once the queue has room.
+/// Submit one operation of kind `K` on `target`. `check` gets the length
+/// of the buffer and refuses arguments the kind cannot take; `make` builds
+/// the kind once the queue has room.
 pub(crate) fn submit<K: Launch>(
     stamp: Stamp,
     q: &Arc<EqInner>,
     target: &K::Target,
     buf: K::Buf,
+    check: impl FnOnce(usize) -> Result<()>,
     make: impl FnOnce() -> K,
 ) -> Submit<K::Out, K::Buf> {
     // 1. Processes, before any method of the buffer. In a fork child the
@@ -203,6 +224,10 @@ pub(crate) fn submit<K: Launch>(
             Error::InvalidArgument("the buffer is longer than isize::MAX"),
             buf,
         );
+    }
+    // 2b. The arguments of the kind.
+    if let Err(e) = check(len) {
+        return reject(q, e, buf);
     }
     // 3. The backend of the queue and of the target.
     let qb = Arc::as_ptr(&q.backend) as *const ();
@@ -333,8 +358,10 @@ pub(crate) fn submit<K: Launch>(
     #[cfg(all(test, feature = "mock"))]
     q.backend.registry().hook("SubmitCalled", &id);
     if rc != 0 {
-        // Never launched.
+        // Never launched. The error is made here, before the finaliser, so
+        // that a refusal marks its connection whatever the finaliser gives.
         sent.io_failed();
+        let e = sent.refused(rc);
         // SAFETY: an initialised event that is not running.
         let frc = unsafe { q.backend.daos_event_fini(at.ev()) };
         if frc != 0 {
@@ -359,7 +386,6 @@ pub(crate) fn submit<K: Launch>(
         if ask {
             q.ask_destroy();
         }
-        let e = sent.refused(rc);
         return reject(q, e, give_back::<K>(block));
     }
     // Accepted: the library has the operation.

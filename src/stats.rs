@@ -56,9 +56,12 @@ pub struct Stats {
     pub async_in_flight: usize,
     /// Of those, the operations whose `Op` was dropped or abandoned.
     pub async_abandoned: usize,
-    /// Failed `dfs_release` calls of files whose release was deferred
-    /// because the file was still in use when it was closed. Such a
-    /// failure is reported to no caller; it is counted here only.
+    /// Failures of a deferred release of a file or close of an object
+    /// handle: a `dfs_release` of a file whose release was deferred because
+    /// the file was still in use when it was closed, or the close of an
+    /// object, KV or array handle that the helper thread ran after the
+    /// asynchronous operation that was its last user. Such a failure is
+    /// reported to no caller; it is counted here only.
     pub deferred_release_errors: u64,
     /// Deferred work that waits for the helper thread: releases of files
     /// that were closed while in use, and mounts whose last handle went

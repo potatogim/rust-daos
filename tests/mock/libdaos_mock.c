@@ -2927,13 +2927,60 @@ done:
 	return 0;
 }
 
+int mock_event_submit(const char *name, void *ev, int is_errno, int (*run)(void *arg, int go),
+		      void *arg);
+
+/* An array call made with an event: what its completion needs. The iod and
+ * the list are followed when it completes, not copied now. */
+struct array_req {
+	int               write;
+	daos_handle_t     oh;
+	daos_array_iod_t *iod;
+	d_sg_list_t      *sgl;
+};
+
+static int
+array_run(void *arg, int go)
+{
+	struct array_req *r  = arg;
+	int               rc = 0;
+
+	if (go) {
+		pthread_mutex_lock(&lock);
+		rc = array_io_locked(r->oh, (daos_handle_t){0}, r->iod, r->sgl, r->write);
+		pthread_mutex_unlock(&lock);
+	}
+	free(r);
+	return rc;
+}
+
+/* The crate submits without a transaction; a call with one is refused. */
+static int
+array_submit(int write, daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod,
+	     d_sg_list_t *sgl, void *ev)
+{
+	struct array_req *r;
+
+	if (th.cookie || !iod || !sgl)
+		return -DER_INVAL;
+	r = calloc(1, sizeof(*r));
+	if (!r)
+		return -DER_NOMEM;
+	r->write = write;
+	r->oh    = oh;
+	r->iod   = iod;
+	r->sgl   = sgl;
+	return mock_event_submit(write ? "daos_array_write" : "daos_array_read", ev, 0, array_run,
+				 r);
+}
+
 int
 daos_array_read(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod, d_sg_list_t *sgl,
 		void *ev)
 {
 	MOCK_ENTER("daos_array_read");
 	if (ev)
-		return -DER_INVAL;
+		return array_submit(0, oh, th, iod, sgl, ev);
 	LOCKED(array_io_locked(oh, th, iod, sgl, 0));
 }
 
@@ -2943,7 +2990,7 @@ daos_array_write(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod, d_sg
 {
 	MOCK_ENTER("daos_array_write");
 	if (ev)
-		return -DER_INVAL;
+		return array_submit(1, oh, th, iod, sgl, ev);
 	LOCKED(array_io_locked(oh, th, iod, sgl, 1));
 }
 

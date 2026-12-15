@@ -21,8 +21,8 @@ use crate::stats::IoCounts;
 use crate::sys::api::Raw;
 use crate::{Dfs, File};
 
-const T5: Duration = Duration::from_secs(5);
-const MODES: [Reaper; 2] = [Reaper::Thread, Reaper::Caller];
+pub(crate) const T5: Duration = Duration::from_secs(5);
+pub(crate) const MODES: [Reaper; 2] = [Reaper::Thread, Reaper::Caller];
 
 pub(crate) struct Setup {
     pub(crate) m: Arc<MemDfs>,
@@ -61,7 +61,7 @@ fn io(m: &MemDfs) -> (IoCounts, IoCounts) {
     (s.file_read, s.file_write)
 }
 
-fn counts(calls: u64, errors: u64, requested: u64, ok: u64) -> IoCounts {
+pub(crate) fn counts(calls: u64, errors: u64, requested: u64, ok: u64) -> IoCounts {
     IoCounts {
         calls,
         errors,
@@ -70,7 +70,7 @@ fn counts(calls: u64, errors: u64, requested: u64, ok: u64) -> IoCounts {
     }
 }
 
-fn minus(a: IoCounts, b: IoCounts) -> IoCounts {
+pub(crate) fn minus(a: IoCounts, b: IoCounts) -> IoCounts {
     counts(
         a.calls - b.calls,
         a.errors - b.errors,
@@ -79,21 +79,21 @@ fn minus(a: IoCounts, b: IoCounts) -> IoCounts {
     )
 }
 
-fn done<T: std::fmt::Debug, B>(w: Waited<T, B>) -> Done<T, B> {
+pub(crate) fn done<T: std::fmt::Debug, B>(w: Waited<T, B>) -> Done<T, B> {
     match w {
         Waited::Done(d) => d,
         other => panic!("{other:?}"),
     }
 }
 
-fn accepted<T, B>(s: Result<Op<T, B>, Rejected<B>>) -> Op<T, B> {
+pub(crate) fn accepted<T, B>(s: Result<Op<T, B>, Rejected<B>>) -> Op<T, B> {
     match s {
         Ok(op) => op,
         Err(r) => panic!("{r:?}"),
     }
 }
 
-fn refused<T, B>(s: Result<Op<T, B>, Rejected<B>>) -> Rejected<B> {
+pub(crate) fn refused<T, B>(s: Result<Op<T, B>, Rejected<B>>) -> Rejected<B> {
     match s {
         Ok(_) => panic!("accepted"),
         Err(r) => r,
@@ -108,7 +108,7 @@ fn dfs_errno(e: &Error) -> (&'static str, i32) {
 }
 
 /// Reap until `op` is done (caller mode) and take its result.
-fn reap<T: std::fmt::Debug, B>(op: Op<T, B>) -> Done<T, B> {
+pub(crate) fn reap<T: std::fmt::Debug, B>(op: Op<T, B>) -> Done<T, B> {
     done(op.wait(T5))
 }
 
@@ -1602,6 +1602,7 @@ fn tests_without_a_blocking_poll_are_not_counted() {
 fn kind_is_not_borrowed_again_while_the_library_has_it() {
     use super::block::Block;
     use super::file::FileRead;
+    use super::obj::{ArrayReadOp, ArrayWriteOp};
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     fn message(r: std::thread::Result<()>) -> String {
@@ -1669,5 +1670,57 @@ fn kind_is_not_borrowed_again_while_the_library_has_it() {
         done(w.wait(ZERO)).result.unwrap();
         assert_eq!(s.eq.stats().failed, 0);
         assert_eq!(s.eq.in_flight(), 0);
+
+        // The array kinds: held, released from another thread, inline.
+        let a = super::obj_tests::asetup(&EqOptions::new().reaper(mode));
+        let hold = a.m.hold_completions();
+        let w = accepted(a.eq.array_write_at(&a.byte, 0, pattern(8, 2)));
+        let b = {
+            let g = a.eq.inner().lock();
+            g.table.values().next().unwrap().block.clone()
+        };
+        let kind = message(catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: as above.
+            let _ = unsafe { Block::<ArrayWriteOp<Vec<u8>>>::kind(&b) };
+        })));
+        assert_eq!(kind, "the kind is with the library");
+        drop(b);
+        let r = accepted(a.eq.array_read_at(&a.cells, 0, vec![0u8; 16]));
+        let b = {
+            let g = a.eq.inner().lock();
+            assert_eq!(g.table.len(), 2);
+            g.table
+                .values()
+                .map(|e| e.block.clone())
+                .find(|b| b.as_ptr() != w.block().unwrap().as_ptr())
+                .unwrap()
+        };
+        let parts = message(catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: as above.
+            let _ = unsafe { Block::<ArrayReadOp<Vec<u8>>>::parts(&b) };
+        })));
+        assert_eq!(parts, "the kind is with the library");
+        drop(b);
+        hold.release_all();
+        drop(hold);
+        done(w.wait(T5)).result.unwrap();
+        assert_eq!(done(r.wait(T5)).result.unwrap().counts(), None);
+        let hold = a.m.hold_completions();
+        let r = accepted(a.eq.array_read_at(&a.byte, 0, vec![0u8; 8]));
+        std::thread::spawn(move || {
+            hold.release_all();
+            drop(hold);
+        })
+        .join()
+        .unwrap();
+        let d = done(r.wait(T5));
+        assert_eq!(d.result.unwrap().counts().unwrap().cells_read, 8);
+        assert_eq!(d.buf, pattern(8, 2));
+        a.m.complete_inline(true);
+        let w = accepted(a.eq.array_write_at(&a.cells, 0, vec![3u8; 8]));
+        assert!(w.is_done());
+        done(w.wait(ZERO)).result.unwrap();
+        assert_eq!(a.eq.stats().failed, 0);
+        assert_eq!(a.eq.in_flight(), 0);
     }
 }

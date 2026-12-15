@@ -15,15 +15,15 @@ use std::cell::UnsafeCell;
 use std::mem::{align_of, offset_of};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-#[cfg(all(test, feature = "mock"))]
-use std::sync::Arc;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::Waker;
 use std::time::Instant;
 
+use crate::conn::ContConn;
 use crate::dfs::{MountRef, SlotUse};
 use crate::error::{Error, Result};
 use crate::gate::Lease;
+use crate::obj::ObjInner;
 use crate::sys::daos_event_t;
 
 /// The submitting call has returned: no submitting code touches the event,
@@ -55,10 +55,19 @@ pub(crate) struct Wait {
     pub(crate) timer: Option<Instant>,
 }
 
-/// What keeps the file of an operation open while the library uses it.
-pub(crate) struct Keep {
-    pub(crate) lease: Lease<MountRef>,
-    pub(crate) slot: SlotUse,
+/// What keeps the target of an operation open while the library uses it.
+pub(crate) enum Keep {
+    /// A file: a lease on the gate of its mount and a use of the file.
+    File {
+        lease: Lease<MountRef>,
+        slot: SlotUse,
+    },
+    /// An object, KV or array handle: a lease on the gate of its container
+    /// and a reference to the handle.
+    Object {
+        lease: Lease<ContConn>,
+        obj: Arc<ObjInner>,
+    },
 }
 
 /// The part of a block that does not depend on its kind.
@@ -343,9 +352,11 @@ pub(crate) struct BlockRef(NonNull<Header>);
 // the claim (the submitter before sharing, then the one finaliser, then the
 // side that takes the published result under the wait mutex); the counts are
 // atomic. The kind is one of these cells: its iov and list hold raw
-// pointers to the iov in the block and to the bytes of the buffer, which
-// only the library and the finaliser use. The buffer stays in the block
-// until the native I/O has ended; once the result is taken, and with it
+// pointers to the iov in the block and to the bytes of the buffer, and the
+// iod of an array kind points at the range in the block; only the library
+// and the finaliser use them. The other fields of a kind (an object
+// handle, the record of its connection, counters) are `Send`. The buffer
+// stays in the block until the native I/O has ended; once the result is taken, and with it
 // the buffer, nothing reads those pointers again. The buffer and the result
 // are `Send` (`Kind::Buf`, `Kind::Out`), so the thread that drops the last
 // reference may drop them.

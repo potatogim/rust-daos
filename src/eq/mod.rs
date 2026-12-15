@@ -24,6 +24,7 @@
 mod block;
 mod buf;
 mod file;
+mod obj;
 mod op;
 mod options;
 mod queue;
@@ -74,6 +75,8 @@ mod fork_tests;
 mod io_tests;
 #[cfg(all(test, feature = "mock"))]
 mod kept_tests;
+#[cfg(all(test, feature = "mock"))]
+mod obj_tests;
 #[cfg(all(test, feature = "mock"))]
 mod testing;
 #[cfg(all(test, feature = "mock"))]

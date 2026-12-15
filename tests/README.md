@@ -147,9 +147,10 @@ created balanced, which takes two `dfs_mount` calls.
 
 With feature `eq`, the `eq_` cases of `dlopen_mock` and
 `fork_child_refuses_queues` run the queue through the seven event queue
-functions of `libdaos_mock`. A call of `dfs_read` or `dfs_write` with an
-event is checked when it is made and runs when the event completes: the
-mock reads and writes the buffer, the scatter list and the event then, so
+functions of `libdaos_mock`. A call of `dfs_read`, `dfs_write`,
+`daos_array_read` or `daos_array_write` with an event is checked when it is
+made and runs when the event completes: the mock reads and writes the
+buffer, the scatter list, the array descriptor and the event then, so
 memory that the crate freed too early is touched after its free. The mock
 completes a running event when a thread makes progress for its queue
 (inside `daos_eq_poll`, or inside `daos_event_test` of any of its events),
@@ -208,6 +209,25 @@ queue, `claimed_at_submit` and `tests_beside_poll`, and checks that every
 accepted operation was reaped and that no poll, test or finalisation
 failed. `eq_cases_are_built` exists in every build: it fails without the
 feature when `RUST_DAOS_REQUIRE_EQ=1` and is skipped otherwise.
+
+With feature `eq`, `real_daos_obj` has `eq_array_io`: byte arrays and
+arrays of 8-byte cells of class `S1` and `SX` through queues in both reaper
+modes, in batches of 1, 64 and 256 operations submitted before the first
+wait (operations may complete while a batch is submitted, so these are not
+verified counts of operations in flight). Each write must succeed; each
+read of a batch is compared in result and buffer with the blocking read of
+the same range, and the bytes read must be the pattern written. A read past
+the end is compared in result and buffer with the blocking read of the same
+range, and its counters are checked: for a byte array the cells read and
+the short cells add up to the length, an array of 8-byte cells has none. A length that is no multiple of the cell is refused, and a write through a read-only handle is compared with the
+blocking write on that handle, whose error the case prints. Like the cases
+of `real_daos`, it checks that no symbol is missing, prints the context
+and the `EqStats` of each queue, asserts the counters of each queue at its
+end (`submitted` equal to the operations given an event, `completed +
+failed` equal to it, `failed` 1 for the read-only write and 0 otherwise,
+no poll, test or finalisation error, nothing stuck, in flight or
+abandoned) and checks `queues_open` and `queues_leaked` after the last
+close.
 
 Variables: `RUST_DAOS_EQ_OPS`, the operations of the stress parts (2,000
 by default). `RUST_DAOS_EQ_LOG_DIR`, a directory where each case writes a

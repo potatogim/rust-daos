@@ -124,6 +124,27 @@ pub(super) struct Objects {
     pub(super) key2big: (u32, Option<u64>),
 }
 
+/// Where an array data call finds its pending partial failure.
+pub(super) enum Partial {
+    /// In the shared state, taken by the call once its checks passed: a
+    /// blocking call.
+    Shared,
+    /// Taken from the shared state when the call was submitted: a call
+    /// with an event, whose body and checks run at completion. A failed
+    /// check drops it.
+    #[cfg_attr(not(feature = "eq"), allow(dead_code))]
+    Taken(Option<(u64, c_int)>),
+}
+
+impl Partial {
+    fn take(self, objs: &mut Objects, write: bool) -> Option<(u64, c_int)> {
+        match self {
+            Partial::Shared => objs.partial.remove(&write),
+            Partial::Taken(p) => p,
+        }
+    }
+}
+
 fn otype(oid: (u64, u64)) -> u32 {
     (oid.1 >> 56) as u32
 }
@@ -1057,6 +1078,7 @@ impl DaosInner {
         iod: *mut daos_array_iod_t,
         sgl: *mut d_sg_list_t,
         write: bool,
+        partial: Partial,
     ) -> c_int {
         let (cell, byte) = match self.array_handle(oh) {
             Ok(v) => v,
@@ -1108,7 +1130,7 @@ impl DaosInner {
                 Err(rc) => return rc,
             };
             // A pending partial failure: only the leading bytes are stored.
-            let partial = self.objs.partial.remove(&true);
+            let partial = partial.take(&mut self.objs, true);
             let limit = partial.map_or(data.len(), |(bytes, _)| {
                 data.len().min(usize::try_from(bytes).unwrap_or(usize::MAX))
             });
@@ -1138,7 +1160,7 @@ impl DaosInner {
         }
         // A pending partial failure: only the leading bytes of the
         // destination are filled.
-        let partial = self.objs.partial.remove(&false);
+        let partial = partial.take(&mut self.objs, false);
         let limit = partial.map_or(usize::MAX, |(bytes, _)| {
             usize::try_from(bytes).unwrap_or(usize::MAX)
         });

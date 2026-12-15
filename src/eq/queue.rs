@@ -572,6 +572,51 @@ impl Eq {
         super::file::write_at(self.stamp, &self.inner, file, buf, offset)
     }
 
+    /// Read `buf.len()` bytes of `array` from cell `index` into `buf`: one
+    /// range of `buf.len() / cell_size` cells, without a transaction. The
+    /// result is that of [`Array::read_at`](crate::Array::read_at) with no
+    /// transaction, with the counters of a byte array.
+    ///
+    /// A length that is no multiple of the cell size, or a range that does
+    /// not fit the index range, is refused with
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) before the
+    /// queue is asked. A buffer of length zero completes at once without an
+    /// event. The handle may be closed or dropped while the operation runs:
+    /// it is closed after the operation completed, and
+    /// [`Container::close`](crate::Container::close) is
+    /// [`Busy`](crate::Error::Busy) meanwhile. Normally the helper thread
+    /// closes it after the operation, and a failure of that close is counted
+    /// in `Stats::deferred_release_errors`. A close of its container can come
+    /// first: [`Container::close`](crate::Container::close) closes it on its
+    /// own thread and returns a failure of that close, and
+    /// [`close_all`](crate::close_all) has the helper thread close it, waits,
+    /// and reports such a failure in its
+    /// [`CloseReport`](crate::CloseReport); neither counts in
+    /// `deferred_release_errors`. A refused submit gives the buffer back in
+    /// [`Rejected`](super::Rejected).
+    pub fn array_read_at<B: IoBufMut>(
+        &self,
+        array: &crate::Array,
+        index: u64,
+        buf: B,
+    ) -> Submit<crate::array::ArrayRead, B> {
+        super::obj::array_read_at(self.stamp, &self.inner, array, index, buf)
+    }
+
+    /// Write all of `buf` to `array` from cell `index`: one range of
+    /// `buf.len() / cell_size` cells, without a transaction, as
+    /// [`Array::write_at`](crate::Array::write_at) with no transaction does.
+    /// The rules on the length, the handle and the container are those of
+    /// [`Eq::array_read_at`].
+    pub fn array_write_at<B: IoBuf>(
+        &self,
+        array: &crate::Array,
+        index: u64,
+        buf: B,
+    ) -> Submit<(), B> {
+        super::obj::array_write_at(self.stamp, &self.inner, array, index, buf)
+    }
+
     /// The counters of the queue; atomic reads only.
     pub fn stats(&self) -> EqStats {
         self.inner.stats()

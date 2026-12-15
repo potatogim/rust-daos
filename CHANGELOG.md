@@ -173,6 +173,9 @@ minor-version change and are listed here.
   goes on.
 - `EqStats::tests_beside_poll` (feature `eq`): the tests of an event at
   submit that ran beside a poll of the same queue that may wait.
+- Asynchronous array reads and writes (feature `eq`): `Eq::array_read_at`
+  and `Eq::array_write_at`, one range of whole cells and no transaction per
+  operation, with the result and the counters of the blocking calls.
 - In-memory backend (feature `eq`): `MemDfs::hold_completions`,
   `complete_order`, `complete_inline`, `fail_completion`,
   `leave_unlaunched` and `queued_events`, `CompletionHold` and
@@ -194,8 +197,16 @@ minor-version change and are listed here.
 - `close_all` and `shutdown` refuse new event queues and asynchronous
   submits while they run (after `shutdown`: for good) and report the queues
   that still exist; they do not poll, close or destroy them.
-- The file counters of `Stats::io` also count asynchronous reads and writes,
-  each operation once.
+- The file and array counters of `Stats::io` also count asynchronous reads
+  and writes, each operation once.
+- An array handle that is closed or dropped while an asynchronous operation
+  uses it is closed later, after the last such operation completed: on the
+  helper thread, or by a `Container::close` or `close_all` that runs first
+  and reports the failure of that close itself. The helper thread also
+  closes a container whose last user was such an operation.
+  `Stats::deferred_release_errors` also counts a failed close of such an
+  array handle on the helper thread. `Container::close` returns `Busy` with
+  `async_in_flight` while asynchronous operations on its handles run.
 - The default mount (`Consistency::Auto`) calls `dfs_mount` once more with
   `DFS_BALANCED` when the first call returns `EPERM`, so a container created
   in the balanced mode mounts. A read-write request that libdfs refuses with
@@ -315,9 +326,10 @@ minor-version change and are listed here.
   is false for a DFS `ERESTART`.
 
 ### Known limitations
-- Asynchronous I/O (feature `eq`) covers DFS file reads and writes only and
-  cannot be cancelled. File operations through a queue were run on the
-  default file class only.
+- Asynchronous I/O (feature `eq`) covers DFS file reads and writes and array
+  reads and writes, and cannot be cancelled. An array operation covers one
+  range and takes no transaction. File operations through a queue were run
+  on the default file class only.
 - The checks of `rename` and `rename_dir` are not atomic with the move: the
   caller keeps other writers away from the entries and directories involved.
   Without DTX a failed file move can leave two names for one object; the

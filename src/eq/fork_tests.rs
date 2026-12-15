@@ -294,3 +294,44 @@ fn submit_in_a_child_counts_nothing() {
         (before.rejected, before.submitted)
     );
 }
+
+/// A buffer whose methods must not be called.
+struct Untouchable;
+
+// SAFETY: never used for I/O; each method panics.
+unsafe impl IoBuf for Untouchable {
+    fn stable_ptr(&self) -> *const u8 {
+        panic!("stable_ptr of a refused buffer")
+    }
+    fn len(&self) -> usize {
+        panic!("len of a refused buffer")
+    }
+}
+
+// SAFETY: as above.
+unsafe impl IoBufMut for Untouchable {
+    fn stable_mut_ptr(&mut self) -> *mut u8 {
+        panic!("stable_mut_ptr of a refused buffer")
+    }
+}
+
+#[test]
+fn fork_child_refuses_object_submits() {
+    if rerun_alone("eq::fork_tests::fork_child_refuses_object_submits") {
+        return;
+    }
+    let s = super::obj_tests::asetup(&caller());
+    let pid = fork_child(|| {
+        let forked = |e: &Error| matches!(e, Error::Forked { .. });
+        match s.eq.array_read_at(&s.byte, 0, Untouchable) {
+            Err(r) if forked(&r.error) => {}
+            _ => return 1,
+        }
+        match s.eq.array_write_at(&s.cells, 0, Untouchable) {
+            Err(r) if forked(&r.error) => {}
+            _ => return 2,
+        }
+        0
+    });
+    assert_eq!(wait_child(pid, Duration::from_secs(30)), 0);
+}

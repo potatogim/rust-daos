@@ -76,7 +76,7 @@ mod tests;
 #[cfg(all(test, feature = "mock"))]
 pub(crate) use daos::PosixAttr;
 
-use objects::ObjKind;
+use objects::{ObjKind, Partial};
 
 /// The in-memory backend under the name used for the object API.
 pub type MemDaos = MemDfs;
@@ -608,6 +608,8 @@ pub(crate) struct Logged {
     /// pointer, for `dfs_release` the object pointer).
     pub(crate) cookie: u64,
     pub(crate) thread: std::thread::ThreadId,
+    /// The name of that thread, if it has one.
+    pub(crate) thread_name: Option<String>,
     /// `None` when the call was entered, its result when it returned.
     pub(crate) returned: Option<c_int>,
 }
@@ -928,6 +930,7 @@ impl MemDfs {
                 op,
                 cookie,
                 thread: std::thread::current().id(),
+                thread_name: std::thread::current().name().map(str::to_string),
                 returned,
             })
         };
@@ -1085,10 +1088,16 @@ impl MemDfs {
     /// `"dfs_write"`, `"daos_array_read"` and `"daos_array_write"`; any
     /// other name panics. One shot; [`MemDfs::clear_faults`] removes it.
     ///
-    /// The next call of `op` that passes its argument checks handles the
-    /// leading `min(bytes, buffer length)` bytes of its request and
-    /// returns `rc`. `bytes` is an upper limit on that part, not a promise
-    /// of bytes moved:
+    /// The next blocking call of `op` that passes its argument checks, or
+    /// the next file call with an event that does, handles the leading
+    /// `min(bytes, buffer length)` bytes of its request and returns `rc`.
+    /// An array call with an event takes the failure when it is submitted,
+    /// before its checks, which run when it completes: an operation
+    /// submitted earlier is not affected, and when the taken call then
+    /// fails a check (a handle opened with another cell size gets
+    /// `-DER_INVAL`), nothing is transferred and the failure is used up, so
+    /// the next call does not get it. `bytes` is an upper limit on that
+    /// part, not a promise of bytes moved:
     ///
     /// - A read puts into the leading part of the destination exactly what
     ///   a read of the same request would have put there, and touches
@@ -1868,18 +1877,37 @@ impl MemDfs {
     /// The pointers of `p` are those of the checked call and still valid.
     #[cfg(feature = "eq")]
     unsafe fn run_io(&self, p: &events::Pending) -> c_int {
+        if let "daos_array_read" | "daos_array_write" = p.op {
+            let oh = daos_handle_t { cookie: p.args[0] };
+            let iod = p.args[1] as *mut daos_array_iod_t;
+            let sgl = p.args[2] as *mut d_sg_list_t;
+            let write = p.op == "daos_array_write";
+            // SAFETY: as the caller promises; the descriptors are read now,
+            // at completion, as the library reads them while it runs.
+            return unsafe {
+                self.daos.lock().array_io(
+                    oh,
+                    crate::sys::DAOS_TX_NONE,
+                    iod,
+                    sgl,
+                    write,
+                    Partial::Taken(p.partial),
+                )
+            };
+        }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let obj = p.obj as *mut dfs_obj_t;
-        let sgl = p.sgl as *mut d_sg_list_t;
-        if p.read {
+        let obj = p.args[0] as *mut dfs_obj_t;
+        let sgl = p.args[1] as *mut d_sg_list_t;
+        let off = p.args[2];
+        if p.op == "dfs_read" {
             // SAFETY: as the caller promises.
             return unsafe {
-                self.read_io(&mut st, obj, sgl, p.off, p.read_size as *mut u64, p.partial)
+                self.read_io(&mut st, obj, sgl, off, p.args[3] as *mut u64, p.partial)
             };
         }
         // SAFETY: as the caller promises.
         let list = unsafe { &*sgl };
-        let start = p.off as usize;
+        let start = off as usize;
         let mut end = start;
         for i in 0..list.sg_nr as usize {
             // SAFETY: i < sg_nr.
@@ -1887,6 +1915,51 @@ impl MemDfs {
         }
         // SAFETY: as the caller promises.
         unsafe { self.write_io(&mut st, obj, sgl, start, end, p.partial) }
+    }
+
+    /// An array call with an event: launched, with the body run at
+    /// completion. The crate submits without a transaction; a call with
+    /// one is refused as the library refuses an event it cannot take.
+    #[cfg(feature = "eq")]
+    fn launch_array(
+        &self,
+        ev: *mut c_void,
+        op: &'static str,
+        oh: daos_handle_t,
+        th: daos_handle_t,
+        iod: *mut daos_array_iod_t,
+        sgl: *mut d_sg_list_t,
+    ) -> c_int {
+        if th.cookie != 0 || iod.is_null() || sgl.is_null() {
+            return -daos::DER_INVAL;
+        }
+        // A pending partial failure belongs to the call submitted next: it
+        // is taken here and applied by the body at completion, or used up
+        // when a check of the body fails there.
+        let partial = self
+            .daos
+            .lock()
+            .objs
+            .partial
+            .remove(&(op == "daos_array_write"));
+        let p = events::Pending::new(op, [oh.cookie, iod as u64, sgl as u64, 0], partial);
+        // SAFETY: the body runs while the library keeps the descriptors
+        // and the buffer of the operation.
+        let rc = self
+            .events
+            .launch(ev.cast(), op, p, &|p| unsafe { self.run_io(p) });
+        #[cfg(all(test, feature = "mock"))]
+        if op == "daos_array_write" {
+            self.pause_at("daos_array_write after launch");
+        }
+        rc
+    }
+
+    /// Every launch of an operation with an event so far: the function, the
+    /// address of the event and the handle cookie of its queue.
+    #[cfg(all(test, feature = "mock", feature = "eq"))]
+    pub(crate) fn launches(&self) -> Vec<(String, usize, u64)> {
+        self.events.launches()
     }
 
     /// A test pause point that is not a call: waits while a pause set with
@@ -2733,10 +2806,12 @@ unsafe impl Raw for MemDfs {
     }
 
     unsafe fn daos_array_close(&self, oh: daos_handle_t, _ev: *mut c_void) -> c_int {
-        if let Some(rc) = self.enter("daos_array_close") {
-            return rc;
-        }
-        self.daos.lock().obj_close(oh, ObjKind::Array)
+        self.logged("daos_array_close", oh.cookie, || {
+            if let Some(rc) = self.enter("daos_array_close") {
+                return rc;
+            }
+            self.daos.lock().obj_close(oh, ObjKind::Array)
+        })
     }
 
     unsafe fn daos_array_read(
@@ -2745,15 +2820,25 @@ unsafe impl Raw for MemDfs {
         th: daos_handle_t,
         iod: *mut daos_array_iod_t,
         sgl: *mut d_sg_list_t,
-        _ev: *mut c_void,
+        ev: *mut c_void,
     ) -> c_int {
         if let Some(rc) = self.enter_tx("daos_array_read", th) {
             return rc;
         }
         #[cfg(all(test, feature = "mock"))]
         self.note_ranges(iod);
+        #[cfg(feature = "eq")]
+        if !ev.is_null() {
+            return self.launch_array(ev, "daos_array_read", oh, th, iod, sgl);
+        }
+        #[cfg(not(feature = "eq"))]
+        let _ = ev;
         // SAFETY: descriptors from the caller.
-        unsafe { self.daos.lock().array_io(oh, th, iod, sgl, false) }
+        unsafe {
+            self.daos
+                .lock()
+                .array_io(oh, th, iod, sgl, false, Partial::Shared)
+        }
     }
 
     unsafe fn daos_array_write(
@@ -2762,15 +2847,25 @@ unsafe impl Raw for MemDfs {
         th: daos_handle_t,
         iod: *mut daos_array_iod_t,
         sgl: *mut d_sg_list_t,
-        _ev: *mut c_void,
+        ev: *mut c_void,
     ) -> c_int {
         if let Some(rc) = self.enter_tx("daos_array_write", th) {
             return rc;
         }
         #[cfg(all(test, feature = "mock"))]
         self.note_ranges(iod);
+        #[cfg(feature = "eq")]
+        if !ev.is_null() {
+            return self.launch_array(ev, "daos_array_write", oh, th, iod, sgl);
+        }
+        #[cfg(not(feature = "eq"))]
+        let _ = ev;
         // SAFETY: descriptors from the caller.
-        unsafe { self.daos.lock().array_io(oh, th, iod, sgl, true) }
+        unsafe {
+            self.daos
+                .lock()
+                .array_io(oh, th, iod, sgl, true, Partial::Shared)
+        }
     }
 
     unsafe fn daos_array_get_size(
@@ -3316,7 +3411,8 @@ unsafe impl Raw for MemDfs {
         #[cfg(feature = "eq")]
         if !ev.is_null() {
             drop(st);
-            let p = events::Pending::new(true, obj, sgl, off, read_size, partial);
+            let args = [obj as u64, sgl as u64, off, read_size as u64];
+            let p = events::Pending::new("dfs_read", args, partial);
             // SAFETY: the I/O runs while the library keeps the buffers and
             // the object of the operation.
             return self
@@ -3378,7 +3474,7 @@ unsafe impl Raw for MemDfs {
         #[cfg(feature = "eq")]
         if !ev.is_null() {
             drop(st);
-            let p = events::Pending::new(false, obj, sgl, off, std::ptr::null_mut(), partial);
+            let p = events::Pending::new("dfs_write", [obj as u64, sgl as u64, off, 0], partial);
             // SAFETY: as in `dfs_read`.
             let rc = self
                 .events

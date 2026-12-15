@@ -187,3 +187,49 @@ fn completion_orders() {
         }
     }
 }
+
+#[test]
+fn array_round_trip_through_a_queue() {
+    use daos::cont::{Container, ContainerOptions};
+    use daos::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
+
+    for mode in MODES {
+        let mem = Arc::new(MemDfs::new());
+        let c = Container::open_mock(mem.clone(), &ContainerOptions::new("p", "c")).unwrap();
+        let oid = |ty| {
+            c.oid_allocator()
+                .next(ty, ObjectClass::S1, ClassHints::default())
+                .unwrap()
+        };
+        let byte = c
+            .array_open_with_attr(oid(ObjectType::ArrayByte), OpenMode::ReadWrite, 1, 1 << 20)
+            .unwrap();
+        let cells = c.array_create(oid(ObjectType::Array), 8, 1 << 20).unwrap();
+        let eq = queue(&mem, mode);
+        let data = pattern(10_000, 5);
+        done(eq.array_write_at(&byte, 3, data.clone()).unwrap())
+            .result
+            .unwrap();
+        let d = done(eq.array_read_at(&byte, 0, vec![0u8; 10_010]).unwrap());
+        let counts = d.result.unwrap().counts().unwrap();
+        assert_eq!((counts.cells_read, counts.short_read_cells), (10_003, 7));
+        assert_eq!(&d.buf[3..10_003], &data[..]);
+        let mut twin = vec![0u8; 10_010];
+        byte.read_at(None, 0, &mut twin).unwrap();
+        assert_eq!(d.buf, twin);
+        // An array of 8-byte cells: whole cells only, and no counters.
+        let r = eq.array_write_at(&cells, 0, vec![1u8; 12]);
+        assert!(matches!(r, Err(ref r) if r.buf.len() == 12));
+        done(eq.array_write_at(&cells, 1, pattern(64, 6)).unwrap())
+            .result
+            .unwrap();
+        let d = done(eq.array_read_at(&cells, 0, vec![0u8; 72]).unwrap());
+        assert_eq!(d.result.unwrap().counts(), None);
+        assert_eq!(&d.buf[8..], &pattern(64, 6)[..]);
+        eq.close(T5).unwrap();
+        drop((byte, cells));
+        c.close(T5).unwrap();
+        // Two reads through the queue and the blocking twin.
+        assert_eq!(mem.stats().io.array_read.calls, 3);
+    }
+}

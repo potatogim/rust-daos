@@ -2280,16 +2280,38 @@ pub(crate) enum Work {
     /// drop calls `Mount::release_slot`, which finds nothing once an
     /// unmount released the slot.
     Release(Arc<MountRef>, u64),
+    /// The last reference to an object, KV or array handle after an
+    /// asynchronous operation; its run closes the native handle, and a
+    /// failure is counted in `deferred_release_errors` and reported to
+    /// nobody. The drop that follows finds the handle closed.
+    #[cfg(feature = "eq")]
+    Object(crate::obj::ObjInner),
+    /// The last reference to a container after an asynchronous operation;
+    /// its drop closes the container. Boxed: a container is much larger
+    /// than the other items.
+    #[cfg(feature = "eq")]
+    Container(#[allow(dead_code)] Box<ContConn>),
 }
 
 impl Drop for Work {
     fn drop(&mut self) {
-        if let Work::Release(mount, number) = self {
-            if mount.stamp.is_foreign() {
-                return; // fork child: leak, no lock, no libdfs call
+        match self {
+            Work::Release(mount, number) => {
+                if mount.stamp.is_foreign() {
+                    return; // fork child: leak, no lock, no libdfs call
+                }
+                // A failure of a deferred release is counted by the release.
+                let _ = mount.release_slot(*number);
             }
-            // A failure of a deferred release is counted by the release.
-            let _ = mount.release_slot(*number);
+            // `release` makes no call in a fork child.
+            #[cfg(feature = "eq")]
+            Work::Object(obj) => {
+                let errors = &obj.cont.gauges.deferred_release_errors;
+                if obj.release().is_err() {
+                    errors.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -2465,6 +2487,10 @@ impl Deferred {
             .map(|w| match w {
                 Work::Unmount(_) => "unmount",
                 Work::Release(..) => "release",
+                #[cfg(feature = "eq")]
+                Work::Object(_) => "object",
+                #[cfg(feature = "eq")]
+                Work::Container(_) => "container",
             })
             .collect()
     }
