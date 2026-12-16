@@ -1,19 +1,20 @@
 // Copyright (c) 2026 Jihyeon Gim
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Cases of the operations on object handles: the array kinds, the lease on
-//! the container gate and the closes that the helper thread makes after an
-//! operation.
+//! Cases of the operations on object handles: the array and key-value
+//! kinds, the lease on the container gate and the closes that the helper
+//! thread makes after an operation.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
+use super::buf::{IoBuf, IoBufMut};
 use super::io_tests::{
     accepted, counts, done, minus, pattern, polls_never_wait, reap, refused, MODES, T5,
 };
-use super::testing::{poll_once, Counting};
+use super::testing::{poll_once, Counting, TestBuf};
 use super::tests::{backend, caller, hooks, still, stop_at, until};
 use super::{Eq, EqOptions, Op, Reaper, Waited};
 use crate::array::{Array, ArrayCounts, ArrayRead};
@@ -22,6 +23,7 @@ use crate::cont::{Container, ContainerOptions};
 use crate::error::Error;
 use crate::gate::testing::set_clock;
 use crate::gate::Gated;
+use crate::kv::Kv;
 use crate::mock::MemDfs;
 use crate::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
 use crate::stats::IoCounts;
@@ -276,30 +278,27 @@ fn array_completion_errors() {
 
 /// The submit that `f` makes returns while its operation runs, with the
 /// event of its block, initialised on the queue of `s`, in the call `name`.
-fn carries_the_event<T: std::fmt::Debug>(
-    s: &ASetup,
+fn carries_the_event<T: std::fmt::Debug, B>(
+    m: &MemDfs,
+    eq: &Eq,
     name: &str,
-    f: impl FnOnce() -> Op<T, Vec<u8>>,
-) -> Op<T, Vec<u8>> {
-    let (in_flight, queued, launches) = (
-        s.eq.in_flight(),
-        s.m.queued_events().0,
-        s.m.launches().len(),
-    );
+    f: impl FnOnce() -> Op<T, B>,
+) -> Op<T, B> {
+    let (in_flight, queued, launches) = (eq.in_flight(), m.queued_events().0, m.launches().len());
     let op = match f().wait(ZERO) {
         Waited::Pending(op) => op,
         other => panic!("{other:?}"),
     };
-    assert_eq!(s.eq.in_flight(), in_flight + 1);
-    assert_eq!(s.m.queued_events().0, queued + 1);
-    let l = s.m.launches();
+    assert_eq!(eq.in_flight(), in_flight + 1);
+    assert_eq!(m.queued_events().0, queued + 1);
+    let l = m.launches();
     assert_eq!(l.len(), launches + 1);
     let (op_name, ev, queue) = l.last().unwrap().clone();
     assert_eq!(op_name, name);
     assert_ne!(ev, 0);
     assert_eq!(ev, op.block().unwrap().at().ev() as usize);
-    assert_eq!(queue, s.eq.inner().eqh().cookie);
-    let init = s.m.log_of("daos_event_init");
+    assert_eq!(queue, eq.inner().eqh().cookie);
+    let init = m.log_of("daos_event_init");
     assert!(init.iter().any(|i| i.cookie == ev as u64), "{init:?}");
     op
 }
@@ -308,10 +307,10 @@ fn carries_the_event<T: std::fmt::Debug>(
 fn array_calls_carry_the_event_of_the_queue() {
     let s = asetup(&caller());
     let hold = s.m.hold_completions();
-    let r = carries_the_event(&s, "daos_array_read", || {
+    let r = carries_the_event(&s.m, &s.eq, "daos_array_read", || {
         accepted(s.eq.array_read_at(&s.byte, 0, vec![0u8; 8]))
     });
-    let w = carries_the_event(&s, "daos_array_write", || {
+    let w = carries_the_event(&s.m, &s.eq, "daos_array_write", || {
         accepted(s.eq.array_write_at(&s.byte, 0, vec![4u8; 8]))
     });
     s.m.fail_completion("daos_array_read", -1005);
@@ -885,4 +884,505 @@ fn close_all_with_an_object_operation_in_flight() {
     assert_eq!(m.calls("daos_array_close"), 1);
     assert_eq!(m.calls("daos_cont_close"), 1);
     assert_eq!(m.open_container_handles(), 0);
+}
+
+// -- Key-value kinds ---------------------------------------------------------
+
+pub(crate) struct KSetup {
+    pub(crate) m: Arc<MemDfs>,
+    pub(crate) c: Container,
+    pub(crate) kv: Arc<Kv>,
+    pub(crate) eq: Eq,
+}
+
+/// A KV object of `c`.
+fn kv_of(c: &Container) -> Kv {
+    let oid = c
+        .oid_allocator()
+        .next(ObjectType::KvHashed, ObjectClass::S1, ClassHints::default())
+        .unwrap();
+    c.kv(oid, OpenMode::ReadWrite).unwrap()
+}
+
+/// A backend, a container, a KV object and a queue.
+pub(crate) fn ksetup(options: &EqOptions) -> KSetup {
+    let m = backend();
+    let c = Container::open_mock(m.clone(), &ContainerOptions::new("p", "c")).unwrap();
+    let kv = Arc::new(kv_of(&c));
+    let eq = Eq::new_mock(m.clone(), options).unwrap();
+    KSetup { m, c, kv, eq }
+}
+
+/// An empty destination whose pointer method must not be called.
+struct NoPointer;
+
+// SAFETY: length 0; the pointer methods panic.
+unsafe impl IoBuf for NoPointer {
+    fn stable_ptr(&self) -> *const u8 {
+        panic!("stable_ptr of an empty destination")
+    }
+    fn len(&self) -> usize {
+        0
+    }
+}
+
+// SAFETY: as above.
+unsafe impl IoBufMut for NoPointer {
+    fn stable_mut_ptr(&mut self) -> *mut u8 {
+        panic!("stable_mut_ptr of an empty destination")
+    }
+}
+
+const KV_OPS: [&str; 3] = ["daos_kv_get", "daos_kv_put", "daos_kv_remove"];
+
+/// The result of each KV kind through the queue, after `prepare`, with a
+/// destination of 8 bytes for the get; the buffer of the get and the put
+/// comes back with it.
+fn kv_each(s: &KSetup, op: &str) -> crate::error::Result<()> {
+    match op {
+        "daos_kv_get" => {
+            let d = reap(accepted(s.eq.kv_get(&s.kv, "k", vec![0u8; 8])));
+            assert_eq!(d.buf.len(), 8);
+            d.result.map(|_| ())
+        }
+        "daos_kv_put" => {
+            let d = reap(accepted(s.eq.kv_put(&s.kv, "k", vec![1u8; 4])));
+            assert_eq!(d.buf, vec![1u8; 4]);
+            d.result
+        }
+        _ => reap(accepted(s.eq.kv_remove(&s.kv, "k"))).result,
+    }
+}
+
+/// The same call, blocking.
+fn kv_blocking(s: &KSetup, op: &str) -> crate::error::Result<()> {
+    match op {
+        "daos_kv_get" => s.kv.get_into(None, "k", &mut [0u8; 8]).map(|_| ()),
+        "daos_kv_put" => s.kv.put(None, "k", &[1u8; 4]),
+        _ => s.kv.remove(None, "k"),
+    }
+}
+
+#[test]
+fn kv_get_matches_the_blocking_call() {
+    let too_small = |needed| -> crate::error::Result<Option<usize>> {
+        Err(Error::BufferTooSmall {
+            op: "daos_kv_get",
+            needed,
+        })
+    };
+    for mode in MODES {
+        let s = ksetup(&EqOptions::new().reaper(mode));
+        let value = pattern(8, 4);
+        s.kv.put(None, "k", &value).unwrap();
+        // Key, length of the destination, the expected result.
+        let table = [
+            ("missing", 16, Ok(None)),
+            ("k", 16, Ok(Some(8))),
+            ("k", 8, Ok(Some(8))),
+            ("k", 4, too_small(8)),
+            ("k", 0, too_small(8)),
+            ("missing", 0, Ok(None)),
+        ];
+        for (key, cap, want) in table {
+            let d = done(accepted(s.eq.kv_get(&s.kv, key, vec![0xEEu8; cap])).wait(T5));
+            let mut b = vec![0xEEu8; cap];
+            let blocking = s.kv.get_into(None, key, &mut b);
+            let (got, twin) = (format!("{:?}", d.result), format!("{blocking:?}"));
+            assert_eq!(got, format!("{want:?}"), "{key} {cap}");
+            assert_eq!(got, twin, "{key} {cap}");
+            assert_eq!(d.buf, b, "{key} {cap}");
+            if want.as_ref().is_ok_and(|w| w.is_some()) {
+                assert_eq!(&d.buf[..8], &value[..]);
+            }
+        }
+        // An empty destination asks for the size without a pointer call.
+        for (key, want) in [("k", too_small(8)), ("missing", Ok(None))] {
+            let d = done(accepted(s.eq.kv_get(&s.kv, key, NoPointer)).wait(T5));
+            assert_eq!(format!("{:?}", d.result), format!("{want:?}"), "{key}");
+        }
+        polls_never_wait(&s.m);
+    }
+}
+
+#[test]
+fn kv_get_mapping_covers_every_answer_of_the_library() {
+    use crate::kv::get_result;
+    let s = ksetup(&caller());
+    let n = &s.c.conn.native;
+    let too_small = |needed| Error::BufferTooSmall {
+        op: "daos_kv_get",
+        needed,
+    };
+    let show = |r: crate::error::Result<Option<usize>>| format!("{r:?}");
+    // 0 with a size above the destination: what DAOS may answer, which the
+    // test backends never do (they return DER_REC2BIG).
+    assert_eq!(show(get_result(n, 0, 9, Some(4))), show(Err(too_small(9))));
+    assert_eq!(
+        show(get_result(n, -2013, 9, Some(4))),
+        show(Err(too_small(9)))
+    );
+    assert_eq!(
+        show(get_result(n, -2013, 3, Some(4))),
+        show(Err(too_small(0)))
+    );
+    assert_eq!(show(get_result(n, 0, 4, Some(4))), show(Ok(Some(4))));
+    assert_eq!(show(get_result(n, 0, 0, Some(4))), show(Ok(None)));
+    // A size query.
+    assert_eq!(show(get_result(n, 0, 0, None)), show(Ok(None)));
+    assert_eq!(show(get_result(n, 0, 7, None)), show(Err(too_small(7))));
+    assert_eq!(
+        daos_code(&get_result(n, -1005, 0, None).unwrap_err()),
+        ("daos_kv_get", 1005)
+    );
+    assert!(!n.own_suspect());
+    assert!(get_result(n, -1002, 0, Some(4)).unwrap_err().is_no_handle());
+    assert!(n.own_suspect());
+}
+
+#[test]
+fn kv_put_and_remove_match_the_blocking_calls() {
+    let s = ksetup(&caller().max_in_flight(1));
+    reap(accepted(s.eq.kv_put(&s.kv, "a", pattern(5, 1))))
+        .result
+        .unwrap();
+    assert_eq!(s.kv.get(None, "a").unwrap(), Some(pattern(5, 1)));
+    // An overwrite with a shorter value.
+    reap(accepted(s.eq.kv_put(&s.kv, "a", pattern(3, 2))))
+        .result
+        .unwrap();
+    assert_eq!(s.kv.get(None, "a").unwrap(), Some(pattern(3, 2)));
+    reap(accepted(s.eq.kv_remove(&s.kv, "a"))).result.unwrap();
+    assert_eq!(s.kv.get(None, "a").unwrap(), None);
+    // A remove of a missing key gives what the blocking remove gives.
+    let queued = reap(accepted(s.eq.kv_remove(&s.kv, "a"))).result;
+    let blocking = s.kv.remove(None, "a");
+    assert_eq!(format!("{queued:?}"), format!("{blocking:?}"));
+    assert!(queued.is_ok());
+    // A remove takes the one slot and no bytes.
+    let hold = s.m.hold_completions();
+    let op = accepted(s.eq.kv_remove(&s.kv, "b"));
+    assert_eq!(s.eq.in_flight(), 1);
+    assert_eq!(s.eq.stats().in_flight_bytes, 0);
+    let r = refused(s.eq.kv_remove(&s.kv, "c"));
+    assert!(
+        matches!(r.error, Error::QueueFull { max_in_flight: 1 }),
+        "{:?}",
+        r.error
+    );
+    hold.release_all();
+    reap(op).result.unwrap();
+    assert_eq!(s.eq.stats().failed, 0);
+}
+
+#[test]
+fn kv_operations_leave_the_io_counters_alone() {
+    let s = ksetup(&caller());
+    let before = s.m.stats().io;
+    reap(accepted(s.eq.kv_put(&s.kv, "k", pattern(6, 1))))
+        .result
+        .unwrap();
+    reap(accepted(s.eq.kv_get(&s.kv, "k", vec![0u8; 6])))
+        .result
+        .unwrap();
+    reap(accepted(s.eq.kv_get(&s.kv, "k", Vec::new())))
+        .result
+        .unwrap_err();
+    reap(accepted(s.eq.kv_remove(&s.kv, "k"))).result.unwrap();
+    s.m.fail_completion("daos_kv_remove", -1005);
+    reap(accepted(s.eq.kv_remove(&s.kv, "k")))
+        .result
+        .unwrap_err();
+    s.m.fail_next("daos_kv_remove", -1005);
+    refused(s.eq.kv_remove(&s.kv, "k"));
+    let after = s.m.stats().io;
+    assert_eq!(
+        (after.file_read, after.file_write),
+        (before.file_read, before.file_write)
+    );
+    assert_eq!(
+        (after.array_read, after.array_write),
+        (before.array_read, before.array_write)
+    );
+}
+
+#[test]
+fn kv_argument_rules() {
+    let s = ksetup(&caller());
+    let other = Eq::new_mock(s.m.clone(), &caller()).unwrap();
+    other.close(T5).unwrap();
+    for eq in [&s.eq, &other] {
+        let natives = || KV_OPS.map(|op| s.m.calls(op));
+        let (inits, queued, rejected, calls) = (
+            s.m.calls("daos_event_init"),
+            s.m.queued_events(),
+            eq.stats().rejected,
+            natives(),
+        );
+        let text = |e: &Error| match e {
+            Error::InvalidArgument(t) => *t,
+            other => panic!("{other:?}"),
+        };
+        for (key, want) in [
+            ("", "keys must not be empty"),
+            ("a\0b", "keys must not contain NUL"),
+        ] {
+            let before = eq.stats().rejected;
+            let r = refused(eq.kv_get(&s.kv, key, vec![0u8; 4]));
+            assert_eq!(text(&r.error), want);
+            assert_eq!(r.buf.len(), 4);
+            assert_eq!(eq.stats().rejected, before + 1, "kv_get {key:?}");
+            let r = refused(eq.kv_put(&s.kv, key, vec![1u8; 3]));
+            assert_eq!(text(&r.error), want);
+            assert_eq!(r.buf.len(), 3);
+            assert_eq!(eq.stats().rejected, before + 2, "kv_put {key:?}");
+            let r = refused(eq.kv_remove(&s.kv, key));
+            assert_eq!(text(&r.error), want);
+            assert_eq!(eq.stats().rejected, before + 3, "kv_remove {key:?}");
+            // The blocking calls refuse with the same text.
+            assert_eq!(text(&s.kv.remove(None, key).unwrap_err()), want);
+        }
+        let before = eq.stats().rejected;
+        let r = refused(eq.kv_put(&s.kv, "k", Vec::new()));
+        assert_eq!(eq.stats().rejected, before + 1, "kv_put of an empty value");
+        assert_eq!(text(&r.error), text(&s.kv.put(None, "k", &[]).unwrap_err()));
+        assert_eq!(eq.stats().rejected, rejected + 7);
+        assert_eq!(s.m.calls("daos_event_init"), inits);
+        assert_eq!(s.m.queued_events(), queued);
+        assert_eq!(natives(), calls);
+    }
+    // A closed queue with good arguments.
+    let r = refused(other.kv_remove(&s.kv, "k"));
+    assert!(matches!(r.error, Error::Closed), "{:?}", r.error);
+}
+
+#[test]
+fn kv_completion_errors() {
+    let s = ksetup(&caller());
+    s.kv.put(None, "k", &pattern(8, 1)).unwrap();
+    for op in KV_OPS {
+        let failed = s.eq.stats().failed;
+        s.m.fail_completion(op, -1005);
+        let e = kv_each(&s, op).unwrap_err();
+        s.m.fail_next(op, -1005);
+        let blocking = kv_blocking(&s, op).unwrap_err();
+        assert_eq!(daos_code(&e), (op, 1005));
+        assert_eq!(daos_code(&e), daos_code(&blocking));
+        assert_eq!(e.class(), blocking.class());
+        assert_eq!(e.scope(), blocking.scope());
+        assert_eq!(s.eq.stats().failed, failed + 1, "{op}");
+        // A call the library never launched with the error on its event.
+        s.m.leave_unlaunched(op, -1005);
+        assert_eq!(daos_code(&kv_each(&s, op).unwrap_err()), (op, 1005));
+    }
+    // DER_REC2BIG on a read with a buffer.
+    s.m.fail_completion("daos_kv_get", -2013);
+    let d = reap(accepted(s.eq.kv_get(&s.kv, "k", vec![0u8; 4])));
+    s.m.fail_next("daos_kv_get", -2013);
+    let blocking = s.kv.get_into(None, "k", &mut [0u8; 4]);
+    assert!(
+        matches!(
+            d.result,
+            Err(Error::BufferTooSmall {
+                op: "daos_kv_get",
+                ..
+            })
+        ),
+        "{:?}",
+        d.result
+    );
+    assert_eq!(format!("{:?}", d.result), format!("{blocking:?}"));
+    assert_eq!(d.buf.len(), 4);
+    polls_never_wait(&s.m);
+}
+
+#[test]
+fn kv_calls_carry_the_event_of_the_queue() {
+    let s = ksetup(&caller());
+    s.kv.put(None, "k", &pattern(4, 1)).unwrap();
+    let hold = s.m.hold_completions();
+    let g = carries_the_event(&s.m, &s.eq, "daos_kv_get", || {
+        accepted(s.eq.kv_get(&s.kv, "k", vec![0u8; 8]))
+    });
+    let q = carries_the_event(&s.m, &s.eq, "daos_kv_get", || {
+        accepted(s.eq.kv_get(&s.kv, "k", Vec::new()))
+    });
+    let p = carries_the_event(&s.m, &s.eq, "daos_kv_put", || {
+        accepted(s.eq.kv_put(&s.kv, "j", vec![2u8; 3]))
+    });
+    let r = carries_the_event(&s.m, &s.eq, "daos_kv_remove", || {
+        accepted(s.eq.kv_remove(&s.kv, "j"))
+    });
+    s.m.fail_completion("daos_kv_remove", -1005);
+    let failing = accepted(s.eq.kv_remove(&s.kv, "j"));
+    hold.release_all();
+    assert_eq!(reap(g).result.unwrap(), Some(4));
+    assert!(matches!(
+        reap(q).result,
+        Err(Error::BufferTooSmall { needed: 4, .. })
+    ));
+    reap(p).result.unwrap();
+    reap(r).result.unwrap();
+    assert_eq!(
+        daos_code(&reap(failing).result.unwrap_err()),
+        ("daos_kv_remove", 1005)
+    );
+}
+
+#[test]
+fn kv_failure_belongs_to_the_next_submitted_call() {
+    for op in KV_OPS {
+        let s = ksetup(&caller());
+        s.kv.put(None, "k", &pattern(4, 1)).unwrap();
+        let hold = s.m.hold_completions();
+        // The first is submitted before the failure is set.
+        if op == "daos_kv_get" {
+            let first = accepted(s.eq.kv_get(&s.kv, "k", vec![0u8; 8]));
+            s.m.fail_completion(op, -1005);
+            let second = accepted(s.eq.kv_get(&s.kv, "k", vec![0u8; 8]));
+            hold.release_all();
+            assert_eq!(reap(first).result.unwrap(), Some(4));
+            assert_eq!(daos_code(&reap(second).result.unwrap_err()), (op, 1005));
+        } else if op == "daos_kv_put" {
+            let first = accepted(s.eq.kv_put(&s.kv, "a", vec![3u8; 2]));
+            s.m.fail_completion(op, -1005);
+            let second = accepted(s.eq.kv_put(&s.kv, "b", vec![3u8; 2]));
+            hold.release_all();
+            reap(first).result.unwrap();
+            assert_eq!(daos_code(&reap(second).result.unwrap_err()), (op, 1005));
+            assert_eq!(s.kv.get(None, "a").unwrap(), Some(vec![3u8; 2]));
+            assert_eq!(s.kv.get(None, "b").unwrap(), None);
+        } else {
+            let first = accepted(s.eq.kv_remove(&s.kv, "k"));
+            s.m.fail_completion(op, -1005);
+            let second = accepted(s.eq.kv_remove(&s.kv, "k"));
+            hold.release_all();
+            reap(first).result.unwrap();
+            assert_eq!(daos_code(&reap(second).result.unwrap_err()), (op, 1005));
+            assert_eq!(s.kv.get(None, "k").unwrap(), None);
+        }
+    }
+}
+
+#[test]
+fn kv_no_handle_marks_the_connection() {
+    for op in KV_OPS {
+        let s = ksetup(&caller());
+        s.m.fail_completion(op, -1002);
+        assert!(kv_each(&s, op).unwrap_err().is_no_handle());
+        assert!(s.c.conn.native.own_suspect(), "{op}: completion");
+
+        let s = ksetup(&caller());
+        s.m.fail_next(op, -1002);
+        let e = match op {
+            "daos_kv_get" => refused(s.eq.kv_get(&s.kv, "k", vec![0u8; 8])).error,
+            "daos_kv_put" => refused(s.eq.kv_put(&s.kv, "k", vec![1u8; 4])).error,
+            _ => refused(s.eq.kv_remove(&s.kv, "k")).error,
+        };
+        assert!(e.is_no_handle(), "{e:?}");
+        assert!(s.c.conn.native.own_suspect(), "{op}: refused call");
+    }
+}
+
+#[test]
+fn kv_never_launched_gives_everything_back() {
+    for op in KV_OPS {
+        let s = ksetup(&caller());
+        s.m.fail_next(op, -1009);
+        let e = match op {
+            "daos_kv_get" => {
+                let buf = vec![0u8; 8];
+                let p = buf.as_ptr();
+                let r = refused(s.eq.kv_get(&s.kv, "k", buf));
+                assert_eq!(r.buf.as_ptr(), p);
+                r.error
+            }
+            "daos_kv_put" => {
+                let buf = vec![1u8; 4];
+                let p = buf.as_ptr();
+                let r = refused(s.eq.kv_put(&s.kv, "k", buf));
+                assert_eq!(r.buf.as_ptr(), p);
+                r.error
+            }
+            _ => refused(s.eq.kv_remove(&s.kv, "k")).error,
+        };
+        assert_eq!(daos_code(&e), (op, 1009));
+        assert_eq!(s.m.calls("daos_event_init"), s.m.calls("daos_event_fini"));
+        assert!(s.eq.inner().lock().table.is_empty());
+        assert_eq!(s.c.conn.gate().leases(), 0);
+        s.c.close(ZERO).unwrap();
+    }
+}
+
+#[test]
+fn closed_kv_handle_is_closed_by_the_helper() {
+    for mode in MODES {
+        let s = ksetup(&EqOptions::new().reaper(mode));
+        let kv = kv_of(&s.c);
+        let hold = s.m.hold_completions();
+        let op = accepted(s.eq.kv_put(&kv, "k", vec![1u8; 4]));
+        kv.close().unwrap();
+        assert_eq!(s.m.calls("daos_kv_close"), 0);
+        hold.release_all();
+        done(op.wait(T5)).result.unwrap();
+        assert!(until(|| s.m.calls("daos_kv_close") == 1));
+        assert!(until(|| s.m.stats().deferred_pending == 0));
+        all_on_the_helper(&s.m, "daos_kv_close", 1);
+        assert_eq!(s.m.stats().deferred_release_errors, 0);
+    }
+}
+
+/// A get submitted from a function that returns: the key string of the
+/// caller is gone before the operation runs.
+fn get_with_a_key_of_its_own(s: &KSetup, key: String) -> Op<Option<usize>, Vec<u8>> {
+    let op = accepted(s.eq.kv_get(&s.kv, &key, vec![0u8; 8]));
+    drop(key);
+    op
+}
+
+#[test]
+fn kv_key_outlives_the_submit() {
+    let s = ksetup(&caller());
+    s.kv.put(None, "alpha", &pattern(3, 1)).unwrap();
+    s.kv.put(None, "beta", &pattern(5, 2)).unwrap();
+    let hold = s.m.hold_completions();
+    let op = get_with_a_key_of_its_own(&s, String::from("beta"));
+    // Memory the key used may be taken by another string now.
+    let other = String::from("alpha");
+    hold.release_all();
+    let d = reap(op);
+    assert_eq!(d.result.unwrap(), Some(5));
+    assert_eq!(&d.buf[..5], &pattern(5, 2)[..]);
+    drop(other);
+}
+
+#[test]
+fn kv_submit_and_completion_without_a_common_lock() {
+    let s = ksetup(&caller());
+    s.kv.put(None, "k", &pattern(6, 3)).unwrap();
+    let outside = s.m.complete_outside();
+    for _ in 0..20 {
+        let d = reap(accepted(s.eq.kv_get(&s.kv, "k", vec![0u8; 8])));
+        assert_eq!(d.result.unwrap(), Some(6));
+        assert_eq!(&d.buf[..6], &pattern(6, 3)[..]);
+    }
+    drop(outside);
+    assert_eq!(s.eq.stats().failed, 0);
+}
+
+#[test]
+fn kv_buffer_methods_are_called_once() {
+    let s = ksetup(&caller());
+    s.kv.put(None, "k", &pattern(4, 1)).unwrap();
+    let b = TestBuf::new(vec![0u8; 8]);
+    let c = b.counts.clone();
+    let d = reap(accepted(s.eq.kv_get(&s.kv, "k", b)));
+    assert_eq!(d.result.unwrap(), Some(4));
+    assert_eq!(c.get(), (1, 1, 0));
+    let b = TestBuf::new(Vec::new());
+    let c = b.counts.clone();
+    reap(accepted(s.eq.kv_get(&s.kv, "k", b)))
+        .result
+        .unwrap_err();
+    assert_eq!(c.get(), (1, 0, 0));
 }

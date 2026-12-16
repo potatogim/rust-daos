@@ -696,11 +696,15 @@ DAOS client returns `DER_NOSYS` for them).
 With feature `eq`, `daos::eq::Eq` is a DAOS event queue (`daos_eq_create`).
 `Eq::read_at` and `Eq::write_at` submit a file read or write to it, and
 `Eq::array_read_at` and `Eq::array_write_at` an array read or write of one
-range; each returns an `Op` at once. An `Op` is a future that needs no
+range, and `Eq::kv_get`, `Eq::kv_put` and `Eq::kv_remove` a KV call; each
+returns an `Op` at once. An `Op` is a future that needs no
 runtime; `Op::wait` waits for it without an executor. An operation takes
 no transaction and returns the value and the error of its blocking call
-(`File::read_at`, `File::write_all_at`, `Array::read_at` and
-`Array::write_at` with no transaction). A queue works with the in-memory
+(`File::read_at`, `File::write_all_at`, `Array::read_at`,
+`Array::write_at`, `Kv::get_into`, `Kv::put` and `Kv::remove` with no
+transaction). An empty buffer given to `kv_get` asks for the size of the
+value, and a buffer that is too small comes back with
+`Error::BufferTooSmall`. A `kv_remove` has no buffer. A queue works with the in-memory
 backend and with a loaded DAOS library; file reads and writes through a
 queue were run against DAOS 2.8.1.
 
@@ -773,23 +777,23 @@ ended at the deadline is `Error::TimedOut`, and a later `close` returns its
 outcome; a failed destroy is not tried again and is counted in
 `stats().queues_leaked`. `Dfs::close` and `Container::close` are `Busy` while
 operations of the mount run; `File::close` returns `Ok` and the file is
-released when its last operation completed. In the same way an array handle
-can be closed or dropped while its operations run: `Array::close` returns
-`Ok`, the handle is closed after the last of them completed, and
-`Container::close` is `Busy` meanwhile. Normally the helper thread closes
-it after the last operation, and a failure of that close is counted in
-`stats().deferred_release_errors`. A close of its container can come
-first: `Container::close` closes the remaining handles of the container on
-its own thread and returns a failure of such a close, and `close_all` hands
-the close of each container to the helper thread, waits for it and reports
-such a failure in its `CloseReport`. Neither of these counts in
-`deferred_release_errors`. A queue dropped in caller mode
+released when its last operation completed. In the same way an array or KV
+handle can be closed or dropped while its operations run: `Array::close`
+and `Kv::close` return `Ok`, the handle is closed after the last of them
+completed, and `Container::close` is `Busy` meanwhile. Normally the helper
+thread closes it after the last operation, and a failure of that close is
+counted in `stats().deferred_release_errors`. A close of its container can
+come first: `Container::close` closes the remaining handles of the
+container on its own thread and returns a failure of such a close, and
+`close_all` hands the close of each container to the helper thread, waits
+for it and reports such a failure in its `CloseReport`. Neither of these
+counts in `deferred_release_errors`. A queue dropped in caller mode
 with operations in flight and no `Op` left can never be reaped and stays
 open (`stats().queues_open`, `remaining.queues`). When `daos_event_fini`
 fails, the library still owns the event: the operation resolves to that
 error (`Waited::Lost` from `wait`), and its buffer, its mount and its queue
-(for an array operation: its buffer, the array handle, the lease on its
-container and its queue) are kept for the life of the process
+(for an array or KV operation: its buffer, the object handle, the lease on
+its container and its queue) are kept for the life of the process
 (`EqStats::stuck`).
 
 `close_all` and `shutdown` refuse new queues and new submits while they run

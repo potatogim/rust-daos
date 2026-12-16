@@ -78,6 +78,26 @@ pub(crate) use daos::PosixAttr;
 
 use objects::{ObjKind, Partial};
 
+/// The completing thread of [`MemDfs::complete_outside`]; dropping it
+/// stops the thread and gives the launches back to the queues.
+#[cfg(all(test, feature = "mock", feature = "eq"))]
+pub(crate) struct OutsideCompleter {
+    m: Arc<MemDfs>,
+    outside: Arc<events::Outside>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(all(test, feature = "mock", feature = "eq"))]
+impl Drop for OutsideCompleter {
+    fn drop(&mut self) {
+        self.m.events.set_outside(None);
+        self.outside.stop();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// The in-memory backend under the name used for the object API.
 pub type MemDaos = MemDfs;
 
@@ -1061,7 +1081,9 @@ impl MemDfs {
 
     /// Make the next call of `op` return `rc` (an errno for `dfs_*`, a
     /// negative DER code for `daos_*`). `op` is the exported C name, for
-    /// example `"daos_pool_connect2"` or `"dfs_mount"`.
+    /// example `"daos_pool_connect2"` or `"dfs_mount"`. A call with an
+    /// event returns `rc` before the event is touched, as a call the
+    /// library never launched does.
     pub fn fail_next(&self, op: &str, rc: i32) {
         self.fail_nth(op, 0, rc, 1);
     }
@@ -1306,6 +1328,47 @@ impl MemDfs {
         self.events.hold_lock(held, go);
     }
 
+    /// Complete every operation launched from now on on a thread of its
+    /// own, until the returned value is dropped. One operation at a time.
+    ///
+    /// The thread is started here, before any submit, and waits on one
+    /// slot. A launch fills that slot as its last step and touches nothing
+    /// of the backend afterwards. The thread takes the work, runs the body
+    /// of the call, which writes the size and the value bytes through the
+    /// addresses the call was given, and only then takes the lock of the
+    /// events and marks the event complete. So the lock of the events is
+    /// the one edge from this thread to the submitting thread, and a test
+    /// that reads the kind of an operation between its native call and the
+    /// first time the submitting thread takes that lock races with the
+    /// write. `kv_submit_and_completion_without_a_common_lock` depends on
+    /// these two properties.
+    #[cfg(all(test, feature = "eq"))]
+    pub(crate) fn complete_outside(self: &Arc<Self>) -> OutsideCompleter {
+        let outside = Arc::new(events::Outside::default());
+        let m = Arc::clone(self);
+        let o = Arc::clone(&outside);
+        let thread = std::thread::Builder::new()
+            .name("mock-completer".into())
+            .spawn(move || {
+                while let Some((cookie, addr, p)) = o.take() {
+                    let rc = match p.fixed() {
+                        Some(rc) => rc,
+                        // SAFETY: the pointers of a checked call whose
+                        // operation the library still owns.
+                        None => unsafe { m.run_io(&p) },
+                    };
+                    m.events.complete_outside(cookie, addr, rc);
+                }
+            })
+            .expect("the completing thread starts");
+        self.events.set_outside(Some(Arc::clone(&outside)));
+        OutsideCompleter {
+            m: Arc::clone(self),
+            outside,
+            thread: Some(thread),
+        }
+    }
+
     /// Hold the completions of the operations launched from now on until
     /// the returned value lets them go or is dropped (feature `eq`).
     #[cfg(feature = "eq")]
@@ -1328,14 +1391,18 @@ impl MemDfs {
     }
 
     /// The next call of `op` with an event is accepted and completes with
-    /// `rc`, without touching the file (feature `eq`).
+    /// `rc` without running its body (feature `eq`). The call takes the
+    /// failure when it is launched, so an operation of `op` launched
+    /// earlier and still running is not affected. A blocking call does not
+    /// take it.
     #[cfg(feature = "eq")]
     pub fn fail_completion(&self, op: &str, rc: i32) {
         self.events.fail_completion(op, rc);
     }
 
     /// The next call of `op` with an event returns 0, stores `rc` in the
-    /// event and launches nothing (feature `eq`).
+    /// event and launches nothing (feature `eq`). A blocking call does not
+    /// take it.
     #[cfg(feature = "eq")]
     pub fn leave_unlaunched(&self, op: &str, rc: i32) {
         self.events.leave_unlaunched(op, rc);
@@ -1877,6 +1944,24 @@ impl MemDfs {
     /// The pointers of `p` are those of the checked call and still valid.
     #[cfg(feature = "eq")]
     unsafe fn run_io(&self, p: &events::Pending) -> c_int {
+        let none = crate::sys::DAOS_TX_NONE;
+        let oh = daos_handle_t { cookie: p.args[0] };
+        let key = p.args[1] as *const c_char;
+        match p.op {
+            // SAFETY (the three KV calls): as the caller promises; the key,
+            // the size and the buffer are read and written now, at
+            // completion, as the library uses them while it runs.
+            "daos_kv_get" => {
+                let (size, buf) = (p.args[2] as *mut u64, p.args[3] as *mut u8);
+                return unsafe { self.daos.lock().kv_get(oh, none, key, size, buf) };
+            }
+            "daos_kv_put" => {
+                let (len, value) = (p.args[2], p.args[3] as *const u8);
+                return unsafe { self.daos.lock().kv_put(oh, none, 0, key, len, value) };
+            }
+            "daos_kv_remove" => return unsafe { self.daos.lock().kv_remove(oh, none, key) },
+            _ => {}
+        }
         if let "daos_array_read" | "daos_array_write" = p.op {
             let oh = daos_handle_t { cookie: p.args[0] };
             let iod = p.args[1] as *mut daos_array_iod_t;
@@ -1915,6 +2000,29 @@ impl MemDfs {
         }
         // SAFETY: as the caller promises.
         unsafe { self.write_io(&mut st, obj, sgl, start, end, p.partial) }
+    }
+
+    /// A KV call with an event: launched, with the body run at completion.
+    /// `args` are the handle, the key and two values of the call. The crate
+    /// submits without a transaction and without flags; a call with either
+    /// is refused as the library refuses an event it cannot take.
+    #[cfg(feature = "eq")]
+    fn launch_kv(
+        &self,
+        ev: *mut c_void,
+        op: &'static str,
+        th: daos_handle_t,
+        flags: u64,
+        args: [u64; 4],
+    ) -> c_int {
+        if th.cookie != 0 || flags != 0 || args[1] == 0 {
+            return -daos::DER_INVAL;
+        }
+        let p = events::Pending::new(op, args, None);
+        // SAFETY: the body runs while the library keeps the key, the size
+        // and the buffer of the operation.
+        self.events
+            .launch(ev.cast(), op, p, &|p| unsafe { self.run_io(p) })
     }
 
     /// An array call with an event: launched, with the body run at
@@ -2638,10 +2746,12 @@ unsafe impl Raw for MemDfs {
     }
 
     unsafe fn daos_kv_close(&self, oh: daos_handle_t, _ev: *mut c_void) -> c_int {
-        if let Some(rc) = self.enter("daos_kv_close") {
-            return rc;
-        }
-        self.daos.lock().obj_close(oh, ObjKind::Kv)
+        self.logged("daos_kv_close", oh.cookie, || {
+            if let Some(rc) = self.enter("daos_kv_close") {
+                return rc;
+            }
+            self.daos.lock().obj_close(oh, ObjKind::Kv)
+        })
     }
 
     unsafe fn daos_kv_destroy(
@@ -2664,11 +2774,18 @@ unsafe impl Raw for MemDfs {
         key: *const c_char,
         size: u64,
         buf: *const c_void,
-        _ev: *mut c_void,
+        ev: *mut c_void,
     ) -> c_int {
         if let Some(rc) = self.enter_tx("daos_kv_put", th) {
             return rc;
         }
+        #[cfg(feature = "eq")]
+        if !ev.is_null() {
+            let args = [oh.cookie, key as u64, size, buf as u64];
+            return self.launch_kv(ev, "daos_kv_put", th, flags, args);
+        }
+        #[cfg(not(feature = "eq"))]
+        let _ = ev;
         // SAFETY: pointers from the caller.
         unsafe {
             self.daos
@@ -2681,15 +2798,25 @@ unsafe impl Raw for MemDfs {
         &self,
         oh: daos_handle_t,
         th: daos_handle_t,
-        _flags: u64,
+        flags: u64,
         key: *const c_char,
         size: *mut u64,
         buf: *mut c_void,
-        _ev: *mut c_void,
+        ev: *mut c_void,
     ) -> c_int {
         if let Some(rc) = self.enter_tx("daos_kv_get", th) {
             return rc;
         }
+        #[cfg(feature = "eq")]
+        if !ev.is_null() {
+            if size.is_null() {
+                return -daos::DER_INVAL;
+            }
+            let args = [oh.cookie, key as u64, size as u64, buf as u64];
+            return self.launch_kv(ev, "daos_kv_get", th, flags, args);
+        }
+        #[cfg(not(feature = "eq"))]
+        let _ = (ev, flags);
         // SAFETY: pointers from the caller.
         unsafe { self.daos.lock().kv_get(oh, th, key, size, buf.cast()) }
     }
@@ -2698,13 +2825,20 @@ unsafe impl Raw for MemDfs {
         &self,
         oh: daos_handle_t,
         th: daos_handle_t,
-        _flags: u64,
+        flags: u64,
         key: *const c_char,
-        _ev: *mut c_void,
+        ev: *mut c_void,
     ) -> c_int {
         if let Some(rc) = self.enter_tx("daos_kv_remove", th) {
             return rc;
         }
+        #[cfg(feature = "eq")]
+        if !ev.is_null() {
+            let args = [oh.cookie, key as u64, 0, 0];
+            return self.launch_kv(ev, "daos_kv_remove", th, flags, args);
+        }
+        #[cfg(not(feature = "eq"))]
+        let _ = (ev, flags);
         // SAFETY: pointers from the caller.
         unsafe { self.daos.lock().kv_remove(oh, th, key) }
     }

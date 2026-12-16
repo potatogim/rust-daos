@@ -46,7 +46,8 @@ use std::ffi::CString;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::conn::require;
+use crate::array::noted;
+use crate::conn::{require, Native};
 use crate::cont::Container;
 use crate::error::{Error, Result};
 use crate::handles::Kind;
@@ -74,11 +75,75 @@ impl fmt::Debug for Kv {
     }
 }
 
-fn ckey(key: &str) -> Result<CString> {
+pub(crate) fn ckey(key: &str) -> Result<CString> {
     if key.is_empty() {
         return Err(Error::InvalidArgument("keys must not be empty"));
     }
     CString::new(key).map_err(|_| Error::InvalidArgument("keys must not contain NUL"))
+}
+
+/// The value of a put that would read like an absent key.
+pub(crate) fn check_value(len: usize) -> Result<()> {
+    if len == 0 {
+        return Err(Error::InvalidArgument(
+            "empty values read like absent keys; use remove",
+        ));
+    }
+    Ok(())
+}
+
+/// What a `daos_kv_get` that returned or completed with `rc` gives, with
+/// the size the library wrote. `cap` is the length of the destination, or
+/// `None` for a size query (no buffer): then a present key is
+/// [`Error::BufferTooSmall`] with its size. The blocking read and a read
+/// through an event queue use this one mapping.
+pub(crate) fn get_result(
+    native: &Native,
+    rc: i32,
+    size: u64,
+    cap: Option<u64>,
+) -> Result<Option<usize>> {
+    let Some(cap) = cap else {
+        return match (rc, size) {
+            (0, 0) => Ok(None),
+            (0, n) => Err(Error::BufferTooSmall {
+                op: "daos_kv_get",
+                needed: n,
+            }),
+            (rc, _) => Err(noted(native, Error::daos("daos_kv_get", rc))),
+        };
+    };
+    match rc {
+        0 if size > cap => Err(Error::BufferTooSmall {
+            op: "daos_kv_get",
+            needed: size,
+        }),
+        0 if size == 0 => Ok(None),
+        0 => Ok(Some(size as usize)),
+        DER_REC2BIG => Err(Error::BufferTooSmall {
+            op: "daos_kv_get",
+            needed: if size > cap { size } else { 0 },
+        }),
+        rc => Err(noted(native, Error::daos("daos_kv_get", rc))),
+    }
+}
+
+/// What a `daos_kv_put` without a condition that returned or completed
+/// with `rc` gives, for the blocking put and a put through an event queue.
+pub(crate) fn put_result(native: &Native, rc: i32) -> Result<()> {
+    match rc {
+        0 => Ok(()),
+        rc => Err(noted(native, Error::daos("daos_kv_put", rc))),
+    }
+}
+
+/// What a `daos_kv_remove` that returned or completed with `rc` gives, for
+/// the blocking remove and a remove through an event queue.
+pub(crate) fn remove_result(native: &Native, rc: i32) -> Result<()> {
+    match rc {
+        0 => Ok(()),
+        rc => Err(noted(native, Error::daos("daos_kv_remove", rc))),
+    }
 }
 
 impl Kv {
@@ -90,6 +155,12 @@ impl Kv {
     /// The object handle cookie, for diagnostics and logs.
     pub fn as_raw(&self) -> u64 {
         self.inner.oh.cookie
+    }
+
+    /// The shared handle.
+    #[cfg(feature = "eq")]
+    pub(crate) fn obj(&self) -> &Arc<ObjInner> {
+        &self.inner
     }
 
     fn call(
@@ -108,11 +179,7 @@ impl Kv {
 
     fn put_flags(&self, tx: Option<&Tx<'_>>, key: &str, value: &[u8], flags: u64) -> Result<i32> {
         let k = ckey(key)?;
-        if value.is_empty() {
-            return Err(Error::InvalidArgument(
-                "empty values read like absent keys; use remove",
-            ));
-        }
+        check_value(value.len())?;
         let inner = &self.inner;
         // SAFETY: live handle (gate held in `call`); NUL-terminated key and
         // the caller's value, alive for the blocking call; libdaos only reads
@@ -132,10 +199,8 @@ impl Kv {
 
     /// Store `value` under `key` (`daos_kv_put`).
     pub fn put(&self, tx: Option<&Tx<'_>>, key: &str, value: &[u8]) -> Result<()> {
-        match self.put_flags(tx, key, value, 0)? {
-            0 => Ok(()),
-            rc => Err(self.inner.cont.noted(Error::daos("daos_kv_put", rc))),
-        }
+        let rc = self.put_flags(tx, key, value, 0)?;
+        put_result(&self.inner.cont.native, rc)
     }
 
     /// Store `value` only when `key` does not exist
@@ -180,10 +245,11 @@ impl Kv {
 
     /// Size of the value of `key`; `None` when absent (or empty).
     pub fn size(&self, tx: Option<&Tx<'_>>, key: &str) -> Result<Option<u64>> {
-        match self.raw_get(tx, key, None)? {
-            (0, 0) => Ok(None),
-            (0, n) => Ok(Some(n)),
-            (rc, _) => Err(self.inner.cont.noted(Error::daos("daos_kv_get", rc))),
+        let (rc, size) = self.raw_get(tx, key, None)?;
+        match get_result(&self.inner.cont.native, rc, size, None) {
+            Ok(_) => Ok(None),
+            Err(Error::BufferTooSmall { needed, .. }) => Ok(Some(needed)),
+            Err(e) => Err(e),
         }
     }
 
@@ -224,30 +290,15 @@ impl Kv {
         key: &str,
         buf: &mut [u8],
     ) -> Result<Option<usize>> {
-        if buf.is_empty() {
-            return match self.size(tx, key)? {
-                None => Ok(None),
-                Some(n) => Err(Error::BufferTooSmall {
-                    op: "daos_kv_get",
-                    needed: n,
-                }),
-            };
-        }
-        let cap = buf.len() as u64;
-        let (rc, size) = self.raw_get(tx, key, Some(buf))?;
-        match rc {
-            0 if size > cap => Err(Error::BufferTooSmall {
-                op: "daos_kv_get",
-                needed: size,
-            }),
-            0 if size == 0 => Ok(None),
-            0 => Ok(Some(size as usize)),
-            DER_REC2BIG => Err(Error::BufferTooSmall {
-                op: "daos_kv_get",
-                needed: if size > cap { size } else { 0 },
-            }),
-            rc => Err(self.inner.cont.noted(Error::daos("daos_kv_get", rc))),
-        }
+        let (rc, size, cap) = if buf.is_empty() {
+            let (rc, size) = self.raw_get(tx, key, None)?;
+            (rc, size, None)
+        } else {
+            let cap = buf.len() as u64;
+            let (rc, size) = self.raw_get(tx, key, Some(buf))?;
+            (rc, size, Some(cap))
+        };
+        get_result(&self.inner.cont.native, rc, size, cap)
     }
 
     /// Remove `key` (`daos_kv_remove`).
@@ -261,10 +312,7 @@ impl Kv {
                 .backend
                 .daos_kv_remove(inner.oh, th, 0, k.as_ptr(), std::ptr::null_mut())
         })?;
-        match rc {
-            0 => Ok(()),
-            rc => Err(self.inner.cont.noted(Error::daos("daos_kv_remove", rc))),
-        }
+        remove_result(&self.inner.cont.native, rc)
     }
 
     /// The keys (`daos_kv_list`); order unspecified. [`Error::Unsupported`]

@@ -3182,6 +3182,86 @@ mod queues {
         assert_eq!(ctl.live_objs(), 0);
     }
 
+    /// The wait for an operation without a value, for later.
+    fn done_unit<B: 'static>(op: Op<(), B>) -> Box<dyn FnOnce() -> Result<(), Error>> {
+        Box::new(move || done(op).0)
+    }
+
+    pub(crate) fn eq_kv_io_through_the_library() {
+        init_mock(MockVariant::Full);
+        let ctl = MockCtl::open(MockVariant::Full);
+        let c = Container::open("pool", "eq-kv").unwrap();
+        let kv = c
+            .kv(
+                super::new_oid(&c, ObjectType::KvHashed),
+                OpenMode::ReadWrite,
+            )
+            .unwrap();
+        for (m, reaper) in MODES.into_iter().enumerate() {
+            let q = queue(reaper);
+            let value = pattern(40 + m as u64, 24);
+            // Completions held: the library reads the key after the submit
+            // returned, and the key string of the caller is gone by then.
+            ctl.eq_hold(true);
+            let key = format!("key-{m}");
+            let put = q.kv_put(&kv, &key, value.clone()).unwrap();
+            drop(key);
+            ctl.eq_hold(false);
+            ctl.eq_release(0);
+            done(put).0.unwrap();
+            let key = format!("key-{m}");
+            // The library read the key after the caller's string was gone:
+            // the value is under that key, and not under "key-x".
+            assert_eq!(kv.get(None, &key).unwrap(), Some(value.clone()));
+            assert_eq!(kv.get(None, "key-x").unwrap(), None);
+            for len in [32usize, 24, 8, 0] {
+                let (r, back) = done(q.kv_get(&kv, &key, vec![0xEEu8; len]).unwrap());
+                let mut twin = vec![0xEEu8; len];
+                let blocking = kv.get_into(None, &key, &mut twin);
+                assert_eq!(format!("{r:?}"), format!("{blocking:?}"), "{len}");
+                assert_eq!(back, twin, "{len}");
+            }
+            done(q.kv_remove(&kv, &key).unwrap()).0.unwrap();
+            assert_eq!(kv.get(None, &key).unwrap(), None);
+            let (r, _) = done(q.kv_get(&kv, &key, vec![0u8; 8]).unwrap());
+            assert_eq!(r.unwrap(), None);
+            q.close(T5).unwrap();
+        }
+        // A failure set while a call of the same function is held belongs
+        // to the next call submitted, not to the one that completes next.
+        let q = queue(Reaper::Caller);
+        kv.put(None, "a", &[1u8; 4]).unwrap();
+        for op in ["daos_kv_put", "daos_kv_get", "daos_kv_remove"] {
+            ctl.eq_hold(true);
+            let submit = || -> Box<dyn FnOnce() -> Result<(), Error>> {
+                match op {
+                    "daos_kv_put" => done_unit(q.kv_put(&kv, "b", vec![2u8; 3]).unwrap()),
+                    "daos_kv_get" => {
+                        let op = q.kv_get(&kv, "a", vec![0u8; 8]).unwrap();
+                        Box::new(move || done(op).0.map(|_| ()))
+                    }
+                    _ => done_unit(q.kv_remove(&kv, "b").unwrap()),
+                }
+            };
+            let first = submit();
+            ctl.eq_fail_completion(op, -1005);
+            let second = submit();
+            ctl.eq_hold(false);
+            ctl.eq_release(0);
+            first().unwrap();
+            match second() {
+                Err(Error::Daos { op: o, code, .. }) => assert_eq!((o, code.value()), (op, 1005)),
+                other => panic!("{op}: {other:?}"),
+            }
+        }
+        q.close(T5).unwrap();
+        assert_eq!(ctl.live_events(), 0);
+        assert_eq!(ctl.calls("daos_event_init"), ctl.calls("daos_event_fini"));
+        drop(kv);
+        c.close(T).unwrap();
+        assert_eq!(ctl.live_objs(), 0);
+    }
+
     pub(crate) fn eq_closed_handle_through_the_library() {
         let (ctl, c, byte, cells) = arrays();
         let q = queue(Reaper::Caller);
@@ -4140,6 +4220,10 @@ fn main() {
         case(
             "eq_array_io_through_the_library",
             queues::eq_array_io_through_the_library,
+        ),
+        case(
+            "eq_kv_io_through_the_library",
+            queues::eq_kv_io_through_the_library,
         ),
         case(
             "eq_closed_handle_through_the_library",

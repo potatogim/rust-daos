@@ -1602,7 +1602,7 @@ fn tests_without_a_blocking_poll_are_not_counted() {
 fn kind_is_not_borrowed_again_while_the_library_has_it() {
     use super::block::Block;
     use super::file::FileRead;
-    use super::obj::{ArrayReadOp, ArrayWriteOp};
+    use super::obj::{ArrayReadOp, ArrayWriteOp, KvGetOp, KvPutOp, KvRemoveOp};
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     fn message(r: std::thread::Result<()>) -> String {
@@ -1722,5 +1722,59 @@ fn kind_is_not_borrowed_again_while_the_library_has_it() {
         done(w.wait(ZERO)).result.unwrap();
         assert_eq!(a.eq.stats().failed, 0);
         assert_eq!(a.eq.in_flight(), 0);
+
+        // The KV kinds: held, released from another thread, inline.
+        let k = super::obj_tests::ksetup(&EqOptions::new().reaper(mode));
+        let hold = k.m.hold_completions();
+        let p = accepted(k.eq.kv_put(&k.kv, "k", pattern(6, 3)));
+        let g = accepted(k.eq.kv_get(&k.kv, "k", vec![0u8; 8]));
+        let rm = accepted(k.eq.kv_remove(&k.kv, "j"));
+        let blocks: Vec<_> = {
+            let t = k.eq.inner().lock();
+            assert_eq!(t.table.len(), 3);
+            t.table.values().map(|e| e.block.clone()).collect()
+        };
+        let of =
+            |at: std::ptr::NonNull<_>| blocks.iter().find(|b| b.as_ptr() == at).unwrap().clone();
+        let pb = of(p.block().unwrap().as_ptr());
+        let gb = of(g.block().unwrap().as_ptr());
+        let rb = of(rm.block().unwrap().as_ptr());
+        drop(blocks);
+        let kind = message(catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: as above.
+            let _ = unsafe { Block::<KvPutOp<Vec<u8>>>::kind(&pb) };
+        })));
+        assert_eq!(kind, "the kind is with the library");
+        let parts = message(catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: as above.
+            let _ = unsafe { Block::<KvGetOp<Vec<u8>>>::parts(&gb) };
+        })));
+        assert_eq!(parts, "the kind is with the library");
+        let kind = message(catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: as above.
+            let _ = unsafe { Block::<KvRemoveOp>::kind(&rb) };
+        })));
+        assert_eq!(kind, "the kind is with the library");
+        drop((pb, gb, rb));
+        std::thread::spawn(move || {
+            hold.release_all();
+            drop(hold);
+        })
+        .join()
+        .unwrap();
+        done(p.wait(T5)).result.unwrap();
+        let d = done(g.wait(T5));
+        assert_eq!(d.result.unwrap(), Some(6));
+        assert_eq!(&d.buf[..6], &pattern(6, 3)[..]);
+        done(rm.wait(T5)).result.unwrap();
+        k.m.complete_inline(true);
+        let g = accepted(k.eq.kv_get(&k.kv, "k", vec![0u8; 8]));
+        assert!(g.is_done());
+        assert_eq!(done(g.wait(ZERO)).result.unwrap(), Some(6));
+        let rm = accepted(k.eq.kv_remove(&k.kv, "k"));
+        assert!(rm.is_done());
+        done(rm.wait(ZERO)).result.unwrap();
+        assert_eq!(k.eq.stats().failed, 0);
+        assert_eq!(k.eq.in_flight(), 0);
     }
 }

@@ -63,6 +63,12 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    /// The result set by `fail_completion`, which replaces the body.
+    #[cfg(all(test, feature = "mock"))]
+    pub(super) fn fixed(&self) -> Option<c_int> {
+        self.fixed
+    }
+
     pub(super) fn new(op: &'static str, args: [u64; 4], partial: Option<(u64, c_int)>) -> Pending {
         Pending {
             op,
@@ -103,6 +109,53 @@ struct Shared {
     /// that event was initialised on.
     #[cfg(all(test, feature = "mock"))]
     launches: Vec<(String, usize, u64)>,
+    /// Set while a thread outside the queues completes the operations.
+    #[cfg(all(test, feature = "mock"))]
+    outside: Option<Arc<Outside>>,
+}
+
+/// The one place where a launch hands its operation to the completing
+/// thread of [`MemDfs::complete_outside`](super::MemDfs): the queue, the
+/// address of the event and the work.
+#[cfg(all(test, feature = "mock"))]
+#[derive(Default)]
+pub(super) struct Outside {
+    /// The operation handed over, and whether the thread is to stop.
+    m: Mutex<(Option<Job>, bool)>,
+    cv: Condvar,
+}
+
+/// The queue, the address of the event and the work of one operation.
+#[cfg(all(test, feature = "mock"))]
+pub(super) type Job = (u64, usize, Pending);
+
+#[cfg(all(test, feature = "mock"))]
+impl Outside {
+    fn fill(&self, job: Job) {
+        let mut g = self.m.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(g.0.is_none(), "one operation at a time completes outside");
+        g.0 = Some(job);
+        self.cv.notify_all();
+    }
+
+    /// The next operation, or `None` once `stop` was called.
+    pub(super) fn take(&self) -> Option<Job> {
+        let mut g = self.m.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = g.0.take() {
+                return Some(job);
+            }
+            if g.1 {
+                return None;
+            }
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    pub(super) fn stop(&self) {
+        self.m.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.cv.notify_all();
+    }
 }
 
 /// The queues of one backend.
@@ -131,6 +184,8 @@ impl Default for Events {
                 destroy_flags: Vec::new(),
                 #[cfg(all(test, feature = "mock"))]
                 launches: Vec::new(),
+                #[cfg(all(test, feature = "mock"))]
+                outside: None,
             }),
             cv: Condvar::new(),
         }
@@ -355,6 +410,18 @@ impl Events {
         let addr = ev as usize;
         // SAFETY: the caller's event.
         unsafe { record(ev)[0] = RUNNING };
+        #[cfg(all(test, feature = "mock"))]
+        if let Some(outside) = sh.outside.clone() {
+            sh.queues
+                .get_mut(&cookie)
+                .expect("checked above")
+                .running
+                .push(addr);
+            drop(sh);
+            // The last step: nothing of the backend is touched after it.
+            outside.fill((cookie, addr, p));
+            return 0;
+        }
         let q = sh.queues.get_mut(&cookie).expect("checked above");
         q.running.push(addr);
         q.pending.insert(addr, p);
@@ -363,6 +430,34 @@ impl Events {
         }
         self.cv.notify_all();
         0
+    }
+
+    /// From now on, or until `None` is set, launches hand their operations
+    /// to `outside` instead of the queues.
+    #[cfg(all(test, feature = "mock"))]
+    pub(super) fn set_outside(&self, outside: Option<Arc<Outside>>) {
+        self.lock().outside = outside;
+    }
+
+    /// The completing thread of `outside` ran the work of the operation at
+    /// `addr` of queue `cookie`: mark it complete with `rc`.
+    #[cfg(all(test, feature = "mock"))]
+    pub(super) fn complete_outside(&self, cookie: u64, addr: usize, rc: c_int) {
+        let mut sh = self.lock();
+        let q = sh
+            .queues
+            .get_mut(&cookie)
+            .expect("the queue of a running operation exists");
+        q.running.retain(|a| *a != addr);
+        let ev = addr as *mut daos_event_t;
+        // SAFETY: an event of this queue that the library still owns.
+        unsafe {
+            (*ev).ev_error = rc;
+            record(ev)[0] = COMPLETED;
+        }
+        q.completed.push_back(addr);
+        drop(sh);
+        self.cv.notify_all();
     }
 
     /// Complete the running operation at `addr`.

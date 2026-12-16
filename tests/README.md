@@ -5,7 +5,7 @@
 | unit tests (`cargo test --lib`) | nothing | Error mapping, error classes (`abi/error-classes.txt`), 0.1 predicate answers (`abi/predicates-v0.1.0.txt`), ABI comparison with `abi/`, key encoding, builders, oid decoding |
 | `mem_backend` | feature `mock` | DFS API over the in-memory backend |
 | `mem_daos` | feature `mock` | Pool, container, object, KV, array and transaction API over the in-memory backend |
-| `mem_eq` | features `mock` and `eq` | Asynchronous file reads and writes over the in-memory backend; no DAOS needed |
+| `mem_eq` | features `mock` and `eq` | Asynchronous file, array and KV operations over the in-memory backend; no DAOS needed |
 | `process` | feature `mock` | Fork rules, each case in a subprocess |
 | `dlopen_mock` | a C compiler | The dlopen path against the C mock pair in `tests/mock`, including the init state, the MR cache request, the strict option and, with feature `eq`, event queues through the loaded library |
 | `real_daos` | `DAOS_POOL`, `DAOS_CONT` (POSIX); a C compiler for one case | DFS against a real DAOS system; with feature `eq`, file reads and writes through event queues |
@@ -148,10 +148,11 @@ created balanced, which takes two `dfs_mount` calls.
 With feature `eq`, the `eq_` cases of `dlopen_mock` and
 `fork_child_refuses_queues` run the queue through the seven event queue
 functions of `libdaos_mock`. A call of `dfs_read`, `dfs_write`,
-`daos_array_read` or `daos_array_write` with an event is checked when it is
-made and runs when the event completes: the mock reads and writes the
-buffer, the scatter list, the array descriptor and the event then, so
-memory that the crate freed too early is touched after its free. The mock
+`daos_array_read`, `daos_array_write`, `daos_kv_get`, `daos_kv_put` or
+`daos_kv_remove` with an event is checked when it is made and runs when the
+event completes: the mock reads and writes the buffer, the scatter list,
+the array descriptor, the key, the size and the event then, so memory that
+the crate freed too early is touched after its free. The mock
 completes a running event when a thread makes progress for its queue
 (inside `daos_eq_poll`, or inside `daos_event_test` of any of its events),
 inside the submitting call, or on a thread of its own after a delay; the
@@ -228,6 +229,20 @@ failed` equal to it, `failed` 1 for the read-only write and 0 otherwise,
 no poll, test or finalisation error, nothing stuck, in flight or
 abandoned) and checks `queues_open` and `queues_leaked` after the last
 close.
+
+It also has `eq_kv_io`: KV calls through queues in both reaper modes on
+one object. Gets into a buffer that fits, one that is too small and an
+empty one, on a present and on a missing key, are each compared with the
+blocking `get_into` in result and buffer. The small put is checked by
+comparing its stored value with that of the same value put by the
+blocking call under another key; the 1 MiB put by a later get through the
+queue and a blocking get. Each put must give its buffer back unchanged. A
+remove of a present and of a missing key is compared with the blocking
+remove in result only. The queue checks are those of `eq_array_io`, with
+13 operations given an event per queue. The gets of the present key into
+10 bytes and into an empty buffer must give `BufferTooSmall`, the other
+gets their value or `None`; `failed` must be those 2, plus 1 when the
+blocking remove of the missing key fails.
 
 Variables: `RUST_DAOS_EQ_OPS`, the operations of the stress parts (2,000
 by default). `RUST_DAOS_EQ_LOG_DIR`, a directory where each case writes a

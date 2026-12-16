@@ -283,3 +283,59 @@ fn stuck_object_event_keeps_its_container() {
         }
     }
 }
+
+/// One KV call `op` through the queue of `s`, with a buffer that counts its
+/// drops for the get and the put.
+fn kv_submit_lost(s: &super::obj_tests::KSetup, op: &str, b: TestBuf) -> Error {
+    match op {
+        "daos_kv_get" => lost(s.eq.kv_get(&s.kv, "k", b)),
+        "daos_kv_put" => lost(s.eq.kv_put(&s.kv, "k", b)),
+        _ => {
+            drop(b);
+            lost(s.eq.kv_remove(&s.kv, "k"))
+        }
+    }
+}
+
+#[test]
+fn kv_never_launched_with_a_failed_fini() {
+    for op in ["daos_kv_put", "daos_kv_remove"] {
+        let s = super::obj_tests::ksetup(&caller());
+        let b = TestBuf::new(vec![1u8; 8]);
+        let c = b.counts.clone();
+        let submitted = s.eq.stats().submitted;
+        s.m.fail_next(op, -1009);
+        s.m.fail_next("daos_event_fini", -1012);
+        let e = kv_submit_lost(&s, op, b);
+        assert!(is_fini_error(&e), "{e:?}");
+        let st = s.eq.stats();
+        assert_eq!(st.submitted, submitted + 1, "{op}");
+        assert_eq!(st.stuck, 1, "{op}");
+        assert!(
+            matches!(s.c.close(ZERO), Err(Error::Busy { .. })),
+            "the stuck event keeps its container"
+        );
+        if op == "daos_kv_put" {
+            assert_eq!(c.drops(), 0);
+        }
+    }
+}
+
+#[test]
+fn kv_no_handle_refusal_with_a_failed_fini_marks_the_connection() {
+    for op in ["daos_kv_get", "daos_kv_put", "daos_kv_remove"] {
+        let s = super::obj_tests::ksetup(&caller());
+        assert!(!s.c.conn.native.own_suspect());
+        s.m.fail_next(op, -1002);
+        s.m.fail_next("daos_event_fini", -1012);
+        let b = TestBuf::new(vec![1u8; 8]);
+        let c = b.counts.clone();
+        let e = kv_submit_lost(&s, op, b);
+        assert!(is_fini_error(&e), "{e:?}");
+        assert!(s.c.conn.native.own_suspect(), "{op}");
+        assert_eq!(s.eq.stats().stuck, 1);
+        if op != "daos_kv_remove" {
+            assert_eq!(c.drops(), 0);
+        }
+    }
+}

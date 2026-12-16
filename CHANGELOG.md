@@ -176,6 +176,10 @@ minor-version change and are listed here.
 - Asynchronous array reads and writes (feature `eq`): `Eq::array_read_at`
   and `Eq::array_write_at`, one range of whole cells and no transaction per
   operation, with the result and the counters of the blocking calls.
+- Asynchronous key-value calls (feature `eq`): `Eq::kv_get`, `Eq::kv_put`
+  and `Eq::kv_remove`, without a transaction or a condition, with the
+  result of `Kv::get_into`, `Kv::put` and `Kv::remove`. An empty buffer
+  given to `kv_get` asks for the size of the value.
 - In-memory backend (feature `eq`): `MemDfs::hold_completions`,
   `complete_order`, `complete_inline`, `fail_completion`,
   `leave_unlaunched` and `queued_events`, `CompletionHold` and
@@ -199,13 +203,13 @@ minor-version change and are listed here.
   that still exist; they do not poll, close or destroy them.
 - The file and array counters of `Stats::io` also count asynchronous reads
   and writes, each operation once.
-- An array handle that is closed or dropped while an asynchronous operation
-  uses it is closed later, after the last such operation completed: on the
+- An array or KV handle that is closed or dropped while an asynchronous
+  operation uses it is closed later, after the last such operation completed: on the
   helper thread, or by a `Container::close` or `close_all` that runs first
   and reports the failure of that close itself. The helper thread also
   closes a container whose last user was such an operation.
   `Stats::deferred_release_errors` also counts a failed close of such an
-  array handle on the helper thread. `Container::close` returns `Busy` with
+  array or KV handle on the helper thread. `Container::close` returns `Busy` with
   `async_in_flight` while asynchronous operations on its handles run.
 - The default mount (`Consistency::Auto`) calls `dfs_mount` once more with
   `DFS_BALANCED` when the first call returns `EPERM`, so a container created
@@ -326,9 +330,10 @@ minor-version change and are listed here.
   is false for a DFS `ERESTART`.
 
 ### Known limitations
-- Asynchronous I/O (feature `eq`) covers DFS file reads and writes and array
-  reads and writes, and cannot be cancelled. An array operation covers one
-  range and takes no transaction. File operations through a queue were run
+- Asynchronous I/O (feature `eq`) covers DFS file reads and writes, array
+  reads and writes, and KV gets, puts and removes, and cannot be cancelled.
+  An array operation covers one range; object operations take no
+  transaction, and a KV put takes no condition. File operations through a queue were run
   on the default file class only.
 - The checks of `rename` and `rename_dir` are not atomic with the move: the
   caller keeps other writers away from the entries and directories involved.

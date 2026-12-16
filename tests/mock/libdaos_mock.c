@@ -2464,6 +2464,76 @@ daos_kv_destroy(daos_handle_t oh, daos_handle_t th, void *ev)
 	LOCKED(punch_locked(oh, th, 0, NULL, 0, NULL, NULL, 0));
 }
 
+int mock_event_submit(const char *name, void *ev, int is_errno, int (*run)(void *arg, int go),
+		      void *arg);
+
+static int kv_put_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *key,
+			 uint64_t size, const void *buf);
+static int kv_get_locked(daos_handle_t oh, daos_handle_t th, const char *key, uint64_t *size,
+			 void *buf);
+static int kv_remove_locked(daos_handle_t oh, daos_handle_t th, const char *key);
+
+enum kv_op { KV_GET, KV_PUT, KV_REMOVE };
+
+/* A KV call made with an event: what its completion needs. The key, the
+ * size and the buffer are followed when it completes, not copied now, as
+ * the library reads the key until the operation completed. */
+struct kv_req {
+	enum kv_op    op;
+	daos_handle_t oh;
+	const char   *key;
+	uint64_t     *size;
+	uint64_t      len;
+	void         *buf;
+};
+
+static int
+kv_run(void *arg, int go)
+{
+	struct kv_req *r  = arg;
+	int            rc = 0;
+
+	if (go) {
+		pthread_mutex_lock(&lock);
+		switch (r->op) {
+		case KV_GET:
+			rc = kv_get_locked(r->oh, (daos_handle_t){0}, r->key, r->size, r->buf);
+			break;
+		case KV_PUT:
+			rc = kv_put_locked(r->oh, (daos_handle_t){0}, 0, r->key, r->len, r->buf);
+			break;
+		case KV_REMOVE:
+			rc = kv_remove_locked(r->oh, (daos_handle_t){0}, r->key);
+			break;
+		}
+		pthread_mutex_unlock(&lock);
+	}
+	free(r);
+	return rc;
+}
+
+/* The crate submits without a transaction and without flags; a call with
+ * either is refused. */
+static int
+kv_submit(const char *name, enum kv_op op, daos_handle_t oh, daos_handle_t th, uint64_t flags,
+	  const char *key, uint64_t *size, uint64_t len, void *buf, void *ev)
+{
+	struct kv_req *r;
+
+	if (th.cookie || flags || !key || (op == KV_GET && !size))
+		return -DER_INVAL;
+	r = calloc(1, sizeof(*r));
+	if (!r)
+		return -DER_NOMEM;
+	r->op   = op;
+	r->oh   = oh;
+	r->key  = key;
+	r->size = size;
+	r->len  = len;
+	r->buf  = buf;
+	return mock_event_submit(name, ev, 0, kv_run, r);
+}
+
 static int
 kv_put_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *key, uint64_t size,
 	      const void *buf)
@@ -2489,7 +2559,8 @@ daos_kv_put(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *key,
 {
 	MOCK_ENTER("daos_kv_put");
 	if (ev)
-		return -DER_INVAL;
+		return kv_submit("daos_kv_put", KV_PUT, oh, th, flags, key, NULL, size, (void *)buf,
+				 ev);
 	LOCKED(kv_put_locked(oh, th, flags, key, size, buf));
 }
 
@@ -2519,10 +2590,10 @@ int
 daos_kv_get(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *key, uint64_t *size,
 	    void *buf, void *ev)
 {
-	(void)flags;
 	MOCK_ENTER("daos_kv_get");
 	if (ev)
-		return -DER_INVAL;
+		return kv_submit("daos_kv_get", KV_GET, oh, th, flags, key, size, 0, buf, ev);
+	(void)flags;
 	LOCKED(kv_get_locked(oh, th, key, size, buf));
 }
 
@@ -2543,10 +2614,10 @@ kv_remove_locked(daos_handle_t oh, daos_handle_t th, const char *key)
 int
 daos_kv_remove(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *key, void *ev)
 {
-	(void)flags;
 	MOCK_ENTER("daos_kv_remove");
 	if (ev)
-		return -DER_INVAL;
+		return kv_submit("daos_kv_remove", KV_REMOVE, oh, th, flags, key, NULL, 0, NULL, ev);
+	(void)flags;
 	LOCKED(kv_remove_locked(oh, th, key));
 }
 

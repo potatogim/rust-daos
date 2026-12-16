@@ -617,6 +617,48 @@ impl Eq {
         super::obj::array_write_at(self.stamp, &self.inner, array, index, buf)
     }
 
+    /// Read the value of `key` of `kv` into `buf`, without a transaction.
+    /// The result is that of [`Kv::get_into`](crate::Kv::get_into) with no
+    /// transaction: `None` when the key is absent, `Some(size)` when the
+    /// value fit, and [`Error::BufferTooSmall`](crate::Error::BufferTooSmall)
+    /// in [`Done`](super::Done), with the buffer, when it did not. An empty
+    /// `buf` asks the library for the size through the queue: `None` when
+    /// the key is absent, `BufferTooSmall` with the size otherwise.
+    ///
+    /// A key that is empty or holds a NUL is refused with
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) before the
+    /// queue is asked. The key is copied at the submit; the caller's string
+    /// is not used afterwards. The rules on the handle and the container
+    /// are those of [`Eq::array_read_at`]. A refused submit gives the
+    /// buffer back in [`Rejected`](super::Rejected).
+    pub fn kv_get<B: IoBufMut>(
+        &self,
+        kv: &crate::Kv,
+        key: &str,
+        buf: B,
+    ) -> Submit<Option<usize>, B> {
+        super::obj::kv_get(self.stamp, &self.inner, kv, key, buf)
+    }
+
+    /// Store `value` under `key` of `kv`, without a transaction and without
+    /// a condition, as [`Kv::put`](crate::Kv::put) with no transaction
+    /// does. An empty value is refused as `Kv::put` refuses it; the rules
+    /// on the key, the handle and the container are those of
+    /// [`Eq::kv_get`].
+    pub fn kv_put<B: IoBuf>(&self, kv: &crate::Kv, key: &str, value: B) -> Submit<(), B> {
+        super::obj::kv_put(self.stamp, &self.inner, kv, key, value)
+    }
+
+    /// Remove `key` of `kv`, without a transaction, as
+    /// [`Kv::remove`](crate::Kv::remove) with no transaction does. The
+    /// operation has no buffer: [`Done::buf`](super::Done) and
+    /// [`Rejected::buf`](super::Rejected) are `()`. It takes a place of
+    /// `max_in_flight` and adds nothing to `in_flight_bytes`. The rules on
+    /// the key, the handle and the container are those of [`Eq::kv_get`].
+    pub fn kv_remove(&self, kv: &crate::Kv, key: &str) -> Submit<(), ()> {
+        super::obj::kv_remove(self.stamp, &self.inner, kv, key)
+    }
+
     /// The counters of the queue; atomic reads only.
     pub fn stats(&self) -> EqStats {
         self.inner.stats()

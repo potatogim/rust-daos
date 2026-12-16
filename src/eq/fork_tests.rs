@@ -321,6 +321,7 @@ fn fork_child_refuses_object_submits() {
         return;
     }
     let s = super::obj_tests::asetup(&caller());
+    let k = super::obj_tests::ksetup(&caller());
     let pid = fork_child(|| {
         let forked = |e: &Error| matches!(e, Error::Forked { .. });
         match s.eq.array_read_at(&s.byte, 0, Untouchable) {
@@ -330,6 +331,19 @@ fn fork_child_refuses_object_submits() {
         match s.eq.array_write_at(&s.cells, 0, Untouchable) {
             Err(r) if forked(&r.error) => {}
             _ => return 2,
+        }
+        // The fork is found before the key is looked at.
+        match k.eq.kv_get(&k.kv, "", Untouchable) {
+            Err(r) if forked(&r.error) => {}
+            _ => return 3,
+        }
+        match k.eq.kv_put(&k.kv, "", Untouchable) {
+            Err(r) if forked(&r.error) => {}
+            _ => return 4,
+        }
+        match k.eq.kv_remove(&k.kv, "a\0b") {
+            Err(r) if forked(&r.error) => {}
+            _ => return 5,
         }
         0
     });

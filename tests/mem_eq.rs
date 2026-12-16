@@ -233,3 +233,53 @@ fn array_round_trip_through_a_queue() {
         assert_eq!(mem.stats().io.array_read.calls, 3);
     }
 }
+
+#[test]
+fn kv_round_trip_through_a_queue() {
+    use daos::cont::{Container, ContainerOptions};
+    use daos::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
+    use daos::Error;
+
+    for mode in MODES {
+        let mem = Arc::new(MemDfs::new());
+        let c = Container::open_mock(mem.clone(), &ContainerOptions::new("p", "c")).unwrap();
+        let oid = c
+            .oid_allocator()
+            .next(ObjectType::KvHashed, ObjectClass::S1, ClassHints::default())
+            .unwrap();
+        let kv = c.kv(oid, OpenMode::ReadWrite).unwrap();
+        let eq = queue(&mem, mode);
+        let value = pattern(300, 9);
+        let d = done(eq.kv_put(&kv, "key", value.clone()).unwrap());
+        d.result.unwrap();
+        assert_eq!(d.buf, value);
+        let d = done(eq.kv_get(&kv, "key", vec![0u8; 512]).unwrap());
+        assert_eq!(d.result.unwrap(), Some(300));
+        assert_eq!(&d.buf[..300], &value[..]);
+        assert_eq!(kv.get(None, "key").unwrap(), Some(value.clone()));
+        // A destination that is too small comes back with the error.
+        let d = done(eq.kv_get(&kv, "key", vec![0u8; 10]).unwrap());
+        assert!(matches!(
+            d.result,
+            Err(Error::BufferTooSmall { needed: 300, .. })
+        ));
+        assert_eq!(d.buf.len(), 10);
+        // An empty destination asks for the size.
+        let d = done(eq.kv_get(&kv, "key", Vec::new()).unwrap());
+        assert!(matches!(
+            d.result,
+            Err(Error::BufferTooSmall { needed: 300, .. })
+        ));
+        done(eq.kv_remove(&kv, "key").unwrap()).result.unwrap();
+        assert_eq!(
+            done(eq.kv_get(&kv, "key", vec![0u8; 8]).unwrap())
+                .result
+                .unwrap(),
+            None
+        );
+        assert_eq!(kv.get(None, "key").unwrap(), None);
+        eq.close(T5).unwrap();
+        drop(kv);
+        c.close(T5).unwrap();
+    }
+}

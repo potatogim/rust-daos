@@ -2896,6 +2896,112 @@ fn eq_array_io() {
     end(&st);
 }
 
+/// Key-value calls through queues of both reapers on one object. A put,
+/// whose value is compared with that of the same value put by the blocking
+/// call under another key. Gets into a buffer that fits, one that is too
+/// small and an empty one, on a present and on a missing key, each compared
+/// with the blocking `get_into` in result and buffer. A remove of a present
+/// and of a missing key, compared with the blocking remove in result. A put
+/// of a 1 MiB value, checked by a get through the queue and a blocking get.
+/// Each put gives back its buffer unchanged. Each queue prints its context
+/// and its statistics and ends with the counter checks of every queue case:
+/// 13 operations given an event, of which 2 fail as meant (the present key
+/// read into 10 bytes and into an empty buffer, `BufferTooSmall`), and the
+/// remove of the missing key if the blocking remove fails on it.
+#[cfg(feature = "eq")]
+fn eq_kv_io() {
+    use daos::eq::{EqOptions, Reaper};
+    use eq_checks::{end, end_queue, queue, start};
+
+    let (_e, pool, st) = start();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let kv = c
+        .kv(
+            oid(&c, ObjectType::KvHashed, ObjectClass::S1),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    let same = |what: &str, a: String, b: String| {
+        println!("{what}: through the queue {a}, blocking {b}");
+        assert_eq!(a, b, "{what}");
+    };
+    for reaper in [Reaper::Thread, Reaper::Caller] {
+        let name = format!("kv {reaper:?}");
+        let q = queue(&name, &EqOptions::new().reaper(reaper));
+        let mut submitted = 0u64;
+        let value = pattern(100, 3);
+        let d = eq_done(q.kv_put(&kv, "a", value.clone()).unwrap());
+        submitted += 1;
+        d.result.unwrap();
+        assert_eq!(d.buf, value);
+        kv.put(None, "b", &value).unwrap();
+        assert_eq!(kv.get(None, "a").unwrap(), kv.get(None, "b").unwrap());
+        for key in ["a", "missing"] {
+            for len in [128usize, 100, 10, 0] {
+                let d = eq_done(q.kv_get(&kv, key, vec![0xEEu8; len]).unwrap());
+                submitted += 1;
+                // The two failures the case means: a present key read into
+                // 10 bytes and into an empty buffer.
+                let meant = match (key, len) {
+                    ("a", 10 | 0) => matches!(
+                        d.result,
+                        Err(Error::BufferTooSmall {
+                            op: "daos_kv_get",
+                            ..
+                        })
+                    ),
+                    ("a", _) => matches!(d.result, Ok(Some(100))),
+                    _ => matches!(d.result, Ok(None)),
+                };
+                assert!(meant, "{reaper:?} get {key} into {len}: {:?}", d.result);
+                let mut twin = vec![0xEEu8; len];
+                let blocking = kv.get_into(None, key, &mut twin);
+                same(
+                    &format!("{reaper:?} get {key} into {len}"),
+                    format!("{:?}", d.result),
+                    format!("{blocking:?}"),
+                );
+                assert_eq!(d.buf, twin);
+            }
+        }
+        let mut failed = 2;
+        for key in ["a", "missing"] {
+            let queued = eq_done(q.kv_remove(&kv, key).unwrap()).result;
+            submitted += 1;
+            let blocking = kv.remove(None, if key == "a" { "b" } else { key });
+            if key == "a" {
+                assert!(queued.is_ok(), "{reaper:?} remove a: {queued:?}");
+            } else {
+                // Whatever DAOS gives for a missing key, as the blocking call.
+                failed += u64::from(blocking.is_err());
+            }
+            same(
+                &format!("{reaper:?} remove {key}"),
+                format!("{queued:?}"),
+                format!("{blocking:?}"),
+            );
+        }
+        assert_eq!(kv.get(None, "a").unwrap(), None);
+        let big = pattern(1 << 20, 7);
+        let d = eq_done(q.kv_put(&kv, "big", big.clone()).unwrap());
+        submitted += 1;
+        d.result.unwrap();
+        assert!(d.buf == big);
+        let d = eq_done(q.kv_get(&kv, "big", vec![0u8; 1 << 20]).unwrap());
+        submitted += 1;
+        assert_eq!(d.result.unwrap(), Some(1 << 20));
+        assert!(d.buf == big);
+        assert_eq!(kv.get(None, "big").unwrap().as_deref(), Some(&big[..]));
+        kv.remove(None, "big").unwrap();
+        assert_eq!(submitted, 13);
+        end_queue(&name, &q, submitted, failed);
+    }
+    drop(kv);
+    drop(c);
+    end(&st);
+}
+
 fn main() {
     let cases = [
         case("sweep_leftovers", sweep_leftovers),
@@ -2991,6 +3097,7 @@ fn main() {
     let cases = {
         let mut cases = Vec::from(cases);
         cases.push(case("eq_array_io", eq_array_io));
+        cases.push(case("eq_kv_io", eq_kv_io));
         cases
     };
     run_main(&cases, Vec::new);

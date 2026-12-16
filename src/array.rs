@@ -96,7 +96,7 @@ impl ArrayRead {
 }
 
 /// `e`, unchanged; a `-DER_NO_HDL` marks the connection of `native`.
-fn noted(native: &Native, e: Error) -> Error {
+pub(crate) fn noted(native: &Native, e: Error) -> Error {
     if e.is_no_handle() {
         native.mark();
     }
