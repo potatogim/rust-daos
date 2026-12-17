@@ -1951,14 +1951,19 @@ update_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey,
 	return 0;
 }
 
+static int obj_submit(int fetch, daos_handle_t oh, daos_handle_t th, uint64_t flags,
+		      d_iov_t *dkey, unsigned nr, daos_iod_t *iods, d_sg_list_t *sgls, void *ev);
+
 int
 daos_obj_update(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey, unsigned nr,
 		daos_iod_t *iods, d_sg_list_t *sgls, void *ev)
 {
 	MOCK_ENTER("daos_obj_update");
 	/* libdaos refuses the punch condition on an update. */
-	if (ev || (flags & COND_PUNCH))
+	if (flags & COND_PUNCH)
 		return -DER_INVAL;
+	if (ev)
+		return obj_submit(0, oh, th, flags, dkey, nr, iods, sgls, ev);
 	LOCKED(update_locked(oh, th, flags, dkey, nr, iods, sgls));
 }
 
@@ -2031,9 +2036,64 @@ daos_obj_fetch(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey
 {
 	MOCK_ENTER("daos_obj_fetch");
 	/* libdaos refuses the punch condition on a fetch. */
-	if (ev || ioms || (flags & COND_PUNCH))
+	if (ioms || (flags & COND_PUNCH))
 		return -DER_INVAL;
+	if (ev)
+		return obj_submit(1, oh, th, flags, dkey, nr, iods, sgls, ev);
 	LOCKED(fetch_locked(oh, th, flags, dkey, nr, iods, sgls));
+}
+
+int mock_event_submit(const char *name, void *ev, int is_errno, int (*run)(void *arg, int go),
+		      void *arg);
+
+/* A fetch or an update made with an event: what its completion needs. The
+ * keys, the iod and the list are followed when it completes, not copied
+ * now, and the size of a fetch is written then. */
+struct obj_req {
+	int           fetch;
+	daos_handle_t oh;
+	d_iov_t      *dkey;
+	daos_iod_t   *iod;
+	d_sg_list_t  *sgl;
+};
+
+static int
+obj_run(void *arg, int go)
+{
+	struct obj_req *r  = arg;
+	int             rc = 0;
+
+	if (go) {
+		pthread_mutex_lock(&lock);
+		if (r->fetch)
+			rc = fetch_locked(r->oh, (daos_handle_t){0}, 0, r->dkey, 1, r->iod, r->sgl);
+		else
+			rc = update_locked(r->oh, (daos_handle_t){0}, 0, r->dkey, 1, r->iod, r->sgl);
+		pthread_mutex_unlock(&lock);
+	}
+	free(r);
+	return rc;
+}
+
+/* The crate submits one akey without a transaction and without flags; a
+ * call that differs is refused. */
+static int
+obj_submit(int fetch, daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey,
+	   unsigned nr, daos_iod_t *iods, d_sg_list_t *sgls, void *ev)
+{
+	struct obj_req *r;
+
+	if (th.cookie || flags || nr != 1 || !dkey || !iods || (!fetch && !sgls))
+		return -DER_INVAL;
+	r = calloc(1, sizeof(*r));
+	if (!r)
+		return -DER_NOMEM;
+	r->fetch = fetch;
+	r->oh    = oh;
+	r->dkey  = dkey;
+	r->iod   = iods;
+	r->sgl   = sgls;
+	return mock_event_submit(fetch ? "daos_obj_fetch" : "daos_obj_update", ev, 0, obj_run, r);
 }
 
 static int

@@ -180,6 +180,11 @@ minor-version change and are listed here.
   and `Eq::kv_remove`, without a transaction or a condition, with the
   result of `Kv::get_into`, `Kv::put` and `Kv::remove`. An empty buffer
   given to `kv_get` asks for the size of the value.
+- Asynchronous single values (feature `eq`): `Eq::fetch_single` and
+  `Eq::update_single`, one dkey and one akey without a transaction or a
+  condition, with the result of `Object::get_single` and
+  `Object::put_single`. An empty buffer given to `fetch_single` asks for
+  the size of the value.
 - In-memory backend (feature `eq`): `MemDfs::hold_completions`,
   `complete_order`, `complete_inline`, `fail_completion`,
   `leave_unlaunched` and `queued_events`, `CompletionHold` and
@@ -203,13 +208,13 @@ minor-version change and are listed here.
   that still exist; they do not poll, close or destroy them.
 - The file and array counters of `Stats::io` also count asynchronous reads
   and writes, each operation once.
-- An array or KV handle that is closed or dropped while an asynchronous
+- An array, KV or object handle that is closed or dropped while an asynchronous
   operation uses it is closed later, after the last such operation completed: on the
   helper thread, or by a `Container::close` or `close_all` that runs first
   and reports the failure of that close itself. The helper thread also
   closes a container whose last user was such an operation.
   `Stats::deferred_release_errors` also counts a failed close of such an
-  array or KV handle on the helper thread. `Container::close` returns `Busy` with
+  array, KV or object handle on the helper thread. `Container::close` returns `Busy` with
   `async_in_flight` while asynchronous operations on its handles run.
 - The default mount (`Consistency::Auto`) calls `dfs_mount` once more with
   `DFS_BALANCED` when the first call returns `EPERM`, so a container created
@@ -331,9 +336,10 @@ minor-version change and are listed here.
 
 ### Known limitations
 - Asynchronous I/O (feature `eq`) covers DFS file reads and writes, array
-  reads and writes, and KV gets, puts and removes, and cannot be cancelled.
-  An array operation covers one range; object operations take no
-  transaction, and a KV put takes no condition. File operations through a queue were run
+  reads and writes, KV gets, puts and removes, and fetches and updates of
+  one single value, and cannot be cancelled. An array operation covers one
+  range, a single-value operation one dkey and one akey; object operations
+  take no transaction and no condition. File operations through a queue were run
   on the default file class only.
 - The checks of `rename` and `rename_dir` are not atomic with the move: the
   caller keeps other writers away from the entries and directories involved.

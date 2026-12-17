@@ -283,3 +283,68 @@ fn kv_round_trip_through_a_queue() {
         c.close(T5).unwrap();
     }
 }
+
+#[test]
+fn single_value_round_trip_through_a_queue() {
+    use daos::cont::{Container, ContainerOptions};
+    use daos::obj::{u64_key, ClassHints, ObjectClass, ObjectType, OpenMode};
+    use daos::Error;
+
+    for mode in MODES {
+        let mem = Arc::new(MemDfs::new());
+        let c = Container::open_mock(mem.clone(), &ContainerOptions::new("p", "c")).unwrap();
+        let eq = queue(&mem, mode);
+        for ty in [ObjectType::MultiHashed, ObjectType::DkeyUint64] {
+            let oid = c
+                .oid_allocator()
+                .next(ty, ObjectClass::S1, ClassHints::default())
+                .unwrap();
+            let o = c.object(oid, OpenMode::ReadWrite).unwrap();
+            let dkey = if ty.dkey_is_u64() {
+                u64_key(3).to_vec()
+            } else {
+                b"dkey".to_vec()
+            };
+            let value = pattern(300, 9);
+            let d = done(eq.update_single(&o, &dkey, b"akey", value.clone()).unwrap());
+            d.result.unwrap();
+            assert_eq!(d.buf, value);
+            let d = done(eq.fetch_single(&o, &dkey, b"akey", vec![0u8; 512]).unwrap());
+            assert_eq!(d.result.unwrap(), Some(300));
+            assert_eq!(&d.buf[..300], &value[..]);
+            assert_eq!(
+                o.get_single_vec(None, &dkey, b"akey").unwrap(),
+                Some(value.clone())
+            );
+            // A destination that is too small comes back with the error.
+            let d = done(eq.fetch_single(&o, &dkey, b"akey", vec![0u8; 10]).unwrap());
+            assert!(matches!(
+                d.result,
+                Err(Error::BufferTooSmall { needed: 300, .. })
+            ));
+            assert_eq!(d.buf.len(), 10);
+            // An empty destination asks for the size: of a present value
+            // and of a missing one.
+            let d = done(eq.fetch_single(&o, &dkey, b"akey", Vec::new()).unwrap());
+            assert!(matches!(
+                d.result,
+                Err(Error::BufferTooSmall { needed: 300, .. })
+            ));
+            let d = done(eq.fetch_single(&o, &dkey, b"missing", Vec::new()).unwrap());
+            assert_eq!(d.result.unwrap(), None);
+            let d = done(
+                eq.fetch_single(&o, &dkey, b"missing", vec![0u8; 8])
+                    .unwrap(),
+            );
+            assert_eq!(d.result.unwrap(), None);
+            // A dkey of the wrong length on an object with integer dkeys.
+            if ty.dkey_is_u64() {
+                let r = eq.update_single(&o, b"seven77", b"akey", vec![1u8; 2]);
+                assert!(matches!(r, Err(ref r) if matches!(r.error, Error::InvalidArgument(_))));
+            }
+            drop(o);
+        }
+        eq.close(T5).unwrap();
+        c.close(T5).unwrap();
+    }
+}

@@ -3002,6 +3002,133 @@ fn eq_kv_io() {
     end(&st);
 }
 
+/// Single values of a `MultiHashed` and a `DkeyUint64` object of class
+/// `S1` through queues of both reapers. Per object: an update through the
+/// queue, whose value is compared with that of the same value put by the
+/// blocking call under another akey; fetches into a buffer that fits, one
+/// that is too small and an empty one, on a present and on a missing akey,
+/// each compared with the blocking `get_single` in result and buffer; an
+/// update of a 1 MiB value, checked by a fetch through the queue and a
+/// blocking read. Each reaper mode writes values of its own seeds, and each
+/// stored value is compared with that mode's value, so data the other mode
+/// stored cannot pass. Each update gives back its buffer unchanged. A dkey
+/// of 7 bytes on the integer-dkey object is refused before the queue is
+/// asked, with its buffer. Each queue prints its context and its statistics and
+/// ends with the counter checks of every queue case: 22 operations given an
+/// event, of which 4 fail as meant (on each object the present akey read
+/// into 10 bytes and into an empty buffer, `BufferTooSmall`).
+#[cfg(feature = "eq")]
+fn eq_single_value_io() {
+    use daos::eq::{EqOptions, Reaper};
+    use eq_checks::{end, end_queue, queue, start};
+
+    let (_e, pool, st) = start();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let hashed = c
+        .object(
+            oid(&c, ObjectType::MultiHashed, ObjectClass::S1),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    let int = c
+        .object(
+            oid(&c, ObjectType::DkeyUint64, ObjectClass::S1),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    let same = |what: &str, a: String, b: String| {
+        println!("{what}: through the queue {a}, blocking {b}");
+        assert_eq!(a, b, "{what}");
+    };
+    // Each reaper mode writes values of its own seeds, so that a value
+    // the other mode stored cannot pass for its own.
+    for (reaper, seed) in [(Reaper::Thread, 5u8), (Reaper::Caller, 50)] {
+        let name = format!("single {reaper:?}");
+        let q = queue(&name, &EqOptions::new().reaper(reaper));
+        let mut submitted = 0u64;
+        for (what, o, dkey) in [
+            ("hashed", &hashed, b"dkey".to_vec()),
+            ("int", &int, u64_key(11).to_vec()),
+        ] {
+            let value = pattern(100, seed);
+            let d = eq_done(q.update_single(o, &dkey, b"a", value.clone()).unwrap());
+            submitted += 1;
+            d.result.unwrap();
+            assert_eq!(d.buf, value);
+            o.put_single(None, &dkey, b"b", &value).unwrap();
+            assert_eq!(
+                o.get_single_vec(None, &dkey, b"a").unwrap(),
+                o.get_single_vec(None, &dkey, b"b").unwrap()
+            );
+            assert_eq!(
+                o.get_single_vec(None, &dkey, b"a").unwrap(),
+                Some(value.clone())
+            );
+            for akey in [&b"a"[..], b"missing"] {
+                for len in [128usize, 100, 10, 0] {
+                    let d = eq_done(q.fetch_single(o, &dkey, akey, vec![0xEEu8; len]).unwrap());
+                    submitted += 1;
+                    let tag = format!("{reaper:?} {what} fetch {akey:?} into {len}");
+                    // The two failures the case means per object: the
+                    // present akey read into 10 bytes and into an empty
+                    // buffer, with the exact size.
+                    let meant = match (akey, len) {
+                        (b"a", 10 | 0) => matches!(
+                            d.result,
+                            Err(Error::BufferTooSmall {
+                                op: "daos_obj_fetch",
+                                needed: 100,
+                                ..
+                            })
+                        ),
+                        (b"a", _) => matches!(d.result, Ok(Some(100))),
+                        _ => matches!(d.result, Ok(None)),
+                    };
+                    assert!(meant, "{tag}: {:?}", d.result);
+                    let mut twin = vec![0xEEu8; len];
+                    let blocking = o.get_single(None, &dkey, akey, &mut twin);
+                    same(&tag, format!("{:?}", d.result), format!("{blocking:?}"));
+                    assert_eq!(d.buf, twin, "{tag}");
+                }
+            }
+            let big = pattern(1 << 20, seed + 1);
+            let d = eq_done(q.update_single(o, &dkey, b"big", big.clone()).unwrap());
+            submitted += 1;
+            d.result.unwrap();
+            assert!(d.buf == big);
+            let d = eq_done(
+                q.fetch_single(o, &dkey, b"big", vec![0u8; 1 << 20])
+                    .unwrap(),
+            );
+            submitted += 1;
+            assert_eq!(d.result.unwrap(), Some(1 << 20));
+            assert!(d.buf == big);
+            assert_eq!(
+                o.get_single_vec(None, &dkey, b"big").unwrap().as_deref(),
+                Some(&big[..])
+            );
+        }
+        let rejected = q.stats().rejected;
+        let r = match q.update_single(&int, &[1u8; 7], b"a", vec![1u8; 4]) {
+            Err(r) => r,
+            Ok(_) => panic!("{reaper:?}: a dkey of 7 bytes was submitted"),
+        };
+        assert!(
+            matches!(r.error, Error::InvalidArgument(_)),
+            "{:?}",
+            r.error
+        );
+        assert_eq!(r.buf, vec![1u8; 4]);
+        assert_eq!(q.stats().rejected, rejected + 1);
+        assert_eq!(submitted, 22);
+        end_queue(&name, &q, submitted, 4);
+    }
+    drop((hashed, int));
+    drop(c);
+    end(&st);
+}
+
 fn main() {
     let cases = [
         case("sweep_leftovers", sweep_leftovers),
@@ -3098,6 +3225,7 @@ fn main() {
         let mut cases = Vec::from(cases);
         cases.push(case("eq_array_io", eq_array_io));
         cases.push(case("eq_kv_io", eq_kv_io));
+        cases.push(case("eq_single_value_io", eq_single_value_io));
         cases
     };
     run_main(&cases, Vec::new);

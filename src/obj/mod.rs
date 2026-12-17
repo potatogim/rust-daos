@@ -68,7 +68,11 @@ pub use oid::{
 };
 
 pub(crate) use handle::ObjInner;
+#[cfg(feature = "eq")]
+pub(crate) use io::{check_single_value, single_result, update_result};
 use key::Key;
+#[cfg(feature = "eq")]
+pub(crate) use key::OwnedKey;
 pub(crate) use list::{Cursor, ListKind};
 #[cfg(test)]
 pub(crate) use oid::probe_lines;
@@ -252,6 +256,17 @@ impl Object {
         )
     }
 
+    /// `key` as the library gets it on a call of this object: a dkey when
+    /// `dkey`, otherwise an akey. The checks of the blocking calls: not
+    /// empty, and 8 bytes for a level whose keys are integers, which are
+    /// kept as an integer.
+    #[cfg(feature = "eq")]
+    pub(crate) fn owned_key(&self, key: &[u8], dkey: bool) -> Result<OwnedKey> {
+        let (dkey_int, akey_int) = self.key_types();
+        let k = Key::new(key, if dkey { dkey_int } else { akey_int })?;
+        Ok(k.to_owned_key())
+    }
+
     /// Start an update of `dkey` (see [`Update`]).
     pub fn update<'a>(&'a self, dkey: &'a [u8]) -> Update<'a> {
         Update::new(self, dkey)
@@ -289,24 +304,14 @@ impl Object {
         akey: &[u8],
         buf: &mut [u8],
     ) -> Result<Option<usize>> {
-        if buf.is_empty() {
-            return match self.single_size(tx, dkey, akey)? {
-                None => Ok(None),
-                Some(n) => Err(Error::BufferTooSmall {
-                    op: "daos_obj_fetch",
-                    needed: n,
-                }),
-            };
-        }
+        // An empty buffer makes the fetch a size probe.
+        let probe = buf.is_empty();
         let f = self.fetch(dkey).single(akey, buf);
         let out = match tx {
             Some(t) => with_tx_fetch(f, t)?,
             None => f.execute()?,
         };
-        Ok(match out.sizes()[0] {
-            0 => None,
-            n => Some(n as usize),
-        })
+        io::single_value(out.sizes()[0], probe)
     }
 
     /// Read the single value into a new `Vec`: a size probe, then the read

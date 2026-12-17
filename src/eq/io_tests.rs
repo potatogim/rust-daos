@@ -1602,7 +1602,9 @@ fn tests_without_a_blocking_poll_are_not_counted() {
 fn kind_is_not_borrowed_again_while_the_library_has_it() {
     use super::block::Block;
     use super::file::FileRead;
-    use super::obj::{ArrayReadOp, ArrayWriteOp, KvGetOp, KvPutOp, KvRemoveOp};
+    use super::obj::{
+        ArrayReadOp, ArrayWriteOp, FetchSingleOp, KvGetOp, KvPutOp, KvRemoveOp, UpdateSingleOp,
+    };
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     fn message(r: std::thread::Result<()>) -> String {
@@ -1776,5 +1778,61 @@ fn kind_is_not_borrowed_again_while_the_library_has_it() {
         done(rm.wait(ZERO)).result.unwrap();
         assert_eq!(k.eq.stats().failed, 0);
         assert_eq!(k.eq.in_flight(), 0);
+
+        // The single-value kinds: held, released from another thread,
+        // inline.
+        let v = super::obj_tests::ssetup(&EqOptions::new().reaper(mode));
+        let hold = v.m.hold_completions();
+        let u = accepted(v.eq.update_single(&v.hashed, b"dk", b"ak", pattern(6, 4)));
+        let f = accepted(v.eq.fetch_single(&v.hashed, b"dk", b"ak", vec![0u8; 8]));
+        let blocks: Vec<_> = {
+            let t = v.eq.inner().lock();
+            assert_eq!(t.table.len(), 2);
+            t.table.values().map(|e| e.block.clone()).collect()
+        };
+        let of =
+            |at: std::ptr::NonNull<_>| blocks.iter().find(|b| b.as_ptr() == at).unwrap().clone();
+        let ub = of(u.block().unwrap().as_ptr());
+        let fb = of(f.block().unwrap().as_ptr());
+        drop(blocks);
+        let kind = message(catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: as above.
+            let _ = unsafe { Block::<UpdateSingleOp<Vec<u8>>>::kind(&ub) };
+        })));
+        assert_eq!(kind, "the kind is with the library");
+        let parts = message(catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: as above.
+            let _ = unsafe { Block::<FetchSingleOp<Vec<u8>>>::parts(&fb) };
+        })));
+        assert_eq!(parts, "the kind is with the library");
+        let kind = message(catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: as above.
+            let _ = unsafe { Block::<FetchSingleOp<Vec<u8>>>::kind(&fb) };
+        })));
+        assert_eq!(kind, "the kind is with the library");
+        drop((ub, fb));
+        std::thread::spawn(move || {
+            hold.release_all();
+            drop(hold);
+        })
+        .join()
+        .unwrap();
+        done(u.wait(T5)).result.unwrap();
+        let d = done(f.wait(T5));
+        assert_eq!(d.result.unwrap(), Some(6));
+        assert_eq!(&d.buf[..6], &pattern(6, 4)[..]);
+        v.m.complete_inline(true);
+        let f = accepted(v.eq.fetch_single(&v.hashed, b"dk", b"ak", Vec::new()));
+        assert!(f.is_done());
+        assert!(matches!(
+            done(f.wait(ZERO)).result,
+            Err(Error::BufferTooSmall { needed: 6, .. })
+        ));
+        let u = accepted(v.eq.update_single(&v.hashed, b"dk", b"ak", vec![9u8; 2]));
+        assert!(u.is_done());
+        done(u.wait(ZERO)).result.unwrap();
+        // The size query alone ended in an error.
+        assert_eq!(v.eq.stats().failed, 1);
+        assert_eq!(v.eq.in_flight(), 0);
     }
 }

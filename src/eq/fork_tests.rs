@@ -322,6 +322,7 @@ fn fork_child_refuses_object_submits() {
     }
     let s = super::obj_tests::asetup(&caller());
     let k = super::obj_tests::ksetup(&caller());
+    let v = super::obj_tests::ssetup(&caller());
     let pid = fork_child(|| {
         let forked = |e: &Error| matches!(e, Error::Forked { .. });
         match s.eq.array_read_at(&s.byte, 0, Untouchable) {
@@ -344,6 +345,15 @@ fn fork_child_refuses_object_submits() {
         match k.eq.kv_remove(&k.kv, "a\0b") {
             Err(r) if forked(&r.error) => {}
             _ => return 5,
+        }
+        // The fork is found before the keys and the value are looked at.
+        match v.eq.fetch_single(&v.int, b"short", b"", Untouchable) {
+            Err(r) if forked(&r.error) => {}
+            _ => return 6,
+        }
+        match v.eq.update_single(&v.int, b"", b"ak", Untouchable) {
+            Err(r) if forked(&r.error) => {}
+            _ => return 7,
         }
         0
     });

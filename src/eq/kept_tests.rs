@@ -339,3 +339,50 @@ fn kv_no_handle_refusal_with_a_failed_fini_marks_the_connection() {
         }
     }
 }
+
+/// One single-value call `op` through the queue of `s`, with a buffer that
+/// counts its drops.
+fn single_submit_lost(s: &super::obj_tests::SSetup, op: &str, b: TestBuf) -> Error {
+    if op == "daos_obj_fetch" {
+        lost(s.eq.fetch_single(&s.hashed, b"dk", b"ak", b))
+    } else {
+        lost(s.eq.update_single(&s.hashed, b"dk", b"ak", b))
+    }
+}
+
+#[test]
+fn single_value_never_launched_with_a_failed_fini() {
+    let s = super::obj_tests::ssetup(&caller());
+    let b = TestBuf::new(vec![1u8; 8]);
+    let c = b.counts.clone();
+    let submitted = s.eq.stats().submitted;
+    s.m.fail_next("daos_obj_update", -1009);
+    s.m.fail_next("daos_event_fini", -1012);
+    let e = single_submit_lost(&s, "daos_obj_update", b);
+    assert!(is_fini_error(&e), "{e:?}");
+    let st = s.eq.stats();
+    assert_eq!(st.submitted, submitted + 1);
+    assert_eq!(st.stuck, 1);
+    assert!(
+        matches!(s.c.close(ZERO), Err(Error::Busy { .. })),
+        "the stuck event keeps its container"
+    );
+    assert_eq!(c.drops(), 0);
+}
+
+#[test]
+fn single_value_no_handle_refusal_with_a_failed_fini_marks_the_connection() {
+    for op in ["daos_obj_fetch", "daos_obj_update"] {
+        let s = super::obj_tests::ssetup(&caller());
+        assert!(!s.c.conn.native.own_suspect());
+        s.m.fail_next(op, -1002);
+        s.m.fail_next("daos_event_fini", -1012);
+        let b = TestBuf::new(vec![1u8; 8]);
+        let c = b.counts.clone();
+        let e = single_submit_lost(&s, op, b);
+        assert!(is_fini_error(&e), "{e:?}");
+        assert!(s.c.conn.native.own_suspect(), "{op}");
+        assert_eq!(s.eq.stats().stuck, 1);
+        assert_eq!(c.drops(), 0);
+    }
+}

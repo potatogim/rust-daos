@@ -28,6 +28,8 @@ use std::ops::BitOr;
 
 use super::key::Key;
 use super::Object;
+use crate::array::noted;
+use crate::conn::Native;
 use crate::error::{Error, Result};
 use crate::sys::{self, d_iov_t, d_sg_list_t, daos_iod_t, daos_recx_t};
 use crate::tx::{self, Tx};
@@ -219,11 +221,7 @@ impl<'a> Update<'a> {
         for it in &self.items {
             match it {
                 UpdateItem::Single(a, v) => {
-                    if v.is_empty() {
-                        return Err(Error::InvalidArgument(
-                            "a single value must not be empty (use punch_akeys)",
-                        ));
-                    }
+                    check_single_value(v.len())?;
                     akeys.push(Key::new(a, akey_int)?);
                 }
                 UpdateItem::Records(a, size, recxs, data) => {
@@ -288,10 +286,27 @@ impl<'a> Update<'a> {
             )
         };
         tx::note(self.tx, rc);
-        if rc != 0 {
-            return Err(obj.cont.noted(Error::daos("daos_obj_update", rc)));
-        }
-        Ok(())
+        update_result(&obj.cont.native, rc)
+    }
+}
+
+/// Refuse an empty single value: written, it would punch the akey.
+pub(crate) fn check_single_value(len: usize) -> Result<()> {
+    if len == 0 {
+        return Err(Error::InvalidArgument(
+            "a single value must not be empty (use punch_akeys)",
+        ));
+    }
+    Ok(())
+}
+
+/// What a `daos_obj_update` that returned or completed with `rc` gives, for
+/// the blocking update and an update of a single value through an event
+/// queue.
+pub(crate) fn update_result(native: &Native, rc: i32) -> Result<()> {
+    match rc {
+        0 => Ok(()),
+        rc => Err(noted(native, Error::daos("daos_obj_update", rc))),
     }
 }
 
@@ -491,33 +506,80 @@ impl<'a> Fetch<'a> {
         };
         tx::note(self.tx, rc);
         let sizes: Vec<u64> = iods.iter().map(|i| i.iod_size).collect();
-        // A reported single-value size beyond the buffer is "too small",
-        // also when libdaos returned 0; a probe reports sizes only.
-        let needed = sizes
-            .iter()
-            .zip(&caps)
-            .filter_map(|(s, c)| match c {
-                Some(cap) if !probe && s > cap => Some(*s),
-                _ => None,
-            })
-            .max();
-        if rc == REC2BIG {
-            return Err(Error::BufferTooSmall {
-                op: "daos_obj_fetch",
-                needed: needed.unwrap_or(0),
-            });
-        }
-        if rc != 0 {
-            return Err(obj.cont.noted(Error::daos("daos_obj_fetch", rc)));
-        }
-        if let Some(n) = needed {
-            return Err(Error::BufferTooSmall {
-                op: "daos_obj_fetch",
-                needed: n,
-            });
-        }
+        fetch_result(&obj.cont.native, rc, &sizes, &caps, probe)?;
         Ok(FetchOutput { sizes })
     }
+}
+
+/// What a `daos_obj_fetch` that returned or completed with `rc` gives, from
+/// the sizes the library wrote into the iods. `caps` holds the length of
+/// the buffer of each single-value akey (`None` for records); a `probe`
+/// passed no buffers. The blocking fetch and a fetch of a single value
+/// through an event queue use this one mapping.
+pub(crate) fn fetch_result(
+    native: &Native,
+    rc: i32,
+    sizes: &[u64],
+    caps: &[Option<u64>],
+    probe: bool,
+) -> Result<()> {
+    // A reported single-value size beyond the buffer is "too small", also
+    // when libdaos returned 0; a probe reports sizes only.
+    let needed = sizes
+        .iter()
+        .zip(caps)
+        .filter_map(|(s, c)| match c {
+            Some(cap) if !probe && s > cap => Some(*s),
+            _ => None,
+        })
+        .max();
+    if rc == REC2BIG {
+        return Err(Error::BufferTooSmall {
+            op: "daos_obj_fetch",
+            needed: needed.unwrap_or(0),
+        });
+    }
+    if rc != 0 {
+        return Err(noted(native, Error::daos("daos_obj_fetch", rc)));
+    }
+    if let Some(n) = needed {
+        return Err(Error::BufferTooSmall {
+            op: "daos_obj_fetch",
+            needed: n,
+        });
+    }
+    Ok(())
+}
+
+/// What [`Object::get_single`] gives for the size of the value that a
+/// fetch without an error reported: `None` for 0; for a probe (an empty
+/// destination) [`Error::BufferTooSmall`] with the size, otherwise the
+/// size.
+pub(crate) fn single_value(size: u64, probe: bool) -> Result<Option<usize>> {
+    match size {
+        0 => Ok(None),
+        n if probe => Err(Error::BufferTooSmall {
+            op: "daos_obj_fetch",
+            needed: n,
+        }),
+        n => Ok(Some(n as usize)),
+    }
+}
+
+/// What a fetch of one single value that returned or completed with `rc`
+/// gives, with the size the library wrote. `cap` is the length of the
+/// destination, or `None` for a size query (no buffers). The mapping of
+/// the blocking fetch followed by that of [`Object::get_single`].
+#[cfg(feature = "eq")]
+pub(crate) fn single_result(
+    native: &Native,
+    rc: i32,
+    size: u64,
+    cap: Option<u64>,
+) -> Result<Option<usize>> {
+    let probe = cap.is_none();
+    fetch_result(native, rc, &[size], &[Some(cap.unwrap_or(0))], probe)?;
+    single_value(size, probe)
 }
 
 #[cfg(test)]

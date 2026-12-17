@@ -544,6 +544,17 @@ pub struct RegistryHold<'a> {
     _guard: std::sync::MutexGuard<'a, crate::conn::RegistryInner>,
 }
 
+/// What one `daos_obj_fetch` was given: whether the list of buffers was
+/// NULL, the address of the event (0 for none) and the address of the dkey
+/// bytes.
+#[cfg(all(test, feature = "mock", feature = "eq"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FetchSeen {
+    pub(crate) sgls_null: bool,
+    pub(crate) ev: usize,
+    pub(crate) dkey: usize,
+}
+
 /// In-memory DFS backend. Wrap it in an `Arc` and pass it to
 /// [`Dfs::connect_mock`](crate::Dfs::connect_mock).
 pub struct MemDfs {
@@ -606,6 +617,9 @@ pub struct MemDfs {
     /// The address and the count of the range list of the last array call.
     #[cfg(all(test, feature = "mock"))]
     last_ranges: Mutex<(usize, u64)>,
+    /// What the last `daos_obj_fetch` was given ([`MemDfs::last_fetch`]).
+    #[cfg(all(test, feature = "mock", feature = "eq"))]
+    last_fetch: Mutex<Option<FetchSeen>>,
     /// Every `dfs_lookup_rel` call that reached the tree: the name, the
     /// flags, and whether the stat pointer was NULL.
     #[cfg(all(test, feature = "mock"))]
@@ -723,6 +737,8 @@ impl MemDfs {
             mount_flags: Mutex::new(Vec::new()),
             #[cfg(all(test, feature = "mock"))]
             last_ranges: Mutex::new((0, 0)),
+            #[cfg(all(test, feature = "mock", feature = "eq"))]
+            last_fetch: Mutex::new(None),
             #[cfg(all(test, feature = "mock"))]
             rel_lookups: Mutex::new(Vec::new()),
             #[cfg(all(test, feature = "mock"))]
@@ -765,6 +781,13 @@ impl MemDfs {
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn last_ranges(&self) -> (usize, u64) {
         *self.last_ranges.lock().unwrap()
+    }
+
+    /// What the last `daos_obj_fetch` was given, also when an injected
+    /// failure ([`MemDfs::fail_next`]) refused it.
+    #[cfg(all(test, feature = "mock", feature = "eq"))]
+    pub(crate) fn last_fetch(&self) -> Option<FetchSeen> {
+        *self.last_fetch.lock().unwrap()
     }
 
     /// Note the range list of an array call.
@@ -1960,6 +1983,22 @@ impl MemDfs {
                 return unsafe { self.daos.lock().kv_put(oh, none, 0, key, len, value) };
             }
             "daos_kv_remove" => return unsafe { self.daos.lock().kv_remove(oh, none, key) },
+            "daos_obj_fetch" | "daos_obj_update" => {
+                let dkey = p.args[1] as *mut d_iov_t;
+                let iods = p.args[2] as *mut daos_iod_t;
+                let sgls = p.args[3] as *mut d_sg_list_t;
+                let mut d = self.daos.lock();
+                // SAFETY: as the caller promises; the keys, the iod and the
+                // buffers are read, and the size of a fetch is written, now,
+                // at completion, as the library uses them while it runs.
+                return unsafe {
+                    if p.op == "daos_obj_fetch" {
+                        d.obj_fetch(oh, none, 0, dkey, 1, iods, sgls)
+                    } else {
+                        d.obj_update(oh, none, 0, dkey, 1, iods, sgls)
+                    }
+                };
+            }
             _ => {}
         }
         if let "daos_array_read" | "daos_array_write" = p.op {
@@ -2021,6 +2060,31 @@ impl MemDfs {
         let p = events::Pending::new(op, args, None);
         // SAFETY: the body runs while the library keeps the key, the size
         // and the buffer of the operation.
+        self.events
+            .launch(ev.cast(), op, p, &|p| unsafe { self.run_io(p) })
+    }
+
+    /// A fetch or an update of one akey with an event: launched, with the
+    /// body run at completion. `args` are the handle, the dkey, the iod and
+    /// the list of buffers. The crate submits one akey without a
+    /// transaction and without flags; a call that differs is refused as the
+    /// library refuses an event it cannot take.
+    #[cfg(feature = "eq")]
+    fn launch_obj(
+        &self,
+        ev: *mut c_void,
+        op: &'static str,
+        th: daos_handle_t,
+        flags: u64,
+        nr: u32,
+        args: [u64; 4],
+    ) -> c_int {
+        if th.cookie != 0 || flags != 0 || nr != 1 || args[1] == 0 || args[2] == 0 {
+            return -daos::DER_INVAL;
+        }
+        let p = events::Pending::new(op, args, None);
+        // SAFETY: the body runs while the library keeps the keys, the
+        // descriptors and the buffer of the operation.
         self.events
             .launch(ev.cast(), op, p, &|p| unsafe { self.run_io(p) })
     }
@@ -2544,10 +2608,12 @@ unsafe impl Raw for MemDfs {
     }
 
     unsafe fn daos_obj_close(&self, oh: daos_handle_t, _ev: *mut c_void) -> c_int {
-        if let Some(rc) = self.enter("daos_obj_close") {
-            return rc;
-        }
-        self.daos.lock().obj_close(oh, ObjKind::Obj)
+        self.logged("daos_obj_close", oh.cookie, || {
+            if let Some(rc) = self.enter("daos_obj_close") {
+                return rc;
+            }
+            self.daos.lock().obj_close(oh, ObjKind::Obj)
+        })
     }
 
     unsafe fn daos_obj_punch(
@@ -2624,14 +2690,32 @@ unsafe impl Raw for MemDfs {
         iods: *mut daos_iod_t,
         sgls: *mut d_sg_list_t,
         ioms: *mut c_void,
-        _ev: *mut c_void,
+        ev: *mut c_void,
     ) -> c_int {
+        // Noted first, also for a call an injected failure refuses.
+        #[cfg(all(test, feature = "mock", feature = "eq"))]
+        {
+            // SAFETY: the dkey of the call, when not NULL.
+            let dkey = (!dkey.is_null()).then(|| unsafe { (*dkey).iov_buf as usize });
+            *self.last_fetch.lock().unwrap() = Some(FetchSeen {
+                sgls_null: sgls.is_null(),
+                ev: ev as usize,
+                dkey: dkey.unwrap_or(0),
+            });
+        }
         if let Some(rc) = self.enter_tx("daos_obj_fetch", th) {
             return rc;
         }
         if !ioms.is_null() {
             return -daos::DER_INVAL;
         }
+        #[cfg(feature = "eq")]
+        if !ev.is_null() {
+            let args = [oh.cookie, dkey as u64, iods as u64, sgls as u64];
+            return self.launch_obj(ev, "daos_obj_fetch", th, flags, nr, args);
+        }
+        #[cfg(not(feature = "eq"))]
+        let _ = ev;
         // SAFETY: descriptors from the caller.
         unsafe {
             self.daos
@@ -2649,11 +2733,21 @@ unsafe impl Raw for MemDfs {
         nr: u32,
         iods: *mut daos_iod_t,
         sgls: *mut d_sg_list_t,
-        _ev: *mut c_void,
+        ev: *mut c_void,
     ) -> c_int {
         if let Some(rc) = self.enter_tx("daos_obj_update", th) {
             return rc;
         }
+        #[cfg(feature = "eq")]
+        if !ev.is_null() {
+            if sgls.is_null() {
+                return -daos::DER_INVAL;
+            }
+            let args = [oh.cookie, dkey as u64, iods as u64, sgls as u64];
+            return self.launch_obj(ev, "daos_obj_update", th, flags, nr, args);
+        }
+        #[cfg(not(feature = "eq"))]
+        let _ = ev;
         // SAFETY: descriptors from the caller.
         unsafe {
             self.daos

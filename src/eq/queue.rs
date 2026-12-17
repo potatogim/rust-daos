@@ -659,6 +659,48 @@ impl Eq {
         super::obj::kv_remove(self.stamp, &self.inner, kv, key)
     }
 
+    /// Read the single value of `dkey`/`akey` of `object` into `buf`,
+    /// without a transaction and without a condition. The result is that of
+    /// [`Object::get_single`](crate::obj::Object::get_single) with no
+    /// transaction: `None` when there is no value, `Some(size)` when the
+    /// value fit, and [`Error::BufferTooSmall`](crate::Error::BufferTooSmall)
+    /// in [`Done`](super::Done), with the buffer, when it did not. An empty
+    /// `buf` asks the library for the size through the queue: `None` when
+    /// there is no value, `BufferTooSmall` with the size otherwise.
+    ///
+    /// A key that is empty, or not 8 bytes on a level whose keys are
+    /// integers, is refused with
+    /// [`Error::InvalidArgument`](crate::Error::InvalidArgument) before the
+    /// queue is asked. The keys are copied at the submit; the caller's
+    /// slices are not used afterwards. The rules on the handle and the
+    /// container are those of [`Eq::array_read_at`]. A refused submit gives
+    /// the buffer back in [`Rejected`](super::Rejected).
+    pub fn fetch_single<B: IoBufMut>(
+        &self,
+        object: &crate::obj::Object,
+        dkey: &[u8],
+        akey: &[u8],
+        buf: B,
+    ) -> Submit<Option<usize>, B> {
+        super::obj::fetch_single(self.stamp, &self.inner, object, dkey, akey, buf)
+    }
+
+    /// Write `value` as the single value of `dkey`/`akey` of `object`,
+    /// without a transaction and without a condition, as
+    /// [`Object::put_single`](crate::obj::Object::put_single) with no
+    /// transaction does. An empty value is refused as `put_single` refuses
+    /// it; the rules on the keys, the handle and the container are those of
+    /// [`Eq::fetch_single`].
+    pub fn update_single<B: IoBuf>(
+        &self,
+        object: &crate::obj::Object,
+        dkey: &[u8],
+        akey: &[u8],
+        value: B,
+    ) -> Submit<(), B> {
+        super::obj::update_single(self.stamp, &self.inner, object, dkey, akey, value)
+    }
+
     /// The counters of the queue; atomic reads only.
     pub fn stats(&self) -> EqStats {
         self.inner.stats()

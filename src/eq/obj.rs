@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Submits on object, KV and array handles: what a handle gives the submit
-//! path, the array kinds (`Eq::array_read_at`, `Eq::array_write_at`) and
-//! the key-value kinds (`Eq::kv_get`, `Eq::kv_put`, `Eq::kv_remove`).
+//! path, the array kinds (`Eq::array_read_at`, `Eq::array_write_at`), the
+//! key-value kinds (`Eq::kv_get`, `Eq::kv_put`, `Eq::kv_remove`) and the
+//! single-value kinds (`Eq::fetch_single`, `Eq::update_single`).
 
 use std::cell::Cell;
 use std::ffi::CString;
@@ -20,11 +21,12 @@ use crate::error::{Error, Result};
 use crate::fork::Stamp;
 use crate::gate::{Lease, Pass};
 use crate::kv::{self, Kv};
-use crate::obj::ObjInner;
+use crate::obj::{self, ObjInner, Object, OwnedKey};
 use crate::stats::Gauges;
 use crate::sys::api::Raw;
 use crate::sys::{
-    d_iov_t, d_sg_list_t, daos_array_iod_t, daos_event_t, daos_handle_t, daos_range_t, DAOS_TX_NONE,
+    d_iov_t, d_sg_list_t, daos_array_iod_t, daos_event_t, daos_handle_t, daos_iod_t, daos_key_t,
+    daos_range_t, DAOS_IOD_SINGLE, DAOS_REC_ANY, DAOS_TX_NONE,
 };
 
 impl Target for Arc<ObjInner> {
@@ -541,5 +543,283 @@ pub(crate) fn kv_remove(stamp: Stamp, q: &Arc<EqInner>, kv: &Kv, key: &str) -> S
         KvRemoveOp {
             k: KvKey::new(kv, checked(&k)),
         }
+    })
+}
+
+/// The descriptors of one single value: the library reads the keys, the
+/// iod and the list until the operation completed, and a fetch writes the
+/// size of the value into the iod.
+struct SingleIo {
+    oh: daos_handle_t,
+    dkey: OwnedKey,
+    akey: OwnedKey,
+    dkey_iov: daos_key_t,
+    iod: daos_iod_t,
+    iov: d_iov_t,
+    sgl: d_sg_list_t,
+    native: Arc<Native>,
+}
+
+fn no_iov() -> d_iov_t {
+    d_iov_t {
+        iov_buf: std::ptr::null_mut(),
+        iov_buf_len: 0,
+        iov_len: 0,
+    }
+}
+
+impl SingleIo {
+    /// The descriptors of the keys `(dkey, akey)`, with `size` in the iod.
+    fn new(object: &Object, (dkey, akey): (OwnedKey, OwnedKey), size: u64) -> SingleIo {
+        let obj = &object.inner;
+        SingleIo {
+            oh: obj.oh,
+            dkey,
+            akey,
+            dkey_iov: no_iov(),
+            iod: daos_iod_t {
+                iod_name: no_iov(),
+                iod_type: DAOS_IOD_SINGLE,
+                iod_size: size,
+                iod_flags: 0,
+                iod_nr: 1,
+                iod_recxs: std::ptr::null_mut(),
+            },
+            iov: no_iov(),
+            sgl: d_sg_list_t {
+                sg_nr: 0,
+                sg_nr_out: 0,
+                sg_iovs: std::ptr::null_mut(),
+            },
+            native: Arc::clone(&obj.cont.native),
+        }
+    }
+
+    /// The buffer of `len` bytes at `ptr`.
+    fn bind(&mut self, ptr: *mut u8, len: usize) {
+        self.iov = d_iov_t {
+            iov_buf: ptr.cast(),
+            iov_buf_len: len,
+            iov_len: len,
+        };
+    }
+
+    /// Point the key iovs at the keys and the list at the iov, from the
+    /// block at its final address, right before the call. An integer key
+    /// is pointed at the `u64` inside the block.
+    fn link(&mut self) {
+        self.dkey_iov = self.dkey.iov();
+        self.iod.iod_name = self.akey.iov();
+        self.sgl = d_sg_list_t {
+            sg_nr: 1,
+            sg_nr_out: 0,
+            sg_iovs: &mut self.iov,
+        };
+    }
+}
+
+/// The checks of a single-value call before the queue is asked, in the
+/// order of the blocking calls: the dkey, for an update the value, the
+/// akey. The keys that passed them are put in `slot` for the kind.
+fn single_check<'a>(
+    object: &'a Object,
+    dkey: &'a [u8],
+    akey: &'a [u8],
+    slot: &'a Cell<Option<(OwnedKey, OwnedKey)>>,
+    value: bool,
+) -> impl FnOnce(usize) -> Result<()> + 'a {
+    move |len| {
+        let d = object.owned_key(dkey, true)?;
+        if value {
+            obj::check_single_value(len)?;
+        }
+        let a = object.owned_key(akey, false)?;
+        slot.set(Some((d, a)));
+        Ok(())
+    }
+}
+
+/// The keys that passed the checks.
+fn checked_keys(slot: &Cell<Option<(OwnedKey, OwnedKey)>>) -> (OwnedKey, OwnedKey) {
+    slot.take().expect("the keys passed the checks")
+}
+
+/// A fetch of one single value: into a buffer, or with an empty one a
+/// query of the size.
+pub(crate) struct FetchSingleOp<B> {
+    io: SingleIo,
+    /// A destination of length 0: the call passes no list.
+    query: bool,
+    _buf: std::marker::PhantomData<fn() -> B>,
+}
+
+impl<B: Send + 'static> Kind for FetchSingleOp<B> {
+    type Out = Option<usize>;
+    type Buf = B;
+    fn finish(&mut self, ev_error: i32, len: usize) -> Result<Option<usize>> {
+        let cap = (len > 0).then_some(len as u64);
+        obj::single_result(&self.io.native, ev_error, self.io.iod.iod_size, cap)
+    }
+}
+
+impl<B: IoBufMut> Launch for FetchSingleOp<B> {
+    type Target = Arc<ObjInner>;
+    const OP: &'static str = "daos_obj_fetch";
+    fn measure(buf: &B) -> Option<usize> {
+        Some(IoBuf::len(buf))
+    }
+    fn zero(_: &Arc<ObjInner>) -> Option<Option<usize>> {
+        // An empty destination asks the library for the size.
+        None
+    }
+    fn wants_pointer(len: usize) -> bool {
+        len > 0
+    }
+    fn pointer(buf: &mut B) -> *mut u8 {
+        buf.stable_mut_ptr()
+    }
+    fn bind(&mut self, ptr: *mut u8, len: usize) {
+        self.io.bind(ptr, len);
+        self.query = len == 0;
+    }
+    fn sent<'a>(obj: &'a Arc<ObjInner>, _q: &'a EqInner) -> Sent<'a> {
+        Sent::new(None, Self::OP, None, Some(&obj.cont.native))
+    }
+    unsafe fn call(&mut self, backend: &dyn Raw, _pass: &Pass<'_>, ev: *mut daos_event_t) -> i32 {
+        self.io.link();
+        // A size query passes no list: with one, the library does not ask
+        // for the size of a single value.
+        let sgls: *mut d_sg_list_t = if self.query {
+            std::ptr::null_mut()
+        } else {
+            &mut self.io.sgl
+        };
+        // SAFETY: as the caller promises; the handle is open under the pass
+        // of its container; the keys, the iod, the iov and the list live in
+        // the block, which does not move, until the operation completed;
+        // no I/O map.
+        unsafe {
+            backend.daos_obj_fetch(
+                self.io.oh,
+                DAOS_TX_NONE,
+                0,
+                &mut self.io.dkey_iov,
+                1,
+                &mut self.io.iod,
+                sgls,
+                std::ptr::null_mut(),
+                ev.cast(),
+            )
+        }
+    }
+}
+
+#[cfg(all(test, feature = "mock"))]
+impl<B: Send + 'static> FetchSingleOp<B> {
+    /// The address of the integer dkey kept in the block of `r`, read
+    /// without a borrow of the kind. Panics when the block holds the dkey
+    /// as bytes.
+    ///
+    /// # Safety
+    ///
+    /// `r` is a reference to a block of this kind (as for
+    /// [`Block::kind`](super::block::Block::kind)), and nothing writes the
+    /// dkey meanwhile: the library only reads it.
+    pub(crate) unsafe fn int_dkey_at(r: &super::block::BlockRef) -> usize {
+        let b = r.as_ptr().cast::<super::block::Block<Self>>().as_ptr();
+        // SAFETY: as the caller promises; the block lives while `r` does.
+        match unsafe { &*std::ptr::addr_of!((*(*b).kind.get()).io.dkey) } {
+            OwnedKey::U64(v) => v as *const u64 as usize,
+            OwnedKey::Bytes(k) => panic!("the dkey is kept as {} bytes", k.len()),
+        }
+    }
+}
+
+/// An update of one single value without a condition.
+pub(crate) struct UpdateSingleOp<B> {
+    io: SingleIo,
+    _buf: std::marker::PhantomData<fn() -> B>,
+}
+
+impl<B: Send + 'static> Kind for UpdateSingleOp<B> {
+    type Out = ();
+    type Buf = B;
+    fn finish(&mut self, ev_error: i32, _len: usize) -> Result<()> {
+        obj::update_result(&self.io.native, ev_error)
+    }
+}
+
+impl<B: IoBuf> Launch for UpdateSingleOp<B> {
+    type Target = Arc<ObjInner>;
+    const OP: &'static str = "daos_obj_update";
+    fn measure(buf: &B) -> Option<usize> {
+        Some(IoBuf::len(buf))
+    }
+    fn zero(_: &Arc<ObjInner>) -> Option<()> {
+        // Refused by the checks before this step.
+        None
+    }
+    fn wants_pointer(len: usize) -> bool {
+        len > 0
+    }
+    fn pointer(buf: &mut B) -> *mut u8 {
+        buf.stable_ptr() as *mut u8
+    }
+    fn bind(&mut self, ptr: *mut u8, len: usize) {
+        self.io.bind(ptr, len);
+        self.io.iod.iod_size = len as u64;
+    }
+    fn sent<'a>(obj: &'a Arc<ObjInner>, _q: &'a EqInner) -> Sent<'a> {
+        Sent::new(None, Self::OP, None, Some(&obj.cont.native))
+    }
+    unsafe fn call(&mut self, backend: &dyn Raw, _pass: &Pass<'_>, ev: *mut daos_event_t) -> i32 {
+        self.io.link();
+        // SAFETY: as for a fetch; the library only reads the keys, the
+        // descriptors and the value.
+        unsafe {
+            backend.daos_obj_update(
+                self.io.oh,
+                DAOS_TX_NONE,
+                0,
+                &mut self.io.dkey_iov,
+                1,
+                &mut self.io.iod,
+                &mut self.io.sgl,
+                ev.cast(),
+            )
+        }
+    }
+}
+
+pub(crate) fn fetch_single<B: IoBufMut>(
+    stamp: Stamp,
+    q: &Arc<EqInner>,
+    object: &Object,
+    dkey: &[u8],
+    akey: &[u8],
+    buf: B,
+) -> Submit<Option<usize>, B> {
+    let k = Cell::new(None);
+    let check = single_check(object, dkey, akey, &k, false);
+    submit(stamp, q, &object.inner, buf, check, || FetchSingleOp {
+        io: SingleIo::new(object, checked_keys(&k), DAOS_REC_ANY),
+        query: true,
+        _buf: std::marker::PhantomData,
+    })
+}
+
+pub(crate) fn update_single<B: IoBuf>(
+    stamp: Stamp,
+    q: &Arc<EqInner>,
+    object: &Object,
+    dkey: &[u8],
+    akey: &[u8],
+    value: B,
+) -> Submit<(), B> {
+    let k = Cell::new(None);
+    let check = single_check(object, dkey, akey, &k, true);
+    submit(stamp, q, &object.inner, value, check, || UpdateSingleOp {
+        io: SingleIo::new(object, checked_keys(&k), 0),
+        _buf: std::marker::PhantomData,
     })
 }

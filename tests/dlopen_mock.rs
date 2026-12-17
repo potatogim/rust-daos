@@ -3262,6 +3262,105 @@ mod queues {
         assert_eq!(ctl.live_objs(), 0);
     }
 
+    pub(crate) fn eq_single_value_io_through_the_library() {
+        init_mock(MockVariant::Full);
+        let ctl = MockCtl::open(MockVariant::Full);
+        let c = Container::open("pool", "eq-single").unwrap();
+        let hashed = c
+            .object(
+                super::new_oid(&c, ObjectType::MultiHashed),
+                OpenMode::ReadWrite,
+            )
+            .unwrap();
+        let int = c
+            .object(
+                super::new_oid(&c, ObjectType::DkeyUint64),
+                OpenMode::ReadWrite,
+            )
+            .unwrap();
+        for (m, reaper) in MODES.into_iter().enumerate() {
+            let q = queue(reaper);
+            for (o, dkey) in [(&hashed, b"dkey".to_vec()), (&int, u64_key(5).to_vec())] {
+                let value = pattern(60 + m as u64, 24);
+                // Completions held: the library reads the keys, the iod and
+                // the list after the submit returned, and the key vectors of
+                // the caller are gone by then.
+                ctl.eq_hold(true);
+                let (d, a) = (dkey.clone(), format!("akey-{m}").into_bytes());
+                let update = q.update_single(o, &d, &a, value.clone()).unwrap();
+                drop((d, a));
+                ctl.eq_hold(false);
+                ctl.eq_release(0);
+                done(update).0.unwrap();
+                let akey = format!("akey-{m}").into_bytes();
+                // The value is under those keys, and not under "akey-x".
+                assert_eq!(
+                    o.get_single_vec(None, &dkey, &akey).unwrap(),
+                    Some(value.clone())
+                );
+                assert_eq!(o.get_single_vec(None, &dkey, b"akey-x").unwrap(), None);
+                for (key, len) in [
+                    (&akey[..], 32usize),
+                    (&akey[..], 24),
+                    (&akey[..], 8),
+                    (&akey[..], 0),
+                    (b"akey-x", 8),
+                    (b"akey-x", 0),
+                ] {
+                    ctl.eq_hold(true);
+                    let op = q.fetch_single(o, &dkey, key, vec![0xEEu8; len]).unwrap();
+                    ctl.eq_hold(false);
+                    ctl.eq_release(0);
+                    let (r, back) = done(op);
+                    let mut twin = vec![0xEEu8; len];
+                    let blocking = o.get_single(None, &dkey, key, &mut twin);
+                    assert_eq!(format!("{r:?}"), format!("{blocking:?}"), "{key:?} {len}");
+                    assert_eq!(back, twin, "{key:?} {len}");
+                    match (key == &akey[..], len) {
+                        (true, 0 | 8) => assert!(
+                            matches!(r, Err(Error::BufferTooSmall { needed: 24, .. })),
+                            "{r:?}"
+                        ),
+                        (true, _) => assert_eq!(r.unwrap(), Some(24)),
+                        (false, _) => assert_eq!(r.unwrap(), None),
+                    }
+                }
+            }
+            q.close(T5).unwrap();
+        }
+        // A failure set while a call of the same function is held belongs
+        // to the next call submitted, not to the one that completes next.
+        let q = queue(Reaper::Caller);
+        hashed.put_single(None, b"d", b"a", &[1u8; 4]).unwrap();
+        for op in ["daos_obj_update", "daos_obj_fetch"] {
+            ctl.eq_hold(true);
+            let submit = || -> Box<dyn FnOnce() -> Result<(), Error>> {
+                if op == "daos_obj_update" {
+                    done_unit(q.update_single(&hashed, b"d", b"b", vec![2u8; 3]).unwrap())
+                } else {
+                    let op = q.fetch_single(&hashed, b"d", b"a", vec![0u8; 8]).unwrap();
+                    Box::new(move || done(op).0.map(|_| ()))
+                }
+            };
+            let first = submit();
+            ctl.eq_fail_completion(op, -1005);
+            let second = submit();
+            ctl.eq_hold(false);
+            ctl.eq_release(0);
+            first().unwrap();
+            match second() {
+                Err(Error::Daos { op: o, code, .. }) => assert_eq!((o, code.value()), (op, 1005)),
+                other => panic!("{op}: {other:?}"),
+            }
+        }
+        q.close(T5).unwrap();
+        assert_eq!(ctl.live_events(), 0);
+        assert_eq!(ctl.calls("daos_event_init"), ctl.calls("daos_event_fini"));
+        drop((hashed, int));
+        c.close(T).unwrap();
+        assert_eq!(ctl.live_objs(), 0);
+    }
+
     pub(crate) fn eq_closed_handle_through_the_library() {
         let (ctl, c, byte, cells) = arrays();
         let q = queue(Reaper::Caller);
@@ -4224,6 +4323,10 @@ fn main() {
         case(
             "eq_kv_io_through_the_library",
             queues::eq_kv_io_through_the_library,
+        ),
+        case(
+            "eq_single_value_io_through_the_library",
+            queues::eq_single_value_io_through_the_library,
         ),
         case(
             "eq_closed_handle_through_the_library",

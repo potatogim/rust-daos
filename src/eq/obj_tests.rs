@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Jihyeon Gim
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Cases of the operations on object handles: the array and key-value
-//! kinds, the lease on the container gate and the closes that the helper
-//! thread makes after an operation.
+//! Cases of the operations on object handles: the array, key-value and
+//! single-value kinds, the lease on the container gate and the closes that
+//! the helper thread makes after an operation.
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
@@ -25,7 +25,7 @@ use crate::gate::testing::set_clock;
 use crate::gate::Gated;
 use crate::kv::Kv;
 use crate::mock::MemDfs;
-use crate::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
+use crate::obj::{u64_key, ClassHints, Object, ObjectClass, ObjectType, OpenMode};
 use crate::stats::IoCounts;
 use crate::sys::api::Raw;
 
@@ -99,13 +99,19 @@ fn all_on_the_helper(m: &MemDfs, op: &str, n: usize) {
     assert!(t.iter().all(|t| t.as_deref() == HELPER), "{op}: {t:?}");
 }
 
-/// The wait of each operation of `array_io_matches_the_blocking_calls`.
-/// Nothing holds its completions, but under Miri the reaper of thread mode
-/// can take longer than 5 s of real time to run.
+/// The wait of each operation of `array_io_matches_the_blocking_calls` and
+/// `single_value_io_matches_the_blocking_calls`. Nothing holds their
+/// completions, but under Miri the reaper of thread mode can take longer
+/// than 5 s of real time to run.
 #[cfg(not(miri))]
 const WAIT: Duration = T5;
 #[cfg(miri)]
 const WAIT: Duration = Duration::from_secs(30);
+
+/// Wait at most [`WAIT`] for `op` and take its result.
+fn wait_done<T: std::fmt::Debug, B>(op: Op<T, B>) -> super::Done<T, B> {
+    done(op.wait(WAIT))
+}
 
 #[test]
 fn array_io_matches_the_blocking_calls() {
@@ -1385,4 +1391,637 @@ fn kv_buffer_methods_are_called_once() {
         .result
         .unwrap_err();
     assert_eq!(c.get(), (1, 0, 0));
+}
+
+// -- Single-value kinds ------------------------------------------------------
+
+pub(crate) struct SSetup {
+    pub(crate) m: Arc<MemDfs>,
+    pub(crate) c: Container,
+    /// Hashed keys.
+    pub(crate) hashed: Arc<Object>,
+    /// Integer dkeys.
+    pub(crate) int: Arc<Object>,
+    pub(crate) eq: Eq,
+}
+
+/// An object of `ty` in `c`.
+fn object_of(c: &Container, ty: ObjectType) -> Object {
+    let oid = c
+        .oid_allocator()
+        .next(ty, ObjectClass::S1, ClassHints::default())
+        .unwrap();
+    c.object(oid, OpenMode::ReadWrite).unwrap()
+}
+
+/// A backend, a container, a `MultiHashed` and a `DkeyUint64` object and a
+/// queue.
+pub(crate) fn ssetup(options: &EqOptions) -> SSetup {
+    let m = backend();
+    let c = Container::open_mock(m.clone(), &ContainerOptions::new("p", "c")).unwrap();
+    let hashed = Arc::new(object_of(&c, ObjectType::MultiHashed));
+    let int = Arc::new(object_of(&c, ObjectType::DkeyUint64));
+    let eq = Eq::new_mock(m.clone(), options).unwrap();
+    SSetup {
+        m,
+        c,
+        hashed,
+        int,
+        eq,
+    }
+}
+
+/// The dkey of the tests on `o`: 8 bytes when its dkeys are integers.
+fn dk(o: &Object) -> Vec<u8> {
+    if o.key_types().0 {
+        u64_key(7).to_vec()
+    } else {
+        b"dk".to_vec()
+    }
+}
+
+const SINGLE_OPS: [&str; 2] = ["daos_obj_fetch", "daos_obj_update"];
+
+/// The result of each single-value kind through the queue on the hashed
+/// object, with a destination of 8 bytes for the fetch; the buffer comes
+/// back with it.
+fn single_each(s: &SSetup, op: &str) -> crate::error::Result<()> {
+    if op == "daos_obj_fetch" {
+        let d = reap(accepted(s.eq.fetch_single(
+            &s.hashed,
+            b"dk",
+            b"ak",
+            vec![0u8; 8],
+        )));
+        assert_eq!(d.buf.len(), 8);
+        d.result.map(|_| ())
+    } else {
+        let d = reap(accepted(s.eq.update_single(
+            &s.hashed,
+            b"dk",
+            b"ak",
+            vec![1u8; 4],
+        )));
+        assert_eq!(d.buf, vec![1u8; 4]);
+        d.result
+    }
+}
+
+/// The same call, blocking.
+fn single_blocking(s: &SSetup, op: &str) -> crate::error::Result<()> {
+    if op == "daos_obj_fetch" {
+        s.hashed
+            .get_single(None, b"dk", b"ak", &mut [0u8; 8])
+            .map(|_| ())
+    } else {
+        s.hashed.put_single(None, b"dk", b"ak", &[1u8; 4])
+    }
+}
+
+fn too_small(needed: u64) -> crate::error::Result<Option<usize>> {
+    Err(Error::BufferTooSmall {
+        op: "daos_obj_fetch",
+        needed,
+    })
+}
+
+#[test]
+fn single_value_io_matches_the_blocking_calls() {
+    for mode in MODES {
+        let s = ssetup(&EqOptions::new().reaper(mode));
+        // Each object gets values of its own seeds.
+        for (o, seed) in [(&s.hashed, 10u8), (&s.int, 20)] {
+            let d = dk(o);
+            let value = pattern(8, seed);
+            let r = wait_done(accepted(s.eq.update_single(o, &d, b"ak", value.clone())));
+            r.result.unwrap();
+            assert_eq!(r.buf, value);
+            assert_eq!(
+                o.get_single_vec(None, &d, b"ak").unwrap(),
+                Some(value.clone())
+            );
+            // Akey, length of the destination, the expected result.
+            let table = [
+                (&b"missing"[..], 16, Ok(None)),
+                (b"ak", 16, Ok(Some(8))),
+                (b"ak", 8, Ok(Some(8))),
+                (b"ak", 4, too_small(8)),
+                (b"ak", 0, too_small(8)),
+                (b"missing", 0, Ok(None)),
+            ];
+            for (akey, cap, want) in table {
+                let r = s.eq.fetch_single(o, &d, akey, vec![0xEEu8; cap]);
+                let got = done(accepted(r).wait(WAIT));
+                let mut b = vec![0xEEu8; cap];
+                let blocking = o.get_single(None, &d, akey, &mut b);
+                let (g, twin) = (format!("{:?}", got.result), format!("{blocking:?}"));
+                assert_eq!(g, format!("{want:?}"), "{akey:?} {cap}");
+                assert_eq!(g, twin, "{akey:?} {cap}");
+                assert_eq!(got.buf, b, "{akey:?} {cap}");
+                if want.as_ref().is_ok_and(|w| w.is_some()) {
+                    assert_eq!(&got.buf[..8], &value[..]);
+                }
+            }
+            // An overwrite with a shorter value, through the queue and
+            // blocking: the same stored value and the same result.
+            let short = pattern(3, seed + 1);
+            let q = wait_done(accepted(s.eq.update_single(o, &d, b"ak", short.clone())));
+            q.result.unwrap();
+            assert_eq!(
+                o.get_single_vec(None, &d, b"ak").unwrap(),
+                Some(short.clone())
+            );
+            let blocking = o.put_single(None, &d, b"other", &short);
+            assert!(blocking.is_ok());
+            let other = pattern(5, seed + 2);
+            let q = wait_done(accepted(s.eq.update_single(o, &d, b"other", other.clone())));
+            assert_eq!(format!("{:?}", q.result), format!("{blocking:?}"));
+            assert_eq!(o.get_single_vec(None, &d, b"other").unwrap(), Some(other));
+        }
+        // Each object holds its own value under its dkey: an update that
+        // reached the other object would show here.
+        let h = s.hashed.get_single_vec(None, b"dk", b"ak").unwrap();
+        let i = s.int.get_single_vec(None, &u64_key(7), b"ak").unwrap();
+        assert_eq!(h, Some(pattern(3, 11)));
+        assert_eq!(i, Some(pattern(3, 21)));
+        assert_ne!(h, i);
+        polls_never_wait(&s.m);
+    }
+}
+
+#[test]
+fn empty_fetch_asks_for_the_size_without_buffers() {
+    let s = ssetup(&caller());
+    s.hashed
+        .put_single(None, b"dk", b"ak", &pattern(5000, 1))
+        .unwrap();
+    for (akey, want) in [(&b"ak"[..], too_small(5000)), (b"missing", Ok(None))] {
+        let calls = s.m.calls("daos_obj_fetch");
+        let op = accepted(s.eq.fetch_single(&s.hashed, b"dk", akey, NoPointer));
+        let seen = s.m.last_fetch().unwrap();
+        assert_eq!(s.m.calls("daos_obj_fetch"), calls + 1);
+        assert!(seen.sgls_null, "{akey:?}: {seen:?}");
+        assert_ne!(seen.ev, 0, "{akey:?}");
+        let d = done(op.wait(T5));
+        assert_eq!(format!("{:?}", d.result), format!("{want:?}"), "{akey:?}");
+        let blocking = s.hashed.get_single(None, b"dk", akey, &mut []);
+        assert_eq!(format!("{:?}", d.result), format!("{blocking:?}"));
+    }
+    polls_never_wait(&s.m);
+}
+
+#[test]
+fn single_value_mapping_covers_every_answer_of_the_library() {
+    use crate::obj::single_result;
+    let s = ssetup(&caller());
+    let n = &s.c.conn.native;
+    let show = |r: crate::error::Result<Option<usize>>| format!("{r:?}");
+    // 0 with a size above the destination: what DAOS may answer, which the
+    // test backends never do (they return DER_REC2BIG).
+    assert_eq!(show(single_result(n, 0, 9, Some(4))), show(too_small(9)));
+    assert_eq!(
+        show(single_result(n, -2013, 9, Some(4))),
+        show(too_small(9))
+    );
+    assert_eq!(
+        show(single_result(n, -2013, 3, Some(4))),
+        show(too_small(0))
+    );
+    assert_eq!(show(single_result(n, 0, 4, Some(4))), show(Ok(Some(4))));
+    assert_eq!(show(single_result(n, 0, 0, Some(4))), show(Ok(None)));
+    // A size query.
+    assert_eq!(show(single_result(n, 0, 0, None)), show(Ok(None)));
+    assert_eq!(show(single_result(n, 0, 7, None)), show(too_small(7)));
+    assert_eq!(show(single_result(n, -2013, 7, None)), show(too_small(0)));
+    assert_eq!(
+        daos_code(&single_result(n, -1005, 0, None).unwrap_err()),
+        ("daos_obj_fetch", 1005)
+    );
+    assert!(!n.own_suspect());
+    assert!(single_result(n, -1002, 0, Some(4))
+        .unwrap_err()
+        .is_no_handle());
+    assert!(n.own_suspect());
+}
+
+#[test]
+fn single_value_operations_leave_the_io_counters_alone() {
+    let s = ssetup(&caller());
+    let before = s.m.stats().io;
+    reap(accepted(s.eq.update_single(
+        &s.hashed,
+        b"dk",
+        b"ak",
+        pattern(6, 1),
+    )))
+    .result
+    .unwrap();
+    reap(accepted(s.eq.fetch_single(
+        &s.hashed,
+        b"dk",
+        b"ak",
+        vec![0u8; 6],
+    )))
+    .result
+    .unwrap();
+    reap(accepted(s.eq.fetch_single(
+        &s.hashed,
+        b"dk",
+        b"ak",
+        Vec::new(),
+    )))
+    .result
+    .unwrap_err();
+    s.m.fail_completion("daos_obj_update", -1005);
+    reap(accepted(s.eq.update_single(
+        &s.hashed,
+        b"dk",
+        b"ak",
+        vec![1u8; 2],
+    )))
+    .result
+    .unwrap_err();
+    s.m.fail_next("daos_obj_fetch", -1005);
+    refused(s.eq.fetch_single(&s.hashed, b"dk", b"ak", vec![0u8; 2]));
+    let after = s.m.stats().io;
+    assert_eq!(
+        (after.file_read, after.file_write),
+        (before.file_read, before.file_write)
+    );
+    assert_eq!(
+        (after.array_read, after.array_write),
+        (before.array_read, before.array_write)
+    );
+}
+
+#[test]
+fn single_value_argument_rules() {
+    let s = ssetup(&caller());
+    let other = Eq::new_mock(s.m.clone(), &caller()).unwrap();
+    other.close(T5).unwrap();
+    let seven = [7u8; 7];
+    for eq in [&s.eq, &other] {
+        let natives = || SINGLE_OPS.map(|op| s.m.calls(op));
+        let (inits, queued, rejected, calls) = (
+            s.m.calls("daos_event_init"),
+            s.m.queued_events(),
+            eq.stats().rejected,
+            natives(),
+        );
+        let text = |e: &Error| match e {
+            Error::InvalidArgument(t) => *t,
+            other => panic!("{other:?}"),
+        };
+        // Object, dkey, akey, length of the value (0 for an empty one).
+        let cases: [(&Object, &[u8], &[u8], usize); 6] = [
+            (&s.int, &seven, b"ak", 4),
+            (&s.int, b"", b"ak", 4),
+            (&s.hashed, b"dk", b"", 4),
+            (&s.hashed, b"dk", b"ak", 0),
+            // The order of the blocking update: the dkey, the value, the
+            // akey.
+            (&s.int, &seven, b"ak", 0),
+            (&s.hashed, b"dk", b"", 0),
+        ];
+        for (i, (o, d, a, len)) in cases.into_iter().enumerate() {
+            let before = eq.stats().rejected;
+            let r = refused(eq.update_single(o, d, a, vec![1u8; len]));
+            assert_eq!(r.buf.len(), len, "case {i}");
+            let blocking = o.put_single(None, d, a, &[1u8; 4][..len]).unwrap_err();
+            assert_eq!(text(&r.error), text(&blocking), "case {i}");
+            assert_eq!(eq.stats().rejected, before + 1, "update case {i}");
+            if len > 0 {
+                let r = refused(eq.fetch_single(o, d, a, vec![0u8; 3]));
+                assert_eq!(r.buf.len(), 3, "case {i}");
+                let blocking = o.get_single(None, d, a, &mut [0u8; 3]).unwrap_err();
+                assert_eq!(text(&r.error), text(&blocking), "case {i}");
+                assert_eq!(eq.stats().rejected, before + 2, "fetch case {i}");
+            }
+        }
+        assert_eq!(
+            text(&refused(eq.fetch_single(&s.int, &seven, b"ak", NoPointer)).error),
+            "keys of integer-keyed object types are 8 bytes (u64_key)"
+        );
+        assert_eq!(
+            text(&refused(eq.update_single(&s.hashed, b"dk", b"ak", Vec::new())).error),
+            "a single value must not be empty (use punch_akeys)"
+        );
+        assert_eq!(eq.stats().rejected, rejected + 11);
+        assert_eq!(s.m.calls("daos_event_init"), inits);
+        assert_eq!(s.m.queued_events(), queued);
+        assert_eq!(natives(), calls);
+    }
+    // A closed queue with good arguments.
+    let r = refused(other.fetch_single(&s.hashed, b"dk", b"ak", vec![0u8; 3]));
+    assert!(matches!(r.error, Error::Closed), "{:?}", r.error);
+}
+
+#[test]
+fn single_value_completion_errors() {
+    let s = ssetup(&caller());
+    s.hashed
+        .put_single(None, b"dk", b"ak", &pattern(8, 1))
+        .unwrap();
+    for op in SINGLE_OPS {
+        let failed = s.eq.stats().failed;
+        s.m.fail_completion(op, -1005);
+        let e = single_each(&s, op).unwrap_err();
+        s.m.fail_next(op, -1005);
+        let blocking = single_blocking(&s, op).unwrap_err();
+        assert_eq!(daos_code(&e), (op, 1005));
+        assert_eq!(daos_code(&e), daos_code(&blocking));
+        assert_eq!(e.class(), blocking.class());
+        assert_eq!(e.scope(), blocking.scope());
+        assert_eq!(s.eq.stats().failed, failed + 1, "{op}");
+        // A call the library never launched with the error on its event.
+        s.m.leave_unlaunched(op, -1005);
+        assert_eq!(daos_code(&single_each(&s, op).unwrap_err()), (op, 1005));
+    }
+    // The failed update stored nothing.
+    assert_eq!(
+        s.hashed.get_single_vec(None, b"dk", b"ak").unwrap(),
+        Some(pattern(8, 1))
+    );
+    // DER_REC2BIG on a fetch with a buffer.
+    s.m.fail_completion("daos_obj_fetch", -2013);
+    let d = reap(accepted(s.eq.fetch_single(
+        &s.hashed,
+        b"dk",
+        b"ak",
+        vec![0u8; 4],
+    )));
+    s.m.fail_next("daos_obj_fetch", -2013);
+    let blocking = s.hashed.get_single(None, b"dk", b"ak", &mut [0u8; 4]);
+    assert!(
+        matches!(
+            d.result,
+            Err(Error::BufferTooSmall {
+                op: "daos_obj_fetch",
+                ..
+            })
+        ),
+        "{:?}",
+        d.result
+    );
+    assert_eq!(format!("{:?}", d.result), format!("{blocking:?}"));
+    assert_eq!(d.buf.len(), 4);
+    polls_never_wait(&s.m);
+}
+
+#[test]
+fn single_value_calls_carry_the_event_of_the_queue() {
+    let s = ssetup(&caller());
+    s.hashed
+        .put_single(None, b"dk", b"ak", &pattern(4, 1))
+        .unwrap();
+    let hold = s.m.hold_completions();
+    let f = carries_the_event(&s.m, &s.eq, "daos_obj_fetch", || {
+        accepted(s.eq.fetch_single(&s.hashed, b"dk", b"ak", vec![0u8; 8]))
+    });
+    let q = carries_the_event(&s.m, &s.eq, "daos_obj_fetch", || {
+        accepted(s.eq.fetch_single(&s.hashed, b"dk", b"ak", Vec::new()))
+    });
+    let u = carries_the_event(&s.m, &s.eq, "daos_obj_update", || {
+        accepted(s.eq.update_single(&s.hashed, b"dk", b"other", vec![2u8; 3]))
+    });
+    s.m.fail_completion("daos_obj_update", -1005);
+    let failing = accepted(s.eq.update_single(&s.hashed, b"dk", b"third", vec![2u8; 3]));
+    hold.release_all();
+    let d = reap(f);
+    assert_eq!(d.result.unwrap(), Some(4));
+    assert_eq!(&d.buf[..4], &pattern(4, 1)[..]);
+    assert!(matches!(
+        reap(q).result,
+        Err(Error::BufferTooSmall { needed: 4, .. })
+    ));
+    reap(u).result.unwrap();
+    assert_eq!(
+        daos_code(&reap(failing).result.unwrap_err()),
+        ("daos_obj_update", 1005)
+    );
+    assert_eq!(
+        s.hashed.get_single_vec(None, b"dk", b"other").unwrap(),
+        Some(vec![2u8; 3])
+    );
+    assert_eq!(
+        s.hashed.get_single_vec(None, b"dk", b"third").unwrap(),
+        None
+    );
+}
+
+#[test]
+fn single_value_failure_belongs_to_the_next_submitted_call() {
+    for op in SINGLE_OPS {
+        let s = ssetup(&caller());
+        s.hashed
+            .put_single(None, b"dk", b"ak", &pattern(4, 1))
+            .unwrap();
+        let hold = s.m.hold_completions();
+        // The first is submitted before the failure is set.
+        if op == "daos_obj_fetch" {
+            let first = accepted(s.eq.fetch_single(&s.hashed, b"dk", b"ak", vec![0u8; 8]));
+            s.m.fail_completion(op, -1005);
+            let second = accepted(s.eq.fetch_single(&s.hashed, b"dk", b"ak", vec![0u8; 8]));
+            hold.release_all();
+            let d = reap(first);
+            assert_eq!(d.result.unwrap(), Some(4));
+            assert_eq!(&d.buf[..4], &pattern(4, 1)[..]);
+            assert_eq!(daos_code(&reap(second).result.unwrap_err()), (op, 1005));
+        } else {
+            let first = accepted(s.eq.update_single(&s.hashed, b"dk", b"a", vec![3u8; 2]));
+            s.m.fail_completion(op, -1005);
+            let second = accepted(s.eq.update_single(&s.hashed, b"dk", b"b", vec![3u8; 2]));
+            hold.release_all();
+            reap(first).result.unwrap();
+            assert_eq!(daos_code(&reap(second).result.unwrap_err()), (op, 1005));
+            assert_eq!(
+                s.hashed.get_single_vec(None, b"dk", b"a").unwrap(),
+                Some(vec![3u8; 2])
+            );
+            assert_eq!(s.hashed.get_single_vec(None, b"dk", b"b").unwrap(), None);
+        }
+    }
+}
+
+#[test]
+fn single_value_no_handle_marks_the_connection() {
+    for op in SINGLE_OPS {
+        let s = ssetup(&caller());
+        s.m.fail_completion(op, -1002);
+        assert!(single_each(&s, op).unwrap_err().is_no_handle());
+        assert!(s.c.conn.native.own_suspect(), "{op}: completion");
+
+        let s = ssetup(&caller());
+        s.m.fail_next(op, -1002);
+        let e = if op == "daos_obj_fetch" {
+            refused(s.eq.fetch_single(&s.hashed, b"dk", b"ak", vec![0u8; 8])).error
+        } else {
+            refused(s.eq.update_single(&s.hashed, b"dk", b"ak", vec![1u8; 4])).error
+        };
+        assert!(e.is_no_handle(), "{e:?}");
+        assert!(s.c.conn.native.own_suspect(), "{op}: refused call");
+    }
+}
+
+#[test]
+fn single_value_never_launched_gives_everything_back() {
+    for op in SINGLE_OPS {
+        let s = ssetup(&caller());
+        s.m.fail_next(op, -1009);
+        let e = if op == "daos_obj_fetch" {
+            let buf = vec![0u8; 8];
+            let p = buf.as_ptr();
+            let r = refused(s.eq.fetch_single(&s.hashed, b"dk", b"ak", buf));
+            assert_eq!(r.buf.as_ptr(), p);
+            // The refused call is the one the backend noted.
+            let seen = s.m.last_fetch().unwrap();
+            assert!(seen.ev != 0 && !seen.sgls_null, "{seen:?}");
+            r.error
+        } else {
+            let buf = vec![1u8; 4];
+            let p = buf.as_ptr();
+            let r = refused(s.eq.update_single(&s.hashed, b"dk", b"ak", buf));
+            assert_eq!(r.buf.as_ptr(), p);
+            r.error
+        };
+        assert_eq!(daos_code(&e), (op, 1009));
+        assert_eq!(s.m.calls("daos_event_init"), s.m.calls("daos_event_fini"));
+        assert!(s.eq.inner().lock().table.is_empty());
+        assert_eq!(s.c.conn.gate().leases(), 0);
+        s.c.close(ZERO).unwrap();
+    }
+}
+
+#[test]
+fn closed_object_handle_is_closed_by_the_helper() {
+    for mode in MODES {
+        let s = ssetup(&EqOptions::new().reaper(mode));
+        let o = object_of(&s.c, ObjectType::MultiHashed);
+        let hold = s.m.hold_completions();
+        let op = accepted(s.eq.update_single(&o, b"dk", b"ak", vec![1u8; 4]));
+        let closes = s.m.calls("daos_obj_close");
+        o.close().unwrap();
+        assert_eq!(s.m.calls("daos_obj_close"), closes);
+        hold.release_all();
+        done(op.wait(T5)).result.unwrap();
+        assert!(until(|| s.m.calls("daos_obj_close") == closes + 1));
+        assert!(until(|| s.m.stats().deferred_pending == 0));
+        all_on_the_helper(&s.m, "daos_obj_close", 1);
+        assert_eq!(s.m.stats().deferred_release_errors, 0);
+    }
+}
+
+/// A fetch submitted from a function that returns: the key vectors of the
+/// caller are gone before the operation runs.
+fn fetch_with_keys_of_its_own(
+    s: &SSetup,
+    dkey: Vec<u8>,
+    akey: Vec<u8>,
+) -> Op<Option<usize>, Vec<u8>> {
+    let op = accepted(s.eq.fetch_single(&s.hashed, &dkey, &akey, vec![0u8; 8]));
+    drop((dkey, akey));
+    op
+}
+
+#[test]
+fn single_value_keys_outlive_the_submit() {
+    let s = ssetup(&caller());
+    s.hashed
+        .put_single(None, b"alpha", b"one", &pattern(3, 1))
+        .unwrap();
+    s.hashed
+        .put_single(None, b"beta", b"two", &pattern(5, 2))
+        .unwrap();
+    let hold = s.m.hold_completions();
+    let op = fetch_with_keys_of_its_own(&s, b"beta".to_vec(), b"two".to_vec());
+    // Memory the keys used may be taken by other vectors now.
+    let others = (b"alpha".to_vec(), b"one".to_vec());
+    hold.release_all();
+    let d = reap(op);
+    assert_eq!(d.result.unwrap(), Some(5));
+    assert_eq!(&d.buf[..5], &pattern(5, 2)[..]);
+    drop(others);
+}
+
+#[test]
+fn integer_key_is_kept_as_an_integer() {
+    use super::obj::FetchSingleOp;
+    use crate::obj::OwnedKey;
+    let s = ssetup(&caller());
+    let key = u64_key(0x0102_0304_0506_0708);
+    match s.int.owned_key(&key, true).unwrap() {
+        OwnedKey::U64(v) => assert_eq!(v, 0x0102_0304_0506_0708),
+        other => panic!("{other:?}"),
+    }
+    match s.hashed.owned_key(&key, true).unwrap() {
+        OwnedKey::Bytes(b) => assert_eq!(b, key),
+        other => panic!("{other:?}"),
+    }
+    s.int.put_single(None, &key, b"ak", &pattern(4, 3)).unwrap();
+    // The caller's key at an odd address.
+    let mut odd = [0u8; 9];
+    odd[1..].copy_from_slice(&key);
+    let hold = s.m.hold_completions();
+    let op = accepted(s.eq.fetch_single(&s.int, &odd[1..], b"ak", vec![0u8; 8]));
+    let seen = s.m.last_fetch().unwrap();
+    // SAFETY: the block of a `fetch_single` into a `Vec<u8>`; its
+    // completion is held, so the library only reads the dkey meanwhile.
+    let at = unsafe { FetchSingleOp::<Vec<u8>>::int_dkey_at(&op.block().unwrap()) };
+    // The library got the address of the integer in the block of this
+    // submit, not of a copy.
+    assert_eq!(seen.dkey, at);
+    assert_eq!(at % 8, 0);
+    assert_ne!(at, odd[1..].as_ptr() as usize);
+    let block = op.block().unwrap().as_ptr().as_ptr() as usize;
+    assert!(at > block, "the integer lies inside the block");
+    hold.release_all();
+    let d = reap(op);
+    assert_eq!(d.result.unwrap(), Some(4));
+    assert_eq!(&d.buf[..4], &pattern(4, 3)[..]);
+}
+
+#[test]
+fn single_value_submit_and_completion_without_a_common_lock() {
+    let s = ssetup(&caller());
+    s.hashed
+        .put_single(None, b"dk", b"ak", &pattern(6, 3))
+        .unwrap();
+    let outside = s.m.complete_outside();
+    for _ in 0..20 {
+        let d = reap(accepted(s.eq.fetch_single(
+            &s.hashed,
+            b"dk",
+            b"ak",
+            vec![0u8; 8],
+        )));
+        assert_eq!(d.result.unwrap(), Some(6));
+        assert_eq!(&d.buf[..6], &pattern(6, 3)[..]);
+    }
+    drop(outside);
+    assert_eq!(s.eq.stats().failed, 0);
+}
+
+#[test]
+fn single_value_buffer_methods_are_called_once() {
+    let s = ssetup(&caller());
+    s.hashed
+        .put_single(None, b"dk", b"ak", &pattern(4, 1))
+        .unwrap();
+    let b = TestBuf::new(vec![0u8; 8]);
+    let c = b.counts.clone();
+    let d = reap(accepted(s.eq.fetch_single(&s.hashed, b"dk", b"ak", b)));
+    assert_eq!(d.result.unwrap(), Some(4));
+    assert_eq!(c.get(), (1, 1, 0));
+    let b = TestBuf::new(Vec::new());
+    let c = b.counts.clone();
+    reap(accepted(s.eq.fetch_single(&s.hashed, b"dk", b"ak", b)))
+        .result
+        .unwrap_err();
+    assert_eq!(c.get(), (1, 0, 0));
+    let b = TestBuf::new(vec![5u8; 4]);
+    let c = b.counts.clone();
+    reap(accepted(s.eq.update_single(&s.hashed, b"dk", b"ak", b)))
+        .result
+        .unwrap();
+    assert_eq!(c.get(), (1, 1, 0));
 }
