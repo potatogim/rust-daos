@@ -66,6 +66,11 @@ suite() {
     # release (abi/symbols-installed-<version>[-<package release>].txt).
     local seen=/build/symbols-seen.txt recorded f
     rm -f "$seen"
+    # diff compares the two lists below. The job runs as root in its own
+    # container, so it can add diffutils if the image lacks it.
+    if ! command -v diff >/dev/null; then
+        dnf -y install diffutils
+    fi
     RUST_DAOS_SYMBOLS_OUT=$seen cargo test --features eq --test "$1"
     recorded=
     for f in abi/symbols-installed-"$DAOS_VERSION".txt abi/symbols-installed-"$DAOS_VERSION"-*.txt; do
