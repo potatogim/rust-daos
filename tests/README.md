@@ -262,6 +262,39 @@ into 10 bytes and into an empty buffer must give `BufferTooSmall` with the
 size of the value, the other fetches their value or `None`; `failed` must
 be those 4.
 
+`eq_object_handles_close_late` submits 32 array writes and 32 KV puts
+through a caller-mode queue, drops the other clones of both handles and
+closes them, with no poll in between. Before each close it counts the
+operations of that handle whose result is not there yet; when a handle has
+none, the late close was not observed, and after its checks and its
+cleanup the case is skipped with that reason instead of passed. Every
+operation must complete with its result and give its buffer back, the
+values are read back through new handles, the deferred work must be done
+within 60 s with no new `deferred_release_errors`, and the close of the
+case's container must be `Ok`. That close does not show that the helper
+closed the handles, since `Container::close` closes the handles that are
+left itself; the mock cases show that. `eq_container_close_while_busy`
+submits 64 array writes of 1 MiB through a caller-mode queue and, with no
+poll in between, closes the container with a zero timeout: `Ok`, or `Busy`
+with `async_in_flight` above 0. After `Busy` a blocking read of 16 bytes
+wholly past the end must read no cell (16 short cells, the buffer
+unchanged), and once the write of the first MiB has completed and its bytes
+were read back, another pattern is written over it through the queue, so
+the case stores at most 64 MiB; a later close must be `Ok`, and the bytes
+are read back through a new open. `eq_mixed_kinds_stress` runs four
+threads, one per group of kinds (file, array, KV, single value), each
+`max(2, RUST_DAOS_EQ_OPS / 4)` operations on one thread-mode queue, then
+the same on one caller-mode queue with a fifth thread polling; the file
+and the objects are in one POSIX container. A thread writes half its
+operations, at most 8,192 (256 MiB written by the case at most), and the
+rest are reads. It stores at most 1,024 ranges of 4 KiB (32 MiB for the case
+at most) and writes in passes of one write per range; after each pass every
+range is read back and compared with the value of that pass before the next
+pass writes over it, so a write that stored nothing is seen. The reads left
+over expect the last value written to their range, and an array read must
+have no short cells. These cases make the queue checks of `eq_array_io`,
+with no failed operation.
+
 Variables: `RUST_DAOS_EQ_OPS`, the operations of the stress parts (2,000
 by default). `RUST_DAOS_EQ_LOG_DIR`, a directory where each case writes a
 client log of its own at level WARN (it sets `D_LOG_FILE` and
@@ -397,18 +430,25 @@ no page and have no raw system call for the process id.
 ## Cases that run only with `--ignored`
 
 `real_daos_obj` cases named `multi_engine_*` need a DAOS system with more
-engines than the single-engine CI system has. They are skipped unless the
-binary gets `--ignored` (or `--include-ignored`):
+engines than the single-engine CI system has; only `S2` and `S6` of
+`multi_engine_eq_object_classes` need targets instead (2 and 6 in use),
+which one engine can have. They are skipped unless the binary gets
+`--ignored` (or `--include-ignored`):
 
 ```sh
-DAOS_POOL=<pool> cargo test --test real_daos_obj -- --ignored
+DAOS_POOL=<pool> cargo test --features eq --test real_daos_obj -- --ignored
 ```
+
+Without feature `eq`, `multi_engine_eq_object_classes` is not built.
 
 Containers of these cases use `rd_fac` 1 at rank level (the default level,
 node, has a single fault domain on one host). Each case reads the engine
 count of the pool (`PoolInfo::nodes`) and is skipped, with the reason, when
-the pool spans fewer engines than its class needs. The runner lists skips by
-reason at the end, so a skipped width is not counted as a pass.
+the pool spans fewer engines than its class needs. `S2` and `S6` are the
+exception: they need 2 and 6 targets in use (`targets - disabled_targets`),
+also on one engine, and run in a container with the default redundancy
+factor. The runner lists skips by reason at the end, so a skipped width is
+not counted as a pass.
 
 | Case | Needs |
 |---|---|
@@ -419,8 +459,9 @@ reason at the end, so a skipped width is not counted as a pass.
 | `multi_engine_directory_ec_defaults` | 3 engines (`EC_2P1G1` as the default of a directory on DAOS 2.8; refused on 2.6) |
 | `multi_engine_container_redundancy_rank` | 2 engines, `rd_fac` 1 at rank level |
 | `multi_engine_container_redundancy_node` | `rd_fac` 2 at node level: 3 engines on 3 nodes; runs only with `RUST_DAOS_TEST_NODES=3` (or more) |
+| `multi_engine_eq_object_classes` (feature `eq`) | Array, KV and single-value round trips through a queue on `S2` and `S6` (2 and 6 targets, in a container with the default redundancy factor), `RP_2G1`, `RP_2GX` (2 engines), `RP_3G1`, `EC_2P1G1`, `EC_2P1GX` (3 engines) and `EC_4P1G1` (5 engines), each skipped with its reason when the pool is too narrow; each of the two containers is made only when one of its classes can run; the case is skipped when no class can run and prints the classes that ran. For each EC class, array writes of one cell minus 1, one cell and one stripe plus 1 (cells of 64 KiB) |
 
-All seven were run, and passed, on a DAOS 2.6.4 and a DAOS 2.8.1 system of
+The seven cases before `multi_engine_eq_object_classes` were run, and passed, on a DAOS 2.6.4 and a DAOS 2.8.1 system of
 five engines with one target each, in three fault domains (two, two and one
 engine), with a pool that spans all five and `RUST_DAOS_TEST_NODES=3`. The
 30 cases of `real_daos` and the 20 other cases of `real_daos_obj` passed on

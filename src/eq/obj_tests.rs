@@ -2025,3 +2025,274 @@ fn single_value_buffer_methods_are_called_once() {
         .unwrap();
     assert_eq!(c.get(), (1, 1, 0));
 }
+
+/// The nine kinds of `mixed_kinds_share_one_queue`.
+#[derive(Clone, Copy, Debug)]
+enum Mixed {
+    FileRead,
+    FileWrite,
+    ArrayRead,
+    ArrayWrite,
+    KvGet,
+    KvPut,
+    KvRemove,
+    Fetch,
+    Update,
+}
+
+const MIXED: [Mixed; 9] = [
+    Mixed::FileRead,
+    Mixed::FileWrite,
+    Mixed::ArrayRead,
+    Mixed::ArrayWrite,
+    Mixed::KvGet,
+    Mixed::KvPut,
+    Mixed::KvRemove,
+    Mixed::Fetch,
+    Mixed::Update,
+];
+
+/// The operations of one batch of `mixed_kinds_share_one_queue`, each a
+/// wait and the check of its result.
+struct Batch {
+    hold: crate::mock::CompletionHold,
+    pending: Vec<Box<dyn FnOnce()>>,
+    full: u64,
+}
+
+impl Batch {
+    /// Let the held operations complete, in the order of the backend, and
+    /// check each, the newest first.
+    fn drain(&mut self) {
+        let n = self.pending.len();
+        assert!(self.hold.wait_held(n, T5), "{n} operations held");
+        assert_eq!(self.hold.release_all(), n);
+        for check in self.pending.drain(..).rev() {
+            check();
+        }
+    }
+
+    /// Submit with `buf`; on `QueueFull` take the buffer back, complete the
+    /// batch and submit again with that buffer.
+    fn submit<T: std::fmt::Debug + 'static, B: std::fmt::Debug + PartialEq + Clone + 'static>(
+        &mut self,
+        buf: B,
+        call: impl Fn(B) -> super::Submit<T, B>,
+        check: impl FnOnce(super::Done<T, B>) + 'static,
+    ) {
+        let mut buf = buf;
+        loop {
+            let kept = buf.clone();
+            match call(buf) {
+                Ok(op) => {
+                    self.pending
+                        .push(Box::new(move || check(done(op.wait(MIXED_WAIT)))));
+                    return;
+                }
+                Err(r) => {
+                    assert!(
+                        matches!(r.error, Error::QueueFull { max_in_flight: 8 }),
+                        "{:?}",
+                        r.error
+                    );
+                    assert_eq!(self.pending.len(), 8);
+                    assert_eq!(r.buf, kept);
+                    self.full += 1;
+                    buf = r.buf;
+                    self.drain();
+                }
+            }
+        }
+    }
+}
+
+/// The operations of `mixed_kinds_share_one_queue`: 200, and under Miri
+/// three of each kind, since a batch of thread mode takes about 30 s of
+/// real time there.
+#[cfg(not(miri))]
+const MIXED_OPS: usize = 200;
+#[cfg(miri)]
+const MIXED_OPS: usize = 27;
+
+/// The wait of each operation of `mixed_kinds_share_one_queue`.
+#[cfg(not(miri))]
+const MIXED_WAIT: Duration = T5;
+#[cfg(miri)]
+const MIXED_WAIT: Duration = Duration::from_secs(300);
+
+/// A shuffle of `n` operations, each kind of [`MIXED`] in turn, from `seed`.
+fn mixed_order(n: usize, seed: u64) -> Vec<Mixed> {
+    let mut v: Vec<Mixed> = (0..n).map(|i| MIXED[i % MIXED.len()]).collect();
+    let mut x = seed | 1;
+    for i in (1..n).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+    v
+}
+
+/// Operations of the seven object kinds and the two file kinds in a
+/// shuffled order on one queue of each mode that admits 8 at a time. The
+/// completions of each batch are held until the queue is full, then let go
+/// to complete in a shuffled order at one poll. Each refusal gives the
+/// buffer back and is submitted again with it after its batch; each result
+/// and each buffer is checked, then what the writes left.
+#[test]
+fn mixed_kinds_share_one_queue() {
+    const OPS: usize = MIXED_OPS;
+    const SIZE: usize = 16;
+    for (mode, seed) in [(Reaper::Thread, 0x5eed_u64), (Reaper::Caller, 0xfeed)] {
+        let m = backend();
+        m.complete_order(crate::mock::CompletionOrder::Random(seed));
+        let dfs = crate::Dfs::connect_mock(m.clone()).unwrap();
+        let fr = dfs.create("/r").unwrap();
+        let fw = dfs.create("/w").unwrap();
+        let c = Container::open_mock(m.clone(), &ContainerOptions::new("p", "c")).unwrap();
+        let arr = array(&c, ObjectType::ArrayByte, 1);
+        let kv = kv_of(&c);
+        let o = object_of(&c, ObjectType::MultiHashed);
+        let order = mixed_order(OPS, seed);
+        let val = |i: usize| pattern(SIZE, i as u8);
+        let at = |i: usize| (i * SIZE) as u64;
+        // What the reads, the fetches and the removes find.
+        for (i, kind) in order.iter().enumerate() {
+            match kind {
+                Mixed::FileRead => fr.write_all_at(&val(i), at(i)).unwrap(),
+                Mixed::ArrayRead => arr.write_at(None, at(i), &val(i)).unwrap(),
+                Mixed::KvGet => kv.put(None, &format!("g{i}"), &val(i)).unwrap(),
+                Mixed::KvRemove => kv.put(None, &format!("r{i}"), &val(i)).unwrap(),
+                Mixed::Fetch => o
+                    .put_single(None, format!("g{i}").as_bytes(), b"a", &val(i))
+                    .unwrap(),
+                _ => {}
+            }
+        }
+        let eq = Eq::new_mock(m.clone(), &EqOptions::new().reaper(mode).max_in_flight(8)).unwrap();
+        let mut b = Batch {
+            hold: m.hold_completions(),
+            pending: Vec::new(),
+            full: 0,
+        };
+        for (i, kind) in order.iter().enumerate() {
+            let want = val(i);
+            let tag = format!("{mode:?} {kind:?} {i}");
+            match kind {
+                Mixed::FileRead => b.submit(
+                    vec![0u8; SIZE],
+                    |buf| eq.read_at(&fr, buf, at(i)),
+                    move |d| {
+                        assert_eq!(d.result.unwrap(), SIZE, "{tag}");
+                        assert_eq!(d.buf, want, "{tag}");
+                    },
+                ),
+                Mixed::FileWrite => b.submit(
+                    want.clone(),
+                    |buf| eq.write_at(&fw, buf, at(i)),
+                    move |d| {
+                        d.result.unwrap();
+                        assert_eq!(d.buf, want, "{tag}");
+                    },
+                ),
+                Mixed::ArrayRead => b.submit(
+                    vec![0u8; SIZE],
+                    |buf| eq.array_read_at(&arr, at(i), buf),
+                    move |d| {
+                        let got = d.result.unwrap();
+                        assert_eq!(
+                            got.counts(),
+                            Some(crate::array::ArrayCounts {
+                                cells_read: SIZE as u64,
+                                short_read_cells: 0
+                            }),
+                            "{tag}"
+                        );
+                        assert_eq!(d.buf, want, "{tag}");
+                    },
+                ),
+                Mixed::ArrayWrite => b.submit(
+                    want.clone(),
+                    |buf| eq.array_write_at(&arr, at(i), buf),
+                    move |d| {
+                        d.result.unwrap();
+                        assert_eq!(d.buf, want, "{tag}");
+                    },
+                ),
+                Mixed::KvGet => b.submit(
+                    vec![0u8; SIZE],
+                    |buf| eq.kv_get(&kv, &format!("g{i}"), buf),
+                    move |d| {
+                        assert_eq!(d.result.unwrap(), Some(SIZE), "{tag}");
+                        assert_eq!(d.buf, want, "{tag}");
+                    },
+                ),
+                Mixed::KvPut => b.submit(
+                    want.clone(),
+                    |buf| eq.kv_put(&kv, &format!("p{i}"), buf),
+                    move |d| {
+                        d.result.unwrap();
+                        assert_eq!(d.buf, want, "{tag}");
+                    },
+                ),
+                Mixed::KvRemove => b.submit(
+                    (),
+                    |()| eq.kv_remove(&kv, &format!("r{i}")),
+                    move |d| d.result.unwrap_or_else(|e| panic!("{tag}: {e}")),
+                ),
+                Mixed::Fetch => b.submit(
+                    vec![0u8; SIZE],
+                    |buf| eq.fetch_single(&o, format!("g{i}").as_bytes(), b"a", buf),
+                    move |d| {
+                        assert_eq!(d.result.unwrap(), Some(SIZE), "{tag}");
+                        assert_eq!(d.buf, want, "{tag}");
+                    },
+                ),
+                Mixed::Update => b.submit(
+                    want.clone(),
+                    |buf| eq.update_single(&o, format!("u{i}").as_bytes(), b"a", buf),
+                    move |d| {
+                        d.result.unwrap();
+                        assert_eq!(d.buf, want, "{tag}");
+                    },
+                ),
+            }
+        }
+        b.drain();
+        // Nothing completes before its batch is let go, so the queue is
+        // full at every ninth submit: 8 operations and one refusal each.
+        assert_eq!(b.full, (OPS as u64 - 1) / 8, "{mode:?}: refusals");
+        let s = eq.stats();
+        assert_eq!(s.submitted, OPS as u64, "{mode:?}");
+        assert_eq!(s.completed, OPS as u64, "{mode:?}");
+        assert_eq!(s.failed, 0, "{mode:?}");
+        assert_eq!(s.queue_full, b.full, "{mode:?}");
+        assert_eq!(s.rejected, b.full, "{mode:?}");
+        assert_eq!(eq.in_flight(), 0, "{mode:?}");
+        // What the writes, the puts, the updates and the removes left.
+        for (i, kind) in order.iter().enumerate() {
+            let mut got = vec![0u8; SIZE];
+            match kind {
+                Mixed::FileWrite => fw.read_exact_at(&mut got, at(i)).unwrap(),
+                Mixed::ArrayWrite => {
+                    arr.read_at(None, at(i), &mut got).unwrap();
+                }
+                Mixed::KvPut => got = kv.get(None, &format!("p{i}")).unwrap().unwrap(),
+                Mixed::KvRemove => {
+                    assert_eq!(kv.get(None, &format!("r{i}")).unwrap(), None, "{i}");
+                    continue;
+                }
+                Mixed::Update => {
+                    got = o
+                        .get_single_vec(None, format!("u{i}").as_bytes(), b"a")
+                        .unwrap()
+                        .unwrap()
+                }
+                _ => continue,
+            }
+            assert_eq!(got, val(i), "{mode:?} {kind:?} {i}");
+        }
+        drop(b);
+        eq.close(T5).unwrap();
+    }
+}

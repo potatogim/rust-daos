@@ -2767,6 +2767,31 @@ mod eq_checks {
         s
     }
 
+    /// Operations of the stress parts (`RUST_DAOS_EQ_OPS`, 2,000 by default,
+    /// at least 4).
+    pub(crate) fn ops() -> usize {
+        let n = std::env::var("RUST_DAOS_EQ_OPS")
+            .ok()
+            .map(|v| {
+                v.parse()
+                    .unwrap_or_else(|_| panic!("RUST_DAOS_EQ_OPS is no number: {v:?}"))
+            })
+            .unwrap_or(2000);
+        assert!(n >= 4, "RUST_DAOS_EQ_OPS must be at least 4, not {n}");
+        n
+    }
+
+    /// Wait at most `T` until no deferred work is left, then check that
+    /// none of it failed since `errors0` was read.
+    pub(crate) fn deferred_done(errors0: u64) {
+        let t0 = Instant::now();
+        while daos::stats().deferred_pending > 0 {
+            assert!(t0.elapsed() < T, "deferred work still pending");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(daos::stats().deferred_release_errors, errors0);
+    }
+
     /// After every queue of the case was closed.
     pub(crate) fn end(st: &Start) {
         let s = daos::stats();
@@ -3129,6 +3154,607 @@ fn eq_single_value_io() {
     end(&st);
 }
 
+/// 32 array writes and 32 key-value puts through one caller-mode queue,
+/// then every other clone of the array and the KV handles is dropped and
+/// both are closed. Nothing polls between the submits and the closes, so
+/// an operation whose result was not published at its submit still holds
+/// its handle at the close. Every operation completes with its right result
+/// and gives its buffer back; the values are read back through new handles.
+/// The deferred work is done within `T` (60 s) with no new release error,
+/// and the close of the case's container is `Ok`. That close shows only
+/// that nothing kept the container busy: it closes the handles that are
+/// left itself, so it is no proof that the helper closed them (the mock
+/// cases show that). When every operation of a handle was already done at
+/// its close, the late path was not taken: the case finishes its checks
+/// and its cleanup and is then skipped with that reason, not passed.
+#[cfg(feature = "eq")]
+fn eq_object_handles_close_late() {
+    use daos::eq::{EqOptions, Reaper};
+    use eq_checks::{deferred_done, end, end_queue, queue, start};
+
+    const LEN: usize = 64 << 10;
+    let (_e, pool, st) = start();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let aid = oid(&c, ObjectType::ArrayByte, ObjectClass::S1);
+    let kid = oid(&c, ObjectType::KvHashed, ObjectClass::S1);
+    let a = c
+        .array_open_with_attr(aid, OpenMode::ReadWrite, 1, 1 << 20)
+        .unwrap();
+    let kv = c.kv(kid, OpenMode::ReadWrite).unwrap();
+    let (a2, kv2) = (a.clone(), kv.clone());
+    let q = queue("close late", &EqOptions::new().reaper(Reaper::Caller));
+    let errors0 = daos::stats().deferred_release_errors;
+    let writes: Vec<_> = (0..32u64)
+        .map(|i| {
+            let v = pattern(LEN, i as u8);
+            (
+                i,
+                v.clone(),
+                q.array_write_at(&a, i * LEN as u64, v).unwrap(),
+            )
+        })
+        .collect();
+    let puts: Vec<_> = (0..32u64)
+        .map(|i| {
+            let v = pattern(LEN, 100 + i as u8);
+            (i, v.clone(), q.kv_put(&kv, &format!("k{i}"), v).unwrap())
+        })
+        .collect();
+    drop((a2, kv2));
+    // Read without a poll: only a completion claimed at a submit is done.
+    let open_writes = writes.iter().filter(|w| !w.2.is_done()).count();
+    a.close().unwrap();
+    let open_puts = puts.iter().filter(|p| !p.2.is_done()).count();
+    kv.close().unwrap();
+    println!("unfinished at the close: array {open_writes} of 32, KV {open_puts} of 32");
+    for (i, v, op) in writes {
+        let d = eq_done(op);
+        d.result.unwrap_or_else(|e| panic!("write {i}: {e}"));
+        assert!(d.buf == v, "write {i}");
+    }
+    for (i, v, op) in puts {
+        let d = eq_done(op);
+        d.result.unwrap_or_else(|e| panic!("put {i}: {e}"));
+        assert!(d.buf == v, "put {i}");
+    }
+    end_queue("close late", &q, 64, 0);
+    deferred_done(errors0);
+    let a = c
+        .array_open_with_attr(aid, OpenMode::ReadOnly, 1, 1 << 20)
+        .unwrap();
+    let kv = c.kv(kid, OpenMode::ReadOnly).unwrap();
+    for i in 0..32u64 {
+        let mut b = vec![0u8; LEN];
+        a.read_at(None, i * LEN as u64, &mut b).unwrap();
+        assert!(b == pattern(LEN, i as u8), "array at {i}");
+        assert!(
+            kv.get(None, &format!("k{i}")).unwrap().unwrap() == pattern(LEN, 100 + i as u8),
+            "k{i}"
+        );
+    }
+    drop((a, kv));
+    c.close(T).unwrap();
+    end(&st);
+    if open_writes == 0 || open_puts == 0 {
+        // A skip ends the process: the container goes first.
+        drop(c);
+        drop(tc);
+        skip(&format!(
+            "no late close was observed (unfinished at the close: array {open_writes}, KV {open_puts})"
+        ));
+    }
+}
+
+/// 64 array writes of 1 MiB through a caller-mode queue, then, with no
+/// poll in between, `Container::close(Duration::ZERO)`: `Ok`, or `Busy`
+/// with `async_in_flight` above 0 (without a poll no lease of an operation
+/// can be given back before the close counts them). After `Busy` the
+/// container and the array still work: a blocking read of 16 bytes wholly
+/// past the end reads nothing, and once the write of the first MiB has
+/// completed and its bytes were read back, another pattern is written over
+/// that MiB through the queue, so the case stores 64 MiB at most. Every
+/// write completes; a later close is `Ok`, and the bytes are read back
+/// through a new open.
+#[cfg(feature = "eq")]
+fn eq_container_close_while_busy() {
+    use daos::eq::{EqOptions, Reaper};
+    use eq_checks::{deferred_done, end, end_queue, queue, start};
+
+    const M: usize = 1 << 20;
+    let (_e, pool, st) = start();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let aid = oid(&c, ObjectType::ArrayByte, ObjectClass::S1);
+    let a = c
+        .array_open_with_attr(aid, OpenMode::ReadWrite, 1, 1 << 20)
+        .unwrap();
+    let q = queue(
+        "container close while busy",
+        &EqOptions::new().reaper(Reaper::Caller),
+    );
+    let errors0 = daos::stats().deferred_release_errors;
+    // The MiB and the seed of each write.
+    let mut ops: Vec<_> = (0..64u64)
+        .map(|i| {
+            let op = q
+                .array_write_at(&a, i * M as u64, pattern(M, i as u8))
+                .unwrap();
+            (i, i as u8, op)
+        })
+        .collect();
+    let mut submitted = 64;
+    // The seed each MiB holds at the end.
+    let mut stored: Vec<u8> = (0..64u8).collect();
+    let busy = match c.close(Duration::ZERO) {
+        Ok(()) => {
+            println!("close(0): Ok");
+            false
+        }
+        Err(Error::Busy {
+            async_in_flight, ..
+        }) => {
+            println!("close(0): Busy with async_in_flight {async_in_flight}");
+            assert!(async_in_flight > 0);
+            assert!(!c.is_closed());
+            // Wholly past the end of the array, whatever has been stored.
+            let mut b = vec![0xEEu8; 16];
+            let got = a.read_at(None, 64 * M as u64, &mut b).unwrap();
+            let n = got.counts().expect("the counters of a byte array");
+            assert_eq!((n.cells_read, n.short_read_cells), (0, 16));
+            assert_eq!(b, vec![0xEEu8; 16]);
+            // The first MiB: its write completes, its bytes are read back,
+            // then another pattern goes over it.
+            let (_, seed, op) = ops.remove(0);
+            let d = eq_done(op);
+            d.result.unwrap_or_else(|e| panic!("write 0: {e}"));
+            assert!(d.buf == pattern(M, seed), "write 0");
+            let mut back = vec![0u8; M];
+            a.read_at(None, 0, &mut back).unwrap();
+            assert!(back == pattern(M, seed), "MiB 0 before the second write");
+            ops.push((0, 200, q.array_write_at(&a, 0, pattern(M, 200)).unwrap()));
+            stored[0] = 200;
+            submitted += 1;
+            true
+        }
+        Err(e) => panic!("close(0): {e}"),
+    };
+    for (i, seed, op) in ops {
+        let d = eq_done(op);
+        d.result
+            .unwrap_or_else(|e| panic!("write at MiB {i}, seed {seed}: {e}"));
+        assert!(d.buf == pattern(M, seed), "write at MiB {i}, seed {seed}");
+    }
+    end_queue("container close while busy", &q, submitted, 0);
+    deferred_done(errors0);
+    if busy {
+        drop(a);
+        c.close(T).unwrap();
+    }
+    assert!(c.is_closed());
+    let c = tc.open();
+    let a = c
+        .array_open_with_attr(aid, OpenMode::ReadOnly, 1, 1 << 20)
+        .unwrap();
+    let mut b = vec![0u8; M];
+    for (i, seed) in stored.iter().enumerate() {
+        a.read_at(None, (i * M) as u64, &mut b).unwrap();
+        assert!(b == pattern(M, *seed), "array at {i} MiB");
+    }
+    drop(a);
+    c.close(T).unwrap();
+    end(&st);
+}
+
+/// One group of kinds of `eq_mixed_kinds_stress`.
+#[cfg(feature = "eq")]
+#[derive(Clone, Copy, Debug)]
+enum Group {
+    File,
+    Array,
+    Kv,
+    Single,
+}
+
+/// Ranges (4 KiB places, keys) one thread of `eq_mixed_kinds_stress`
+/// stores at most: 2 queues x 4 threads x 1,024 x 4 KiB is 32 MiB, inside
+/// the 64 MiB a case may store, whatever `RUST_DAOS_EQ_OPS` is.
+#[cfg(feature = "eq")]
+const MIXED_RANGES: usize = 1024;
+
+/// Writes one thread of `eq_mixed_kinds_stress` makes at most: 2 queues x
+/// 4 threads x 8,192 x 4 KiB is 256 MiB, the most a case may write,
+/// whatever `RUST_DAOS_EQ_OPS` is. The other operations are reads.
+#[cfg(feature = "eq")]
+const MIXED_WRITES: usize = 8192;
+
+/// Queued checks of `mixed_group`, oldest first.
+#[cfg(feature = "eq")]
+type Ring = std::collections::VecDeque<Box<dyn FnOnce()>>;
+
+/// Queue `f` and run the oldest check once 16 are queued, so that at most
+/// 16 operations are in flight.
+#[cfg(feature = "eq")]
+fn ring_push(ring: &mut Ring, f: Box<dyn FnOnce()>) {
+    ring.push_back(f);
+    if ring.len() >= 16 {
+        ring.pop_front().unwrap()();
+    }
+}
+
+/// Run every queued check, so that every operation submitted so far has
+/// completed.
+#[cfg(feature = "eq")]
+fn ring_drain(ring: &mut Ring) {
+    while let Some(f) = ring.pop_front() {
+        f();
+    }
+}
+
+/// The work of one thread of `eq_mixed_kinds_stress`: `n` operations of
+/// `group` through `q`, at most 16 in flight, each result checked.
+/// `min(n / 2, MIXED_WRITES)` are writes; write `i` goes to range
+/// `i % MIXED_RANGES` with values of `seed` and `i`. The writes go in
+/// passes of at most `MIXED_RANGES`, one write per range; after every write
+/// of a pass completed, each range of the pass is read back and compared
+/// with the value of that pass, and those reads complete before the next
+/// pass writes over the ranges. So a write that stored nothing is seen even
+/// when a later pass writes over its range. The reads left over read the
+/// ranges again, each expecting the last value written to it.
+#[cfg(feature = "eq")]
+#[allow(clippy::too_many_arguments)]
+fn mixed_group(
+    group: Group,
+    q: &daos::eq::Eq,
+    file: &daos::File,
+    a: &daos::Array,
+    kv: &daos::Kv,
+    o: &daos::obj::Object,
+    n: usize,
+    seed: u8,
+) {
+    const LEN: usize = 4096;
+    let val = move |i: usize| pattern(LEN, seed ^ (i % 251) as u8);
+    let at = |r: usize| (r * LEN) as u64;
+    let key = move |r: usize| format!("{seed}-{r}");
+    let writes = (n / 2).min(MIXED_WRITES);
+    let ranges = writes.min(MIXED_RANGES);
+    // The last write of range `r`.
+    let last = |r: usize| r + (writes - 1 - r) / MIXED_RANGES * MIXED_RANGES;
+    // Submit write `i` to range `i % MIXED_RANGES`.
+    let write = |i: usize| -> Box<dyn FnOnce()> {
+        let r = i % MIXED_RANGES;
+        let v = val(i);
+        let check = move |res: Result<(), Error>, b: Vec<u8>, what: &str| {
+            res.unwrap_or_else(|e| panic!("{group:?} {what} {i}: {e}"));
+            assert!(b == v, "{group:?} {what} {i}");
+        };
+        match group {
+            Group::File => {
+                let op = q.write_at(file, val(i), at(r)).unwrap();
+                Box::new(move || {
+                    let d = eq_done(op);
+                    check(d.result, d.buf, "write");
+                })
+            }
+            Group::Array => {
+                let op = q.array_write_at(a, at(r), val(i)).unwrap();
+                Box::new(move || {
+                    let d = eq_done(op);
+                    check(d.result, d.buf, "write");
+                })
+            }
+            Group::Kv => {
+                let op = q.kv_put(kv, &key(r), val(i)).unwrap();
+                Box::new(move || {
+                    let d = eq_done(op);
+                    check(d.result, d.buf, "put");
+                })
+            }
+            Group::Single => {
+                let op = q.update_single(o, key(r).as_bytes(), b"a", val(i)).unwrap();
+                Box::new(move || {
+                    let d = eq_done(op);
+                    check(d.result, d.buf, "update");
+                })
+            }
+        }
+    };
+    // Submit a read of range `i % MIXED_RANGES` that expects the value of
+    // write `i`.
+    let read = |i: usize| -> Box<dyn FnOnce()> {
+        let r = i % MIXED_RANGES;
+        let v = val(i);
+        match group {
+            Group::File => {
+                let op = q.read_at(file, vec![0u8; LEN], at(r)).unwrap();
+                Box::new(move || {
+                    let d = eq_done(op);
+                    assert_eq!(d.result.unwrap(), LEN, "{group:?} read {i}");
+                    assert!(d.buf == v, "{group:?} read {i}");
+                })
+            }
+            Group::Array => {
+                let op = q.array_read_at(a, at(r), vec![0u8; LEN]).unwrap();
+                Box::new(move || {
+                    let d = eq_done(op);
+                    let n = d.result.unwrap().counts().unwrap();
+                    assert_eq!(n.cells_read, LEN as u64, "{group:?} read {i}");
+                    assert_eq!(n.short_read_cells, 0, "{group:?} read {i}");
+                    assert!(d.buf == v, "{group:?} read {i}");
+                })
+            }
+            Group::Kv => {
+                let op = q.kv_get(kv, &key(r), vec![0u8; LEN]).unwrap();
+                Box::new(move || {
+                    let d = eq_done(op);
+                    assert_eq!(d.result.unwrap(), Some(LEN), "{group:?} get {i}");
+                    assert!(d.buf == v, "{group:?} get {i}");
+                })
+            }
+            Group::Single => {
+                let op = q
+                    .fetch_single(o, key(r).as_bytes(), b"a", vec![0u8; LEN])
+                    .unwrap();
+                Box::new(move || {
+                    let d = eq_done(op);
+                    assert_eq!(d.result.unwrap(), Some(LEN), "{group:?} fetch {i}");
+                    assert!(d.buf == v, "{group:?} fetch {i}");
+                })
+            }
+        }
+    };
+    let mut ring = Ring::new();
+    let mut from = 0;
+    while from < writes {
+        let to = (from + MIXED_RANGES).min(writes);
+        for i in from..to {
+            ring_push(&mut ring, write(i));
+        }
+        // Every write of the pass is done before its ranges are read.
+        ring_drain(&mut ring);
+        for i in from..to {
+            ring_push(&mut ring, read(i));
+        }
+        // Every read of the pass is done before the next pass writes.
+        ring_drain(&mut ring);
+        from = to;
+    }
+    for k in 0..n - 2 * writes {
+        ring_push(&mut ring, read(last(k % ranges)));
+    }
+    ring_drain(&mut ring);
+}
+
+/// Four threads, one per group of kinds (file, array, KV, single value),
+/// each `max(2, RUST_DAOS_EQ_OPS / 4)` operations on one thread-mode queue,
+/// and the same on one caller-mode queue with a fifth thread polling. The
+/// objects and the file are in one POSIX container; each queue has values
+/// of its own seed, and each thread stores at most [`MIXED_RANGES`] ranges
+/// of 4 KiB and makes at most [`MIXED_WRITES`] writes. Every result is
+/// checked, and each queue ends with the counter checks of every queue
+/// case.
+#[cfg(feature = "eq")]
+fn eq_mixed_kinds_stress() {
+    use daos::eq::{EqOptions, Reaper};
+    use eq_checks::{end, end_queue, ops, queue, start};
+
+    let (_e, pool, st) = start();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new().layout(Layout::Posix));
+    let c = tc.open();
+    let dfs = c.mount_dfs().unwrap();
+    // Each thread writes at least once before it reads.
+    let per = (ops() / 4).max(2);
+    for (reaper, seed) in [(Reaper::Thread, 7u8), (Reaper::Caller, 70)] {
+        let name = format!("mixed {reaper:?}");
+        let q = queue(&name, &EqOptions::new().reaper(reaper));
+        let file = Arc::new(dfs.create(&format!("/mixed-{seed}")).unwrap());
+        let a = Arc::new(
+            c.array_open_with_attr(
+                oid(&c, ObjectType::ArrayByte, ObjectClass::S1),
+                OpenMode::ReadWrite,
+                1,
+                1 << 20,
+            )
+            .unwrap(),
+        );
+        let kv = Arc::new(
+            c.kv(
+                oid(&c, ObjectType::KvHashed, ObjectClass::S1),
+                OpenMode::ReadWrite,
+            )
+            .unwrap(),
+        );
+        let o = Arc::new(
+            c.object(
+                oid(&c, ObjectType::MultiHashed, ObjectClass::S1),
+                OpenMode::ReadWrite,
+            )
+            .unwrap(),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let poller = (reaper == Reaper::Caller).then(|| {
+            let (q, stop) = (q.clone(), stop.clone());
+            thread::spawn(move || {
+                let mut reaped = 0usize;
+                while !stop.load(Ordering::SeqCst) {
+                    reaped += q.poll(Duration::from_millis(1)).unwrap();
+                }
+                reaped
+            })
+        });
+        let t0 = Instant::now();
+        let workers: Vec<_> = [Group::File, Group::Array, Group::Kv, Group::Single]
+            .into_iter()
+            .map(|g| {
+                let (q, file, a, kv, o) =
+                    (q.clone(), file.clone(), a.clone(), kv.clone(), o.clone());
+                thread::spawn(move || mixed_group(g, &q, &file, &a, &kv, &o, per, seed))
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+        if let Some(p) = poller {
+            println!("{name}: the polling thread reaped {}", p.join().unwrap());
+        }
+        println!(
+            "{name}: 4 x {per} operations in {:.1}s",
+            t0.elapsed().as_secs_f64()
+        );
+        end_queue(&name, &q, 4 * per as u64, 0);
+        drop((a, kv, o));
+        Arc::try_unwrap(file).unwrap().close().unwrap();
+    }
+    dfs.close(T).unwrap();
+    c.close(T).unwrap();
+    end(&st);
+}
+
+/// Array, key-value and single-value round trips through a queue on `S2`,
+/// `S6`, `RP_2G1`, `RP_2GX`, `RP_3G1`, `EC_2P1G1`, `EC_2P1GX` and
+/// `EC_4P1G1`. A class is skipped with its reason when the pool has too
+/// few targets (`S*`) or engines (the others); the case is skipped when
+/// none can run, and prints the classes that ran. The redundant classes are in a
+/// container with `rd_fac` 1 at rank level and an erasure-code cell of
+/// 64 KiB, made only when one of them can run; for each EC class array writes of one cell minus 1, one cell and
+/// one stripe plus 1 are read back through the queue and by the blocking
+/// read.
+#[cfg(feature = "eq")]
+fn multi_engine_eq_object_classes() {
+    use daos::eq::EqOptions;
+    use eq_checks::{end, end_queue, queue, start};
+
+    const CELL: usize = 1 << 16;
+    let (_e, pool, st) = start();
+    let info = pool.query().unwrap();
+    let targets = info.targets - info.disabled_targets;
+    let engines = info.nodes;
+    println!("pool: {engines} engines, {targets} targets in use");
+    // Name, what is counted, how many are needed, data cells of a stripe
+    // for an EC class.
+    let classes = [
+        ("S2", "targets", 2u32, 0usize),
+        ("S6", "targets", 6, 0),
+        ("RP_2G1", "engines", 2, 0),
+        ("RP_2GX", "engines", 2, 0),
+        ("RP_3G1", "engines", 3, 0),
+        ("EC_2P1G1", "engines", 3, 2),
+        ("EC_2P1GX", "engines", 3, 2),
+        ("EC_4P1G1", "engines", 5, 4),
+    ];
+    let classes: Vec<_> = classes
+        .into_iter()
+        .filter(|&(name, what, need, _)| {
+            let have = if what == "targets" { targets } else { engines };
+            if have < need {
+                println!("{name}: skipped, it needs {need} {what}, the pool has {have}");
+            }
+            have >= need
+        })
+        .collect();
+    // Before any container is made: a skip ends the process.
+    if classes.is_empty() {
+        skip("the pool is too narrow for every class of the case");
+    }
+    // Each container only when a class of the list uses it: on a pool of
+    // one engine the create of a container with `rd_fac` 1 at rank level
+    // fails, since its root object needs two ranks.
+    let plain_needed = classes.iter().any(|c| c.0.starts_with('S'));
+    let rank_needed = classes.iter().any(|c| !c.0.starts_with('S'));
+    let plain = plain_needed.then(|| TestCont::create(&pool, "-plain", ContainerCreate::new()));
+    let redundant = rank_needed.then(|| {
+        TestCont::create(
+            &pool,
+            "-rank",
+            ContainerCreate::new()
+                .redundancy_factor(1)
+                .redundancy_level(RedundancyLevel::Rank)
+                .ec_cell_size(CELL as u64),
+        )
+    });
+    let pc = plain.as_ref().map(TestCont::open);
+    let rc = redundant.as_ref().map(TestCont::open);
+    let mut ran = Vec::new();
+    for (name, _, _, data) in classes {
+        let class = ObjectClass::from_name(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let c = if name.starts_with('S') { &pc } else { &rc };
+        let c = c.as_ref().unwrap();
+        let q = queue(name, &EqOptions::new());
+        let mut submitted = 0u64;
+        // Array: a round trip of 1 MiB, and for an EC class the three
+        // lengths around a cell and a stripe.
+        let a = c
+            .array_open_with_attr(
+                oid(c, ObjectType::ArrayByte, class),
+                OpenMode::ReadWrite,
+                1,
+                1 << 20,
+            )
+            .unwrap();
+        println!("{name} -> {:?}", a.id().class());
+        let mut lens = vec![1usize << 20];
+        if data > 0 {
+            lens.extend([CELL - 1, CELL, data * CELL + 1]);
+        }
+        let mut at = 0u64;
+        for (k, len) in lens.into_iter().enumerate() {
+            let v = pattern(len, k as u8 + 1);
+            let d = eq_done(q.array_write_at(&a, at, v.clone()).unwrap());
+            d.result
+                .unwrap_or_else(|e| panic!("{name}: write of {len}: {e}"));
+            let d = eq_done(q.array_read_at(&a, at, vec![0u8; len]).unwrap());
+            submitted += 2;
+            let got = d.result.unwrap();
+            let mut twin = vec![0u8; len];
+            let blocking = a.read_at(None, at, &mut twin).unwrap();
+            assert_eq!(got, blocking, "{name}: read of {len}");
+            assert!(d.buf == v && twin == v, "{name}: read of {len}");
+            // Each length starts at a multiple of 512 KiB, which is the
+            // start of a stripe of both EC classes.
+            at += (len as u64).div_ceil(8 * CELL as u64) * 8 * CELL as u64;
+        }
+        a.close().unwrap();
+        // KV.
+        let kv = c
+            .kv(oid(c, ObjectType::KvHashed, class), OpenMode::ReadWrite)
+            .unwrap();
+        let v = pattern(4096, 3);
+        eq_done(q.kv_put(&kv, "k", v.clone()).unwrap())
+            .result
+            .unwrap();
+        let d = eq_done(q.kv_get(&kv, "k", vec![0u8; 4096]).unwrap());
+        submitted += 2;
+        assert_eq!(d.result.unwrap(), Some(4096), "{name}: kv get");
+        assert!(d.buf == v, "{name}: kv get");
+        assert!(kv.get(None, "k").unwrap().unwrap() == v, "{name}: kv");
+        kv.close().unwrap();
+        // Single value.
+        let o = c
+            .object(oid(c, ObjectType::MultiHashed, class), OpenMode::ReadWrite)
+            .unwrap();
+        let v = pattern(1 << 20, 4);
+        eq_done(q.update_single(&o, b"d", b"a", v.clone()).unwrap())
+            .result
+            .unwrap();
+        let d = eq_done(q.fetch_single(&o, b"d", b"a", vec![0u8; 1 << 20]).unwrap());
+        submitted += 2;
+        assert_eq!(d.result.unwrap(), Some(1 << 20), "{name}: fetch");
+        assert!(d.buf == v, "{name}: fetch");
+        assert!(
+            o.get_single_vec(None, b"d", b"a").unwrap().unwrap() == v,
+            "{name}: single"
+        );
+        o.close().unwrap();
+        end_queue(name, &q, submitted, 0);
+        ran.push(name);
+    }
+    println!("classes that ran: {ran:?}");
+    drop((pc, rc));
+    end(&st);
+}
+
 fn main() {
     let cases = [
         case("sweep_leftovers", sweep_leftovers),
@@ -3226,6 +3852,19 @@ fn main() {
         cases.push(case("eq_array_io", eq_array_io));
         cases.push(case("eq_kv_io", eq_kv_io));
         cases.push(case("eq_single_value_io", eq_single_value_io));
+        cases.push(case(
+            "eq_object_handles_close_late",
+            eq_object_handles_close_late,
+        ));
+        cases.push(case(
+            "eq_container_close_while_busy",
+            eq_container_close_while_busy,
+        ));
+        cases.push(case("eq_mixed_kinds_stress", eq_mixed_kinds_stress));
+        cases.push(case(
+            "multi_engine_eq_object_classes",
+            multi_engine_eq_object_classes,
+        ));
         cases
     };
     run_main(&cases, Vec::new);
