@@ -419,7 +419,7 @@ impl File {
     /// For a range that is not empty, an `offset` one byte past the start
     /// of a chunk is refused with [`Error::Unsupported`], whatever the
     /// length: whether the range reaches the end of the file, and so
-    /// truncates, is decided inside libdfs from a size the caller cannot
+    /// truncates, is worked out inside libdfs from a size the caller cannot
     /// pin, and such a truncation is wrong on libdaos before 2.8.1 (see
     /// [`File::set_len`]).
     ///

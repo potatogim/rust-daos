@@ -273,7 +273,8 @@ pub(crate) fn submit<K: Launch>(
     }
     #[cfg(all(test, feature = "mock"))]
     q.backend.registry().hook("SubmitPointer", &id);
-    // 6. The decision that counts.
+    // 6. Check queue admission again and reserve a place while holding the
+    // queue lock.
     {
         let mut s = q.lock();
         if let Some(e) = refusal(q, &s, true) {

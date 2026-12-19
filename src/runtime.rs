@@ -252,7 +252,7 @@ pub(crate) enum InitFailure {
 
 /// The init sequence: `daos_init`, then `dfs_init`. Never calls a fini.
 ///
-/// `before` is the `CRT_MRC_ENABLE` value [`init`] read before it decided
+/// `before` is the `CRT_MRC_ENABLE` value [`init`] read before it chose
 /// to go on, so that the strict check and the report describe the same
 /// observation. `getenv` reads the environment after `daos_init`; it is a
 /// parameter so that unit tests can run without touching the process
@@ -785,7 +785,7 @@ mod tests {
         let w = mr_cache_warnings(Some("1"), Some("0"));
         assert_eq!(w.len(), 1);
         assert!(w[0].contains("CRT_MRC_ENABLE=\"1\""));
-        // Decided with the number rule of libdaos: a trailing space is
+        // Read with the number rule of libdaos: a trailing space is
         // rejected there, "00" and "+0" read as 0.
         let w = mr_cache_warnings(Some("0 "), None);
         assert_eq!(w.len(), 1);

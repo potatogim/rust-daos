@@ -23,8 +23,8 @@ use crate::error::{DerCode, Error};
 /// `EINPROGRESS` on 2.8 (`TryAgain`).
 ///
 /// Classification itself retries nothing. [`Container::transaction`] restarts
-/// and reruns its closure on `DER_TX_RESTART`; every other repeat is the
-/// caller's decision.
+/// and reruns its closure on `DER_TX_RESTART`; every other repeat is left
+/// to the caller.
 ///
 /// [`Container::transaction`]: crate::Container::transaction
 ///

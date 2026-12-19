@@ -382,7 +382,8 @@ pub(crate) fn create(backend: Arc<dyn Raw>, stamp: Stamp, options: &EqOptions) -
     options.check()?;
     require(backend.as_ref(), Group::Eq)?;
     let registry = backend.registry();
-    // Decided and reserved under one guard of the registry lock.
+    // Admission is checked and the place reserved under one guard of the
+    // registry lock.
     let epoch = {
         let mut inner = registry.lock();
         if !inner.admission_open() {
@@ -438,7 +439,7 @@ pub(crate) fn create(backend: Arc<dyn Raw>, stamp: Stamp, options: &EqOptions) -
         inner.lock().reaper_running = false;
     }
     // `ask`: no `close_all` runs, so none will ask for the orphan job when
-    // it leaves. Decided under the registry lock, where `calls` changes.
+    // it leaves. Worked out under the registry lock, where `calls` changes.
     let (failure, ask) = {
         let mut reg = registry.lock();
         let failure = if !reg.admits_epoch(epoch) {

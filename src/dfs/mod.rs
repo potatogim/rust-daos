@@ -2303,7 +2303,8 @@ fn is_dfs(e: &Error) -> bool {
     matches!(e, Error::Dfs { .. })
 }
 
-// Send/Sync decisions (crate docs, "Threads").
+// Dfs, File, Writer, ReadDir and ReadDirPlus are Send and Sync (crate
+// docs, "Threads").
 const _: () = {
     const fn send_sync<T: Send + Sync>() {}
     send_sync::<Dfs>();

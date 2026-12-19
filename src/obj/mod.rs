@@ -1097,7 +1097,8 @@ impl Container {
     }
 }
 
-// Send/Sync decisions (crate docs, "Threads").
+// Object and OidAllocator are Send and Sync; KeyIter is Send (crate docs,
+// "Threads").
 const _: () = {
     const fn send_sync<T: Send + Sync>() {}
     const fn send<T: Send>() {}

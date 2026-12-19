@@ -1280,7 +1280,7 @@ impl MemDfs {
     }
 
     /// The servers forget every open container handle, with the same
-    /// consequences as [`MemDfs::evict_pool_handles`] for the containers.
+    /// effect as [`MemDfs::evict_pool_handles`] on the containers.
     /// Does nothing in a fork child.
     pub fn evict_container_handles(&self) {
         if self.stamp.check_cold().is_err() {

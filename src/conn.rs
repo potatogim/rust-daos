@@ -330,7 +330,9 @@ enum ContAnswer {
 
 /// Where a round stands.
 enum Phase {
-    /// The leader has not decided how the pool is asked.
+    /// The first state of every round. A pool round asks the pool in this
+    /// state until it is done; a container round leaves it for
+    /// `PoolPending` when its leader goes to ask the pool itself.
     Asking,
     /// A container round whose leader is asking the pool itself: the
     /// generation of that pool and what the container query answered.
@@ -469,9 +471,9 @@ impl Drop for Leading<'_> {
 /// result. While the leader is asking the pool of generation `g`, a thread
 /// whose `offer` is for `g` leaves at once with the answer of the container
 /// query and its own offer. In every other case it waits for the round;
-/// before the leader has decided how to ask the pool it leaves its `offer`
-/// with the round first. No lock is held while `lead` runs. A round led is
-/// counted in `gauges`.
+/// while the round is still in `Asking`, the round keeps the first `offer`
+/// a joining thread brings, and a later one waits without leaving its own.
+/// No lock is held while `lead` runs. A round led is counted in `gauges`.
 fn run_round(
     slot: &ProbeSlot,
     gauges: &Gauges,

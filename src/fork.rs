@@ -49,7 +49,7 @@
 //! lock but before it lowered its counter is refused as well; the check errs
 //! on the safe side.
 //!
-//! A refusal is decided from loads and one pid read and never waits. A
+//! A refusal follows from loads and one pid read and never waits. A
 //! process about to take the ownership proceeds in this order: choose the
 //! cell, install the child handler (plain mode only; `pthread_atfork` takes a
 //! lock of the C library), arm the token, store the owner. A claim without a
