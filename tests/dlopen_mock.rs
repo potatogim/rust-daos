@@ -2762,6 +2762,112 @@ fn libdaos_key2big_rules() {
     ctl.set_key2big(0, 0);
 }
 
+/// What the C mock keeps for a listing, asked below the public API: the
+/// position apart from the memory, memory for a dkey listing of an
+/// erasure-code object only, freed at the end of the listing or of a group.
+fn listing_memory_of_the_c_mock() {
+    const KEY2BIG: i32 = -2012;
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let c = Container::open("pool", "c").unwrap();
+    let object = |class: ObjectClass| {
+        let oid = c
+            .oid_allocator()
+            .next(ObjectType::MultiHashed, class, ClassHints::default())
+            .unwrap();
+        let o = c.object(oid, OpenMode::ReadWrite).unwrap();
+        for i in 0..10 {
+            o.put_single(None, format!("key-{i}").as_bytes(), b"a", b"v")
+                .unwrap();
+            o.put_single(None, b"key-0", format!("a{i}").as_bytes(), b"v")
+                .unwrap();
+        }
+        o
+    };
+    let (plain, ec) = (object(ObjectClass::S1), object(ObjectClass::EC_2P1G1));
+    let (p, e) = (plain.as_raw(), ec.as_raw());
+
+    // Pages of four keys: attached until the end on the erasure-code object.
+    let mut a = RawAnchor::new();
+    let mut b = RawAnchor::new();
+    for (keys, attached) in [(4, 1), (4, 1), (2, 0)] {
+        assert_eq!(ctl.raw_list(p, 0, None, &mut a, 4, 64), (0, keys));
+        assert_eq!(a.sub_anchors, 0);
+        assert_eq!(ctl.raw_list(e, 0, None, &mut b, 4, 64), (0, keys));
+        assert_eq!(b.sub_anchors != 0, attached == 1);
+        assert_eq!(ctl.attached_listings(), attached);
+    }
+    assert!(a.at_end() && b.at_end());
+
+    // The five bytes of a key fill the buffer exactly: too small with
+    // memory attached, and the memory stays.
+    let mut a = RawAnchor::new();
+    let mut b = RawAnchor::new();
+    assert_eq!(ctl.raw_list(p, 0, None, &mut a, 4, 5), (0, 1));
+    assert_eq!(ctl.raw_list(e, 0, None, &mut b, 4, 5), (KEY2BIG, 5));
+    assert_eq!(ctl.attached_listings(), 1);
+    assert_eq!(ctl.raw_list(e, 0, None, &mut b, 4, 10), (0, 1));
+    ctl.set_fail("daos_obj_list_dkey", -1011, 0, 1);
+    assert_eq!(ctl.raw_list(e, 0, None, &mut b, 4, 64).0, -1011);
+    assert_eq!(ctl.attached_listings(), 1);
+    // Groups of five keys: a page ends with its group, which frees the
+    // memory, and the next page attaches again.
+    ctl.set_ec_group_keys(5);
+    assert_eq!(ctl.raw_list(e, 0, None, &mut b, 100, 640), (0, 4));
+    assert_eq!((ctl.attached_listings(), b.at_end()), (0, false));
+    assert_eq!(ctl.raw_list(e, 0, None, &mut b, 4, 64), (0, 4));
+    assert_eq!(ctl.attached_listings(), 1);
+    assert_eq!(ctl.raw_list(e, 0, None, &mut b, 4, 64), (0, 1));
+    assert_eq!((ctl.attached_listings(), b.at_end()), (0, true));
+    ctl.set_ec_group_keys(0);
+
+    // The first call attaches and fails; the listing can go on.
+    ctl.fail_first_list_attached(-1011);
+    let mut b = RawAnchor::new();
+    assert_eq!(ctl.raw_list(e, 0, None, &mut b, 100, 640).0, -1011);
+    assert_eq!(ctl.attached_listings(), 1);
+    assert_eq!(ctl.raw_list(e, 0, None, &mut b, 100, 640), (0, 10));
+    assert_eq!(ctl.attached_listings(), 0);
+
+    // Akeys attach only when asked to.
+    let mut dkey = *b"key-0";
+    for on in [false, true] {
+        ctl.set_ec_akeys(on);
+        let mut b = RawAnchor::new();
+        assert_eq!(ctl.raw_list(e, 0, Some(&mut dkey), &mut b, 4, 64), (0, 4));
+        assert_eq!(ctl.attached_listings(), i64::from(on));
+        assert_eq!(
+            ctl.raw_list(e, 0, Some(&mut dkey), &mut b, 100, 640),
+            (0, 7)
+        );
+        assert_eq!(ctl.attached_listings(), 0);
+    }
+    // Calls with a transaction handle are counted.
+    assert_eq!(ctl.list_calls_in_tx(), 0);
+    let th = ctl.raw_tx_open(c.as_raw());
+    let mut b = RawAnchor::new();
+    assert_eq!(ctl.raw_list(e, th, None, &mut b, 100, 640), (0, 10));
+    assert_eq!(ctl.list_calls_in_tx(), 1);
+    assert_eq!(ctl.raw_tx("daos_tx_close", th), 0);
+
+    // A directory of an erasure-code class, over two batches of a listing.
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    dfs.create_dir("/ec").unwrap();
+    for i in 0..1030 {
+        dfs.write(&format!("/ec/f{i:04}"), b"").unwrap();
+    }
+    for class in [ObjectClass::S1, ObjectClass::EC_2P1G1] {
+        ctl.set_dir_class("/ec", class.id());
+        let attached = i64::from(class == ObjectClass::EC_2P1G1);
+        let mut names = dfs.read_dir("/ec").unwrap();
+        assert!(names.next().unwrap().is_ok());
+        assert_eq!(ctl.attached_dir_listings(), attached);
+        assert_eq!(names.map(Result::unwrap).count(), 1029);
+        assert_eq!(ctl.attached_dir_listings(), 0);
+    }
+    assert_eq!(ctl.attached_listings(), 0);
+}
+
 /// Restart loop driven by DER_TX_RESTART from the mock's commit.
 fn libdaos_tx_restart_loop() {
     init_mock(MockVariant::Full);
@@ -4075,6 +4181,7 @@ fn main() {
         ),
         case("libdaos_lazy_missing_group", libdaos_lazy_missing_group),
         case("libdaos_key2big_rules", libdaos_key2big_rules),
+        case("listing_memory_of_the_c_mock", listing_memory_of_the_c_mock),
         case("libdaos_tx_restart_loop", libdaos_tx_restart_loop),
         case("libdaos_tx_state_rules", libdaos_tx_state_rules),
         case("libdaos_last_close_no_reinit", libdaos_last_close_no_reinit),

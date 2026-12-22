@@ -100,6 +100,11 @@ int mock_cont_create(daos_handle_t poh, const char *label, void *prop, unsigned 
 		     int posix);
 int mock_cont_dfs_attr_store(const unsigned char *uuid, const void *attr, size_t len);
 int mock_cont_dfs_attr_load(daos_handle_t coh, void *attr, size_t len);
+int mock_class_is_ec(unsigned ord);
+int mock_list_begin(void *anchor, int attaches, int dir);
+int mock_list_page(void *anchor, const size_t *lens, size_t total, size_t max, size_t cap,
+		   size_t *first, size_t *n, uint64_t *need);
+long mock_attached(int dir);
 
 #define DFS_BALANCED 4
 
@@ -753,6 +758,31 @@ cmp_str(const void *a, const void *b)
 	return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
+/* Give the directory `path` the object class `cid`, as if it had been made
+ * with it. */
+void
+mock_set_dir_class(const char *path, uint32_t cid)
+{
+	pthread_mutex_lock(&lock);
+	struct entry *e = find(path);
+	if (!e || !S_ISDIR(e->mode))
+		abort();
+	e->cid = cid;
+	pthread_mutex_unlock(&lock);
+}
+
+/* Unfinished directory listings with memory attached to their anchor. */
+long
+mock_dfs_attached_listings(void)
+{
+	return mock_attached(1);
+}
+
+/*
+ * As libdfs: list calls until the count or the bytes are used up, each with
+ * what is left of both, and the filler (which may be NULL) for every name. A
+ * first name that does not fit into the bytes that are left fails the call.
+ */
 int
 dfs_iterate(dfs_t *dfs, dfs_obj_t *obj, daos_anchor_t *anchor, uint32_t *nr, size_t size,
 	    dfs_filler_cb_t op, void *arg)
@@ -767,13 +797,15 @@ dfs_iterate(dfs_t *dfs, dfs_obj_t *obj, daos_anchor_t *anchor, uint32_t *nr, siz
 		return ENOTDIR;
 	if (size == 0 || *nr == 0)
 		return 0;
-	if (!anchor || !op)
+	if (!anchor)
 		return EINVAL;
 	pthread_mutex_lock(&lock);
-	if (!obj_entry(obj, &rc)) {
+	struct entry *e = obj_entry(obj, &rc);
+	if (!e) {
 		pthread_mutex_unlock(&lock);
 		return rc;
 	}
+	int    ec    = mock_class_is_ec(e->cid >> 24);
 	char **names = calloc(nents + 1, sizeof(char *));
 	size_t count = 0;
 	size_t skip  = strcmp(obj->path, "/") == 0 ? 1 : strlen(obj->path) + 1;
@@ -783,20 +815,34 @@ dfs_iterate(dfs_t *dfs, dfs_obj_t *obj, daos_anchor_t *anchor, uint32_t *nr, siz
 	pthread_mutex_unlock(&lock);
 	qsort(names, count, sizeof(char *), cmp_str);
 
-	size_t start = anchor->da_sub_anchors, end = start, bytes = 0;
-	while (end < count && end - start < *nr && bytes + strlen(names[end]) + 1 <= size)
-		bytes += strlen(names[end++]) + 1;
-	anchor->da_sub_anchors = end;
-	if (end >= count)
-		anchor->da_type = DAOS_ANCHOR_TYPE_EOF;
+	size_t  *lens = calloc(count + 1, sizeof(*lens));
+	uint32_t got  = 0;
+	for (size_t i = 0; i < count; i++)
+		lens[i] = strlen(names[i]);
 	rc = 0;
-	for (size_t i = start; i < end && rc == 0; i++) {
-		char buf[256];
-		snprintf(buf, sizeof(buf), "%s", names[i]);
-		rc = op(dfs, obj, buf, arg);
+	while (rc == 0 && anchor->da_type != DAOS_ANCHOR_TYPE_EOF && got < *nr && size > 0) {
+		size_t   first, n;
+		uint64_t need;
+
+		rc = mock_list_begin(anchor, ec, 1);
+		if (rc)
+			break;
+		if (mock_list_page(anchor, lens, count, *nr - got, size, &first, &n, &need)) {
+			rc = E2BIG;
+			break;
+		}
+		for (size_t i = first; i < first + n && rc == 0; i++) {
+			char buf[256];
+			snprintf(buf, sizeof(buf), "%s", names[i]);
+			if (op)
+				rc = op(dfs, obj, buf, arg);
+			size -= lens[i];
+			got++;
+		}
 	}
 	if (rc == 0)
-		*nr = (uint32_t)(end - start);
+		*nr = got;
+	free(lens);
 	for (size_t i = 0; i < count; i++)
 		free(names[i]);
 	free(names);
@@ -1294,13 +1340,16 @@ dfs_readdirplus(dfs_t *dfs, dfs_obj_t *obj, daos_anchor_t *anchor, uint32_t *nr,
 	if (!dirs || !anchor)
 		return EINVAL;
 	pthread_mutex_lock(&lock);
-	if (!obj_entry(obj, &rc)) {
+	struct entry *e = obj_entry(obj, &rc);
+	if (!e) {
 		pthread_mutex_unlock(&lock);
 		return rc;
 	}
+	int            ec    = mock_class_is_ec(e->cid >> 24);
 	size_t         cap   = nents + 1;
 	struct entry **found = calloc(cap, sizeof(*found));
 	char         **names = calloc(cap, sizeof(char *));
+	size_t        *lens  = calloc(cap, sizeof(*lens));
 	size_t         count = 0;
 	size_t         skip  = strcmp(obj->path, "/") == 0 ? 1 : strlen(obj->path) + 1;
 	for (size_t i = 0; i < nents; i++)
@@ -1312,25 +1361,36 @@ dfs_readdirplus(dfs_t *dfs, dfs_obj_t *obj, daos_anchor_t *anchor, uint32_t *nr,
 
 		child(path, obj->path, names[i]);
 		found[i] = find(path);
+		lens[i]  = strlen(names[i]);
 	}
-	size_t start = anchor->da_sub_anchors, end = start;
-	while (end < count && end - start < *nr)
-		end++;
-	anchor->da_sub_anchors = end;
-	if (end >= count)
-		anchor->da_type = DAOS_ANCHOR_TYPE_EOF;
-	int partial         = readdirplus_partial;
+	int      partial    = readdirplus_partial;
+	uint32_t got        = 0;
 	readdirplus_partial = 0;
 	rc                  = 0;
-	for (size_t i = start; i < end && rc == 0; i++) {
-		snprintf(dirs[i - start].d_name, sizeof(dirs[i - start].d_name), "%s", names[i]);
-		if (stbufs)
-			fill(found[i], &stbufs[i - start]);
-		if (partial)
-			rc = EIO;
+	while (rc == 0 && anchor->da_type != DAOS_ANCHOR_TYPE_EOF && got < *nr) {
+		size_t   first, n;
+		uint64_t need;
+
+		rc = mock_list_begin(anchor, ec, 1);
+		if (rc)
+			break;
+		if (mock_list_page(anchor, lens, count, *nr - got, (size_t)*nr * 255, &first, &n,
+				   &need)) {
+			rc = E2BIG;
+			break;
+		}
+		for (size_t i = first; i < first + n && rc == 0; i++) {
+			snprintf(dirs[got].d_name, sizeof(dirs[got].d_name), "%s", names[i]);
+			if (stbufs)
+				fill(found[i], &stbufs[got]);
+			got++;
+			if (partial)
+				rc = EIO;
+		}
 	}
 	if (rc == 0)
-		*nr = (uint32_t)(end - start);
+		*nr = got;
+	free(lens);
 	free(found);
 	free(names);
 	pthread_mutex_unlock(&lock);

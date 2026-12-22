@@ -843,6 +843,34 @@ pub struct RawIov {
     pub len: usize,
 }
 
+/// `daos_anchor_t`.
+#[repr(C)]
+pub struct RawAnchor {
+    pub kind: u16,
+    pub shard: u16,
+    pub flags: u32,
+    pub sub_anchors: u64,
+    pub buf: [u8; 104],
+}
+
+impl RawAnchor {
+    /// The anchor of a listing that has not started.
+    pub fn new() -> RawAnchor {
+        RawAnchor {
+            kind: 0,
+            shard: 0,
+            flags: 0,
+            sub_anchors: 0,
+            buf: [0; 104],
+        }
+    }
+
+    /// The listing reached its end.
+    pub fn at_end(&self) -> bool {
+        self.kind == 3
+    }
+}
+
 /// `daos_recx_t`.
 #[repr(C)]
 pub struct RawRecx {
@@ -1150,6 +1178,158 @@ impl MockCtl {
         let f: unsafe extern "C" fn(libc::c_int, libc::c_long) = self.sym("mock_set_key2big");
         // SAFETY: plain integer arguments.
         unsafe { f(times, report as libc::c_long) }
+    }
+
+    /// Unfinished listings of objects with memory attached to their anchor.
+    pub fn attached_listings(&self) -> i64 {
+        let f: unsafe extern "C" fn() -> libc::c_long = self.sym("mock_attached_listings");
+        // SAFETY: no arguments.
+        unsafe { f() as i64 }
+    }
+
+    /// Give the directory `path` the object class `class`, as if it had been
+    /// made with it.
+    pub fn set_dir_class(&self, path: &str, class: u32) {
+        let f: unsafe extern "C" fn(*const libc::c_char, u32) = self.sym("mock_set_dir_class");
+        let p = std::ffi::CString::new(path).unwrap();
+        // SAFETY: NUL-terminated path of a directory of the mock.
+        unsafe { f(p.as_ptr(), class) }
+    }
+
+    /// Unfinished listings of directories with memory attached to their
+    /// anchor.
+    pub fn attached_dir_listings(&self) -> i64 {
+        let f: unsafe extern "C" fn() -> libc::c_long = self.sym("mock_dfs_attached_listings");
+        // SAFETY: no arguments.
+        unsafe { f() as i64 }
+    }
+
+    /// Whether akey listings of erasure-code objects attach memory too.
+    pub fn set_ec_akeys(&self, on: bool) {
+        let f: unsafe extern "C" fn(libc::c_int) = self.sym("mock_set_ec_akeys");
+        // SAFETY: plain integer argument.
+        unsafe { f(libc::c_int::from(on)) }
+    }
+
+    /// Keys of one group of an erasure-code object (0: one group). The
+    /// memory is freed at the end of each group.
+    pub fn set_ec_group_keys(&self, keys: i64) {
+        let f: unsafe extern "C" fn(libc::c_long) = self.sym("mock_set_ec_group_keys");
+        // SAFETY: plain integer argument.
+        unsafe { f(keys as libc::c_long) }
+    }
+
+    /// List calls of objects made with a transaction handle.
+    pub fn list_calls_in_tx(&self) -> i64 {
+        let f: unsafe extern "C" fn() -> libc::c_long = self.sym("mock_list_calls_in_tx");
+        // SAFETY: no arguments.
+        unsafe { f() as i64 }
+    }
+
+    /// Make the next call that starts a listing with attached memory return
+    /// `rc` with that memory attached.
+    pub fn fail_first_list_attached(&self, rc: i32) {
+        let f: unsafe extern "C" fn(libc::c_int) = self.sym("mock_fail_first_list_attached");
+        // SAFETY: plain integer argument.
+        unsafe { f(rc) }
+    }
+
+    /// Call `daos_obj_list_dkey` (or, with `dkey`, `daos_obj_list_akey`) of
+    /// the mock directly on object handle `oh` with transaction `th` (0:
+    /// none), for up to `nr` keys in `bytes` bytes. Returns the result and
+    /// the number of keys; after a key that does not fit, its length.
+    pub fn raw_list(
+        &self,
+        oh: u64,
+        th: u64,
+        dkey: Option<&mut [u8]>,
+        anchor: &mut RawAnchor,
+        nr: u32,
+        bytes: usize,
+    ) -> (i32, u64) {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Desc {
+            len: u64,
+            kind: u32,
+        }
+        #[repr(C)]
+        struct Sgl {
+            nr: u32,
+            nr_out: u32,
+            iovs: *mut RawIov,
+        }
+        let mut got = nr;
+        let mut kds = vec![Desc { len: 0, kind: 0 }; nr as usize];
+        let mut buf = vec![0u8; bytes];
+        let mut iov = RawIov {
+            buf: buf.as_mut_ptr().cast(),
+            buf_len: bytes,
+            len: bytes,
+        };
+        let mut sgl = Sgl {
+            nr: 1,
+            nr_out: 0,
+            iovs: &mut iov,
+        };
+        let (oh, th) = (RawHandle { cookie: oh }, RawHandle { cookie: th });
+        let rc = match dkey {
+            None => {
+                let f: unsafe extern "C" fn(
+                    RawHandle,
+                    RawHandle,
+                    *mut u32,
+                    *mut Desc,
+                    *mut Sgl,
+                    *mut RawAnchor,
+                    *mut libc::c_void,
+                ) -> libc::c_int = self.sym("daos_obj_list_dkey");
+                // SAFETY: the prototype of the call; every pointer is to a
+                // local that outlives it; ev NULL.
+                unsafe {
+                    f(
+                        oh,
+                        th,
+                        &mut got,
+                        kds.as_mut_ptr(),
+                        &mut sgl,
+                        anchor,
+                        std::ptr::null_mut(),
+                    )
+                }
+            }
+            Some(k) => {
+                let mut d = RawIov {
+                    buf: k.as_mut_ptr().cast(),
+                    buf_len: k.len(),
+                    len: k.len(),
+                };
+                let f: unsafe extern "C" fn(
+                    RawHandle,
+                    RawHandle,
+                    *mut RawIov,
+                    *mut u32,
+                    *mut Desc,
+                    *mut Sgl,
+                    *mut RawAnchor,
+                    *mut libc::c_void,
+                ) -> libc::c_int = self.sym("daos_obj_list_akey");
+                // SAFETY: as above.
+                unsafe {
+                    f(
+                        oh,
+                        th,
+                        &mut d,
+                        &mut got,
+                        kds.as_mut_ptr(),
+                        &mut sgl,
+                        anchor,
+                        std::ptr::null_mut(),
+                    )
+                }
+            }
+        };
+        (rc, if rc == 0 { u64::from(got) } else { kds[0].len })
     }
 
     fn live_handles(&self, kind: i32) -> i64 {

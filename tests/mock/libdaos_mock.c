@@ -1445,6 +1445,175 @@ static long           cross_thread;
 static int            key2big_times;
 static long           key2big_report;
 
+/*
+ * What a listing keeps in its anchor, for list_locked here and for the
+ * listings of libdfs_mock. The position, the index of the next key, is in the
+ * first 8 bytes of da_buf. da_sub_anchors is what it is in libdaos: 0, or
+ * memory attached for a listing that asks several shards of an erasure-code
+ * object. It is attached at the start of a list call, stays over failed
+ * calls, and is freed by the call that reaches the end of the listing or the
+ * end of one group. All of it is guarded by list_lock, a lock under which no
+ * other lock is taken.
+ */
+static pthread_mutex_t list_lock = PTHREAD_MUTEX_INITIALIZER;
+static long            list_attached[2]; /* by kind: 0 objects, 1 directories */
+static int             list_ec_akeys;
+static long            list_group_keys;
+static int             list_fail_first;
+static long            list_in_tx;
+
+struct attachment {
+	int dir;
+};
+
+/* True for the redundancy values of the erasure-code classes. */
+int
+mock_class_is_ec(unsigned ord)
+{
+	return ord >= 32 && ord < 50;
+}
+
+/* The start of one list call. `attaches`: the listing asks several shards;
+ * `dir`: it is one of libdfs_mock. A result other than 0 is the injected one
+ * of the call, returned with the memory attached. */
+int
+mock_list_begin(void *a, int attaches, int dir)
+{
+	daos_anchor_t *anchor = a;
+	uint64_t       pos;
+	int            rc = 0;
+
+	if (!attaches || anchor->da_sub_anchors)
+		return 0;
+	struct attachment *m = malloc(sizeof(*m));
+	if (!m)
+		abort();
+	m->dir                 = dir;
+	anchor->da_sub_anchors = (uint64_t)(uintptr_t)m;
+	memcpy(&pos, anchor->da_buf, sizeof(pos));
+	pthread_mutex_lock(&list_lock);
+	list_attached[dir]++;
+	if (pos == 0) {
+		rc              = list_fail_first;
+		list_fail_first = 0;
+	}
+	pthread_mutex_unlock(&list_lock);
+	return rc;
+}
+
+/*
+ * The next keys of a listing of `total` keys with lengths `lens`: at most
+ * `max`, in `cap` bytes, and none of a later group. Sets *first and *n and
+ * moves the anchor past them. Returns 1, with the anchor where it was and the
+ * length in *need, when the first key does not fit. With memory attached the
+ * client copies the keys itself, and takes a key that ends exactly at the end
+ * of the buffer for one that does not fit.
+ */
+int
+mock_list_page(void *a, const size_t *lens, size_t total, size_t max, size_t cap, size_t *first,
+	       size_t *n, uint64_t *need)
+{
+	daos_anchor_t     *anchor = a;
+	struct attachment *m      = (struct attachment *)(uintptr_t)anchor->da_sub_anchors;
+	uint64_t           pos;
+	size_t             used = 0, end, group_end = total;
+
+	memcpy(&pos, anchor->da_buf, sizeof(pos));
+	pthread_mutex_lock(&list_lock);
+	if (m && list_group_keys > 0)
+		group_end = (pos / list_group_keys + 1) * list_group_keys;
+	pthread_mutex_unlock(&list_lock);
+	end = pos;
+	while (end < total && end < group_end && end - pos < max) {
+		size_t to = used + lens[end];
+		if (to > cap || (m && to == cap)) {
+			if (end == pos) {
+				*need = lens[end];
+				return 1;
+			}
+			break;
+		}
+		used = to;
+		end++;
+	}
+	*first = pos;
+	*n     = end - pos;
+	pos    = end;
+	memcpy(anchor->da_buf, &pos, sizeof(pos));
+	if (end >= total)
+		anchor->da_type = 3;
+	if (m && (end >= total || end == group_end)) {
+		pthread_mutex_lock(&list_lock);
+		list_attached[m->dir]--;
+		pthread_mutex_unlock(&list_lock);
+		free(m);
+		anchor->da_sub_anchors = 0;
+	}
+	return 0;
+}
+
+/* Unfinished listings of objects, or of directories, with memory attached. */
+long
+mock_attached(int dir)
+{
+	long n;
+
+	pthread_mutex_lock(&list_lock);
+	n = list_attached[dir];
+	pthread_mutex_unlock(&list_lock);
+	return n;
+}
+
+long
+mock_attached_listings(void)
+{
+	return mock_attached(0);
+}
+
+/* Whether akey listings of erasure-code objects attach memory too, as they do
+ * when a group has lost its parity shard. */
+void
+mock_set_ec_akeys(int on)
+{
+	pthread_mutex_lock(&list_lock);
+	list_ec_akeys = on;
+	pthread_mutex_unlock(&list_lock);
+}
+
+/* Keys of one group of an erasure-code object (<= 0: one group): the memory
+ * is freed at the end of each group, and the next call attaches again. */
+void
+mock_set_ec_group_keys(long keys)
+{
+	pthread_mutex_lock(&list_lock);
+	list_group_keys = keys;
+	pthread_mutex_unlock(&list_lock);
+}
+
+/* List calls of objects and key-value objects made with a transaction handle,
+ * without those an injected failure refused. */
+long
+mock_list_calls_in_tx(void)
+{
+	long n;
+
+	pthread_mutex_lock(&list_lock);
+	n = list_in_tx;
+	pthread_mutex_unlock(&list_lock);
+	return n;
+}
+
+/* Make the next call that starts a listing with attached memory return `rc`
+ * with that memory attached. `rc` is what the function returns: an errno for
+ * dfs_*, a negative DER code for daos_*. */
+void
+mock_fail_first_list_attached(int rc)
+{
+	pthread_mutex_lock(&list_lock);
+	list_fail_first = rc;
+	pthread_mutex_unlock(&list_lock);
+}
+
 /* Commits from a thread other than the one that opened the transaction. */
 long
 mock_tx_cross_thread(void)
@@ -2215,6 +2384,12 @@ list_locked(daos_handle_t oh, daos_handle_t th, d_iov_t *dkey, uint32_t *nr, dao
 	if (dkey && (rc = key_of(dkey, dkey_int(o->hi), &d, &dl)))
 		return rc;
 	size_t cap = sgl->sg_iovs[0].iov_buf_len;
+	pthread_mutex_lock(&list_lock);
+	int attaches = mock_class_is_ec((o->hi >> 48) & 0xff) && (!dkey || list_ec_akeys);
+	list_in_tx += th.cookie != 0;
+	pthread_mutex_unlock(&list_lock);
+	if ((rc = mock_list_begin(anchor, attaches, 0)))
+		return rc;
 	if (key2big_times > 0) {
 		key2big_times--;
 		kds[0].kd_key_len = key2big_report < 0 ? cap : (uint64_t)key2big_report;
@@ -2248,25 +2423,22 @@ list_locked(daos_handle_t oh, daos_handle_t th, d_iov_t *dkey, uint32_t *nr, dao
 	for (size_t i = 0; i < n; i++)
 		if (u == 0 || cmp_key(&ptrs[u - 1], &ptrs[i]) != 0)
 			ptrs[u++] = ptrs[i];
-	size_t start = anchor->da_sub_anchors, end = start, off = 0, got = 0;
-	while (end < u && got < *nr) {
-		struct rec *k = ptrs[end];
-		if (off + k->dlen > cap) {
-			if (got == 0) {
-				kds[0].kd_key_len = k->dlen;
-				*nr               = 0;
-				return -DER_KEY2BIG;
-			}
-			break;
-		}
-		memcpy((uint8_t *)sgl->sg_iovs[0].iov_buf + off, k->dkey, k->dlen);
-		kds[got++].kd_key_len = k->dlen;
-		off += k->dlen;
-		end++;
+	static size_t lens[MAX_RECS];
+	size_t        first, got, off = 0;
+	uint64_t      need;
+	for (size_t i = 0; i < u; i++)
+		lens[i] = ptrs[i]->dlen;
+	if (mock_list_page(anchor, lens, u, *nr, cap, &first, &got, &need)) {
+		kds[0].kd_key_len = need;
+		*nr               = 0;
+		return -DER_KEY2BIG;
 	}
-	anchor->da_sub_anchors = end;
-	if (end >= u)
-		anchor->da_type = 3;
+	for (size_t i = 0; i < got; i++) {
+		struct rec *k = ptrs[first + i];
+		memcpy((uint8_t *)sgl->sg_iovs[0].iov_buf + off, k->dkey, k->dlen);
+		kds[i].kd_key_len = k->dlen;
+		off += k->dlen;
+	}
 	*nr = (uint32_t)got;
 	return 0;
 }

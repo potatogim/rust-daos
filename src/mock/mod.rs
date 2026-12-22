@@ -69,6 +69,7 @@ mod daos;
 mod events;
 #[cfg(feature = "eq")]
 pub use events::{CompletionHold, CompletionOrder};
+mod listing;
 mod objects;
 #[cfg(all(test, feature = "mock"))]
 mod tests;
@@ -128,6 +129,12 @@ struct Node {
     names: u32,
     /// Entries of a directory: name and object.
     children: BTreeMap<Vec<u8>, u64>,
+}
+
+impl Node {
+    fn is_erasure_coded(&self) -> bool {
+        crate::obj::ObjectClass::from_id(self.class).is_erasure_coded()
+    }
 }
 
 struct MemMount {
@@ -585,6 +592,8 @@ pub struct MemDfs {
     /// as one of them is open.
     handles: Mutex<HashMap<u64, usize>>,
     daos: daos::Daos,
+    /// The listings of objects and directories.
+    listings: listing::Listings,
     /// Event queues.
     #[cfg(feature = "eq")]
     events: Arc<events::Events>,
@@ -715,6 +724,7 @@ impl MemDfs {
             mounts: AtomicUsize::new(0),
             handles: Mutex::new(HashMap::new()),
             daos: daos::Daos::default(),
+            listings: listing::Listings::default(),
             #[cfg(feature = "eq")]
             events: Arc::default(),
             iterate_stall: AtomicBool::new(false),
@@ -821,6 +831,45 @@ impl MemDfs {
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn add_container_with(&self, label: &str, attr: daos::PosixAttr) {
         self.daos.add_posix(label, attr);
+    }
+
+    /// Unfinished listings for which this backend keeps memory attached to
+    /// the anchor.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn attached_listings(&self) -> usize {
+        self.listings.watched.lock().unwrap().attached.len()
+    }
+
+    /// Whether akey listings of erasure-code objects attach memory, as they
+    /// do when a group has lost its parity shard. Without this they do not.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn set_ec_akey_listing_attaches(&self, yes: bool) {
+        self.listings.watched.lock().unwrap().ec_akeys = yes;
+    }
+
+    /// Put `keys` keys into each group of an erasure-code object: the
+    /// attached memory is freed at the end of each group, and the next call
+    /// attaches again. `None`: one group.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn set_ec_group_keys(&self, keys: Option<usize>) {
+        self.listings.watched.lock().unwrap().group_keys = keys.filter(|n| *n > 0);
+    }
+
+    /// List calls of objects and key-value objects made with a transaction
+    /// handle so far, without those refused by [`MemDfs::fail_next`].
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn list_calls_in_transaction(&self) -> u64 {
+        self.listings.watched.lock().unwrap().in_transaction
+    }
+
+    /// Make the next call that starts a listing with attached memory return
+    /// `rc` with that memory attached, as a request does that fails on one
+    /// of the shards. `rc` is what the function returns: an errno for
+    /// `dfs_*`, a negative DER code for `daos_*`. `dfs_readdirplus` fails
+    /// after its list call, with the anchor past the names it listed.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn fail_first_list_attached(&self, rc: c_int) {
+        self.listings.watched.lock().unwrap().fail_first = Some(rc);
     }
 
     /// The library line this backend stands for from now on. Without this
@@ -2773,7 +2822,7 @@ unsafe impl Raw for MemDfs {
         unsafe {
             self.daos
                 .lock()
-                .obj_list(oh, th, None, nr, kds, sgl, anchor)
+                .obj_list(&self.listings, oh, th, None, nr, kds, sgl, anchor)
         }
     }
 
@@ -2795,7 +2844,7 @@ unsafe impl Raw for MemDfs {
         unsafe {
             self.daos
                 .lock()
-                .obj_list(oh, th, Some(dkey), nr, kds, sgl, anchor)
+                .obj_list(&self.listings, oh, th, Some(dkey), nr, kds, sgl, anchor)
         }
     }
 
@@ -2954,7 +3003,7 @@ unsafe impl Raw for MemDfs {
         unsafe {
             self.daos
                 .lock()
-                .obj_list(oh, th, None, nr, kds, sgl, anchor)
+                .obj_list(&self.listings, oh, th, None, nr, kds, sgl, anchor)
         }
     }
 
@@ -3749,11 +3798,7 @@ unsafe impl Raw for MemDfs {
         if nr.is_null() || anchor.is_null() {
             return libc::EINVAL;
         }
-        let op = match op {
-            Some(f) => f,
-            None => return libc::EINVAL,
-        };
-        let names: Vec<Vec<u8>> = {
+        let (names, attaches): (Vec<Vec<u8>>, bool) = {
             let st = self.state.lock().unwrap();
             if obj.is_null() {
                 return libc::EINVAL;
@@ -3766,7 +3811,10 @@ unsafe impl Raw for MemDfs {
             // A removed directory lists only what was created through stale
             // handles of it, like the removed object in libdfs.
             match st.nodes.get(&o.oid) {
-                Some(dir) => dir.children.keys().cloned().collect(),
+                Some(dir) => (
+                    dir.children.keys().cloned().collect(),
+                    dir.is_erasure_coded(),
+                ),
                 None => return libc::ENOENT,
             }
         };
@@ -3779,36 +3827,45 @@ unsafe impl Raw for MemDfs {
             *nr = 0;
             return 0;
         }
-        // The anchor holds the index of the next name.
-        let start = anchor.da_sub_anchors as usize;
-        let mut end = start;
-        let mut bytes = 0usize;
-        while end < names.len() && ((end - start) as u32) < *nr && bytes + names[end].len() < size {
-            bytes += names[end].len() + 1;
-            end += 1;
-        }
-        // Like DFS: the anchor moves past the whole batch before the callbacks.
-        anchor.da_sub_anchors = end as u64;
-        if end >= names.len() {
-            anchor.da_type = sys::DAOS_ANCHOR_TYPE_EOF;
-        }
         let null_name = self.iterate_null_name.load(Ordering::SeqCst);
-        for (i, n) in names[start..end].iter().enumerate() {
-            let mut buf = n.clone();
-            buf.push(0);
-            let p = if null_name && i == 0 {
-                std::ptr::null()
-            } else {
-                buf.as_ptr() as *const c_char
+        let mut left = size;
+        let mut got = 0u32;
+        // Like DFS: list calls until the count or the bytes are used up, each
+        // with what is left of both.
+        while anchor.da_type != sys::DAOS_ANCHOR_TYPE_EOF && got < *nr && left > 0 {
+            if let Some(rc) = self.listings.begin(anchor, attaches) {
+                return rc;
+            }
+            // The anchor moves past the whole page before the callbacks.
+            let max = (*nr - got) as usize;
+            let page = match self
+                .listings
+                .page(anchor, names.iter(), names.len(), max, left)
+            {
+                Ok(page) => page,
+                Err(_) => return libc::E2BIG,
             };
-            // SAFETY: callback supplied by the crate; p is NULL (fault
-            // injection) or a NUL-terminated buffer alive for the call.
-            let rc = unsafe { op(dfs, obj, p, arg) };
-            if rc != 0 {
-                return rc; // like DFS: *nr is not updated
+            for n in page {
+                if let Some(op) = op {
+                    let mut buf = n.to_vec();
+                    buf.push(0);
+                    let p = if null_name && got == 0 {
+                        std::ptr::null()
+                    } else {
+                        buf.as_ptr() as *const c_char
+                    };
+                    // SAFETY: callback supplied by the crate; p is NULL (fault
+                    // injection) or a NUL-terminated buffer alive for the call.
+                    let rc = unsafe { op(dfs, obj, p, arg) };
+                    if rc != 0 {
+                        return rc; // like DFS: *nr is not updated
+                    }
+                }
+                left -= n.len();
+                got += 1;
             }
         }
-        *nr = (end - start) as u32;
+        *nr = got;
         0
     }
 
@@ -4258,29 +4315,43 @@ unsafe impl Raw for MemDfs {
                 Some(dir) => dir,
                 None => return libc::ENOENT,
             };
-            // The anchor holds the index of the next name.
-            let start = anchor.da_sub_anchors as usize;
             let mut filled = 0usize;
-            for (name, child) in dir.children.iter().skip(start).take(*nr as usize) {
-                // SAFETY: both arrays hold `*nr` elements; filled < *nr.
-                unsafe {
-                    let d = &mut *dirs.add(filled);
-                    for (i, b) in name.iter().enumerate() {
-                        d.d_name[i] = *b as c_char;
-                    }
-                    d.d_name[name.len()] = 0;
-                    if !stbufs.is_null() {
-                        match st.nodes.get(child) {
-                            Some(e) => Self::fill_stat(e, &mut *stbufs.add(filled)),
-                            None => return libc::ENOENT,
+            // Like DFS: list calls until the count is reached, each with a
+            // buffer for `*nr` names of the longest length.
+            while anchor.da_type != sys::DAOS_ANCHOR_TYPE_EOF && filled < *nr as usize {
+                let injected = self.listings.begin(anchor, dir.is_erasure_coded());
+                let page = match self.listings.page(
+                    anchor,
+                    dir.children.keys(),
+                    dir.children.len(),
+                    *nr as usize - filled,
+                    *nr as usize * sys::DFS_MAX_NAME,
+                ) {
+                    Ok(page) => page,
+                    Err(_) => return libc::E2BIG,
+                };
+                // As when the metadata of an entry cannot be read: the
+                // anchor is past the names.
+                if let Some(rc) = injected {
+                    return rc;
+                }
+                for name in page {
+                    // SAFETY: both arrays hold `*nr` elements; filled < *nr.
+                    unsafe {
+                        let d = &mut *dirs.add(filled);
+                        for (i, b) in name.iter().enumerate() {
+                            d.d_name[i] = *b as c_char;
+                        }
+                        d.d_name[name.len()] = 0;
+                        if !stbufs.is_null() {
+                            match dir.children.get(name).and_then(|c| st.nodes.get(c)) {
+                                Some(e) => Self::fill_stat(e, &mut *stbufs.add(filled)),
+                                None => return libc::ENOENT,
+                            }
                         }
                     }
+                    filled += 1;
                 }
-                filled += 1;
-            }
-            anchor.da_sub_anchors = (start + filled) as u64;
-            if start + filled >= dir.children.len() {
-                anchor.da_type = sys::DAOS_ANCHOR_TYPE_EOF;
             }
             *nr = filled as u32;
             0

@@ -20,6 +20,8 @@ use std::ffi::{c_char, c_int, CStr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::daos::{DaosInner, DER_EXIST, DER_INVAL, DER_NONEXIST, DER_NO_HDL, DER_NO_PERM};
+use super::listing::Listings;
+use crate::obj::ObjectId;
 use crate::sys::{
     self, d_iov_t, d_sg_list_t, daos_anchor_t, daos_array_iod_t, daos_handle_t, daos_iod_t,
     daos_key_desc_t, daos_obj_id_t, daos_recx_t,
@@ -667,6 +669,7 @@ impl DaosInner {
     /// List dkeys (`akeys_of: None`), akeys of a dkey, or KV keys.
     pub(super) unsafe fn obj_list(
         &mut self,
+        listings: &Listings,
         oh: daos_handle_t,
         th: daos_handle_t,
         akeys_of: Option<*mut d_iov_t>,
@@ -682,22 +685,14 @@ impl DaosInner {
         if nr.is_null() || kds.is_null() || sgl.is_null() || anchor.is_null() {
             return -DER_INVAL;
         }
-        let keys: Vec<Vec<u8>> = {
-            let view = self.read_view(th, cont, oid);
-            match akeys_of {
-                None => view
-                    .map(|o| o.dkeys.keys().cloned().collect())
-                    .unwrap_or_default(),
-                Some(d) => {
-                    let d = match unsafe { key_bytes(d, dkey_int(oid)) } {
-                        Ok(d) => d,
-                        Err(rc) => return rc,
-                    };
-                    view.and_then(|o| o.dkeys.get(&d))
-                        .map(|m| m.keys().cloned().collect())
-                        .unwrap_or_default()
-                }
-            }
+        listings.note_transaction(th.cookie);
+        let dkey = match akeys_of {
+            None => None,
+            // SAFETY: the dkey of the caller.
+            Some(d) => match unsafe { key_bytes(d, dkey_int(oid)) } {
+                Ok(d) => Some(d),
+                Err(rc) => return rc,
+            },
         };
         // SAFETY: in/out pointers and buffers from the caller.
         let (nr, anchor, sgl) = unsafe { (&mut *nr, &mut *anchor, &mut *sgl) };
@@ -705,7 +700,12 @@ impl DaosInner {
             Ok(c) => c,
             Err(rc) => return rc,
         };
-        let start = anchor.da_sub_anchors as usize;
+        let (lo, hi) = oid;
+        let attaches =
+            ObjectId::new(lo, hi).is_erasure_coded() && (dkey.is_none() || listings.akeys_attach());
+        if let Some(rc) = listings.begin(anchor, attaches) {
+            return rc;
+        }
         if self.objs.key2big.0 > 0 {
             self.objs.key2big.0 -= 1;
             let report = self.objs.key2big.1.unwrap_or(cap as u64);
@@ -714,34 +714,37 @@ impl DaosInner {
             *nr = 0;
             return -DER_KEY2BIG;
         }
-        let mut n = 0usize;
-        let mut off = 0usize;
-        let mut end = start;
-        while end < keys.len() && n < *nr as usize {
-            let k = &keys[end];
-            if off + k.len() > cap {
-                if n == 0 {
-                    // SAFETY: at least one descriptor.
-                    unsafe { (*kds).kd_key_len = k.len() as u64 };
-                    *nr = 0;
-                    return -DER_KEY2BIG;
-                }
-                break;
+        let max = *nr as usize;
+        let view = self.read_view(th, cont, oid);
+        let page = match &dkey {
+            None => match view.map(|o| &o.dkeys) {
+                Some(m) => listings.page(anchor, m.keys(), m.len(), max, cap),
+                None => listings.page(anchor, std::iter::empty(), 0, max, cap),
+            },
+            Some(d) => match view.and_then(|o| o.dkeys.get(d)) {
+                Some(m) => listings.page(anchor, m.keys(), m.len(), max, cap),
+                None => listings.page(anchor, std::iter::empty(), 0, max, cap),
+            },
+        };
+        let page = match page {
+            Ok(page) => page,
+            Err(len) => {
+                // SAFETY: at least one descriptor.
+                unsafe { (*kds).kd_key_len = len };
+                *nr = 0;
+                return -DER_KEY2BIG;
             }
+        };
+        let mut off = 0usize;
+        for (n, k) in page.iter().enumerate() {
             // SAFETY: descriptor n < *nr; the key fits the buffer.
             unsafe {
                 (*kds.add(n)).kd_key_len = k.len() as u64;
                 sgl_write_at(sgl, off, k);
             }
             off += k.len();
-            n += 1;
-            end += 1;
         }
-        anchor.da_sub_anchors = end as u64;
-        if end >= keys.len() {
-            anchor.da_type = sys::DAOS_ANCHOR_TYPE_EOF;
-        }
-        *nr = n as u32;
+        *nr = page.len() as u32;
         0
     }
 
