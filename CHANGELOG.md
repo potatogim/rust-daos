@@ -396,6 +396,9 @@ minor-version change and are listed here.
   differ.
 
 ### Tests
+- `real_daos_obj` gains eight `multi_engine_*` cases for listings of
+  erasure-code objects and directories. They are skipped on every DAOS
+  release for as long as the crate refuses such listings.
 - The JavaScript actions of the workflows run on Node 24, and all actions
   are pinned by commit.
 - `manual_evicted_pool_handles` takes the size arguments of its pool from

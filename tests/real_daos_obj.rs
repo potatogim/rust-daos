@@ -167,6 +167,8 @@ struct TestCont {
     pool: Pool,
     label: String,
     uuid: Uuid,
+    /// The container is destroyed; the drop has nothing left to do.
+    destroyed: bool,
 }
 
 impl TestCont {
@@ -187,19 +189,36 @@ impl TestCont {
             pool: pool.clone(),
             label,
             uuid,
+            destroyed: false,
         }
     }
 
     fn open(&self) -> Container {
         self.pool.open_container(&self.label).unwrap()
     }
+
+    /// Destroy the container before the case ends and return the result, for
+    /// a case that ends the process itself. After a failure the drop tries
+    /// once more.
+    fn destroy(mut self) -> Result<(), Error> {
+        self.remove()
+    }
+
+    fn remove(&mut self) -> Result<(), Error> {
+        self.pool.destroy_container(&self.uuid.to_string(), true)?;
+        self.destroyed = true;
+        ledger(&format!("gone {}", self.uuid));
+        Ok(())
+    }
 }
 
 impl Drop for TestCont {
     fn drop(&mut self) {
-        match self.pool.destroy_container(&self.uuid.to_string(), true) {
-            Ok(()) => ledger(&format!("gone {}", self.uuid)),
-            Err(e) => eprintln!("cleanup of {} ({}) failed: {e}", self.label, self.uuid),
+        if self.destroyed {
+            return;
+        }
+        if let Err(e) = self.remove() {
+            eprintln!("cleanup of {} ({}) failed: {e}", self.label, self.uuid);
         }
     }
 }
@@ -400,6 +419,7 @@ fn adopt_created_container(
         pool: pool.clone(),
         label: label.to_string(),
         uuid,
+        destroyed: false,
     };
     ledger(&format!("made {uuid} {label}"));
     if !status.success() {
@@ -2569,9 +2589,10 @@ fn multi_engine_ec_objects_ec_4p1() {
     ec_objects(ObjectClass::EC_4P1G1, 5);
 }
 
-/// Update and fetch on an erasure-code object, KV and array. Key
-/// enumeration of such objects is not offered in this release: both the
-/// object and the KV listing must return `Unsupported`.
+/// Update and fetch on an erasure-code object, KV and array. The object and
+/// the KV both list their key, or both return `Unsupported` where the crate
+/// does not offer that on the DAOS release; a run that asked for these
+/// listings fails then.
 fn ec_objects(class: ObjectClass, width: u32) {
     let (_e, pool) = setup();
     require_engines(&pool, width, &format!("{class:?}"));
@@ -2584,13 +2605,26 @@ fn ec_objects(class: ObjectClass, width: u32) {
     let v = pattern(1 << 20, 1);
     o.put_single(None, b"d", b"a", &v).unwrap();
     assert!(o.get_single_vec(None, b"d", b"a").unwrap().unwrap() == v);
-    assert!(matches!(o.dkeys(), Err(Error::Unsupported { .. })));
+    let dkeys = match o.dkeys() {
+        Ok(keys) => {
+            assert_eq!(keys.map(Result::unwrap).collect::<Vec<_>>(), [b"d"]);
+            true
+        }
+        Err(e) => refused_listing("dkeys", e),
+    };
     let kv = c
         .kv(oid(&c, ObjectType::KvHashed, class), OpenMode::ReadWrite)
         .unwrap();
     kv.put(None, "k", b"v").unwrap();
     assert!(kv.get(None, "k").unwrap().unwrap() == b"v");
-    assert!(matches!(kv.keys(), Err(Error::Unsupported { .. })));
+    let kv_keys = match kv.keys() {
+        Ok(keys) => {
+            assert_eq!(keys.map(Result::unwrap).collect::<Vec<_>>(), ["k"]);
+            true
+        }
+        Err(e) => refused_listing("KV keys", e),
+    };
+    assert_eq!(dkeys, kv_keys, "{class:?}: only one of the two is listed");
     let a = c
         .array_open_with_attr(
             oid(&c, ObjectType::ArrayByte, class),
@@ -2604,6 +2638,540 @@ fn ec_objects(class: ObjectClass, width: u32) {
     let mut b = vec![0u8; v.len()];
     a.read_at(None, 0, &mut b).unwrap();
     assert!(b == v, "{class:?}");
+}
+
+// Listings of erasure-code objects. libdaos keeps memory for such a listing
+// until its end; `Stats::enumerations_leaked` counts the listings whose memory
+// the crate could not have freed. Each case stores less than 2 MiB.
+
+/// Threads that insert the keys of a fixture.
+const FILL_THREADS: usize = 8;
+
+/// True when the run asked for these listings: then a case that cannot run
+/// fails instead of being skipped.
+fn ec_listing_required() -> bool {
+    std::env::var("RUST_DAOS_REQUIRE_EC_LISTING").as_deref() == Ok("1")
+}
+
+/// `false` for a listing that the crate refused. Any other error fails the
+/// case, and so does a refusal when the run asked for these listings.
+fn refused_listing(listing: &str, e: Error) -> bool {
+    assert!(
+        matches!(e, Error::Unsupported { .. }) && !ec_listing_required(),
+        "{listing}: {e:?}"
+    );
+    println!("{listing}: {e}");
+    false
+}
+
+/// Skip the case, or fail it when the run asked for these listings. Called
+/// while no container of the case exists: a skip ends the process.
+fn skip_ec_listing(reason: &str) -> ! {
+    if ec_listing_required() {
+        panic!("RUST_DAOS_REQUIRE_EC_LISTING=1: {reason}");
+    }
+    skip(reason)
+}
+
+/// Open the container of the case. Where the crate does not list the keys
+/// of erasure-code objects on this DAOS release, check that it says so,
+/// remove the container and skip the case.
+fn open_for_ec_listing(tc: TestCont) -> (TestCont, Container) {
+    let c = tc.open();
+    let id = c
+        .generate_oid(
+            1,
+            0,
+            ObjectType::MultiHashed,
+            ObjectClass::EC_2P1G1,
+            ClassHints::default(),
+        )
+        .unwrap();
+    let o = c.object(id, OpenMode::ReadOnly).unwrap();
+    match o.dkeys() {
+        Ok(_) => {}
+        Err(Error::Unsupported { what, .. }) => {
+            println!("{what}");
+            assert!(matches!(o.akeys(b"d"), Err(Error::Unsupported { .. })));
+            drop(o);
+            c.close(T).unwrap();
+            // The output of a skipped case is not shown: a container that
+            // stays behind fails the case.
+            let (label, uuid) = (tc.label.clone(), tc.uuid);
+            if let Err(e) = tc.destroy() {
+                panic!("the container {label} ({uuid}) could not be destroyed: {e}");
+            }
+            skip_ec_listing("not offered on this line");
+        }
+        Err(e) => panic!("{e:?}"),
+    }
+    drop(o);
+    (tc, c)
+}
+
+/// The pool, and a container with `rd_fac` 1 at rank level in which
+/// erasure-code objects can be listed.
+fn ec_listing_setup() -> (Pool, TestCont, Container) {
+    let (_e, pool) = setup();
+    require_engines(&pool, 3, "EC_2P1G1");
+    let (tc, c) = open_for_ec_listing(rank_level_container(&pool));
+    (pool, tc, c)
+}
+
+/// Targets in use.
+fn targets(pool: &Pool) -> u32 {
+    let info = pool.query().unwrap();
+    info.targets - info.disabled_targets
+}
+
+fn numbered_keys(from: usize, n: usize) -> Vec<Vec<u8>> {
+    (from..from + n)
+        .map(|i| format!("key-{i:05}").into_bytes())
+        .collect()
+}
+
+/// Run `f` for every key, on [`FILL_THREADS`] threads.
+fn for_each_key(keys: &[Vec<u8>], f: impl Fn(&[u8]) + Sync) {
+    thread::scope(|s| {
+        for part in keys.chunks(keys.len().div_ceil(FILL_THREADS).max(1)) {
+            let f = &f;
+            s.spawn(move || part.iter().for_each(|k| f(k)));
+        }
+    });
+}
+
+/// An object of `class` with `keys` as its dkeys, akey `a`, one byte each.
+fn object_with_dkeys(
+    c: &Container,
+    ty: ObjectType,
+    class: ObjectClass,
+    keys: &[Vec<u8>],
+) -> daos::Object {
+    let o = c.object(oid(c, ty, class), OpenMode::ReadWrite).unwrap();
+    let t0 = Instant::now();
+    for_each_key(keys, |k| o.put_single(None, k, b"a", b"v").unwrap());
+    println!(
+        "{class:?} {ty:?} -> {:?}: {} dkeys in {:.2}s",
+        o.id().class(),
+        keys.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    o
+}
+
+/// The listing `got` returned every key of `want` and no other. Returns how
+/// many keys came more than once.
+fn check_listing(what: &str, mut got: Vec<Vec<u8>>, want: &[Vec<u8>]) -> usize {
+    let returned = got.len();
+    got.sort();
+    got.dedup();
+    let mut want = want.to_vec();
+    want.sort();
+    println!(
+        "{what}: {returned} keys returned, {} distinct of {}",
+        got.len(),
+        want.len()
+    );
+    assert!(got == want, "{what}: set of keys");
+    returned - got.len()
+}
+
+fn leaked() -> u64 {
+    daos::stats().enumerations_leaked
+}
+
+/// The time after which the drop of a listing starts no further call.
+const DROP_TIME: Duration = Duration::from_secs(2);
+
+/// Drop an unfinished listing. True when the drop ran it out. False when it
+/// was counted after 2 seconds or more: on a busy system the time of the drop
+/// can be over. A call that failed that late looks the same from here. A
+/// listing counted earlier fails the case.
+fn drop_runs_out<T>(it: T) -> bool {
+    let start = leaked();
+    let t0 = Instant::now();
+    drop(it);
+    let (took, counted) = (t0.elapsed(), leaked() - start);
+    if counted > 0 {
+        println!("counted after {:.3}s", took.as_secs_f64());
+    }
+    assert!(
+        counted == 0 || (counted == 1 && took >= DROP_TIME),
+        "{counted} listings counted after {took:?}"
+    );
+    counted == 0
+}
+
+/// Make a listing with `f`, which reads one batch, and drop it: again, up to
+/// three times, when it was counted after 2 seconds or more.
+fn one_drop_runs_out<T>(mut f: impl FnMut() -> T) {
+    assert!(
+        (0..3).any(|_| drop_runs_out(f())),
+        "three drops out of three were counted"
+    );
+}
+
+/// Read one batch of `it`, which must not be the whole listing.
+fn read_one_batch(it: &mut daos::obj::KeyIter, all: usize) {
+    let n = it.next_batch().unwrap().unwrap().count();
+    assert!(n > 0 && n < all, "{n} keys in the first batch");
+}
+
+/// A listing of the dkeys of `o` in `tx` with one batch read, which must not
+/// be the whole listing.
+fn one_batch_in<'tx>(
+    o: &daos::Object,
+    tx: &'tx daos::tx::Tx<'tx>,
+    all: usize,
+) -> daos::obj::TxKeyIter<'tx> {
+    let mut it = o.dkeys_in(tx).unwrap();
+    let n = it.next_batch().unwrap().unwrap().count();
+    assert!(n > 0 && n < all, "{n} keys in the first batch");
+    it
+}
+
+/// Every key comes back, for hashed and integer dkeys, akeys and KV keys, at
+/// three batch sizes; the key types that libdaos merges wrongly are refused.
+fn multi_engine_ec_listing_complete() {
+    let (pool, _tc, c) = ec_listing_setup();
+    let ec = ObjectClass::EC_2P1G1;
+    let start = leaked();
+    let keys = numbered_keys(0, 1000);
+    // Three ways to cut the listing into calls; `None` is the default.
+    let sizes = [Some((8, 256)), Some((97, 2048)), None];
+
+    let list = |o: &daos::Object, size: Option<(u32, usize)>| -> Vec<Vec<u8>> {
+        let mut it = o.dkeys().unwrap();
+        if let Some((n, bytes)) = size {
+            it = it.batch_size(n, bytes);
+        }
+        it.map(Result::unwrap).collect()
+    };
+    let mut classes = vec![ec];
+    if targets(&pool) >= 6 {
+        classes.push(ObjectClass::from_name("EC_2P1G2").unwrap());
+    } else {
+        println!("EC_2P1G2: left out, it needs 6 targets");
+    }
+    for class in classes {
+        let o = object_with_dkeys(&c, ObjectType::MultiHashed, class, &keys);
+        for size in sizes {
+            let what = format!("{class:?} {size:?}");
+            assert_eq!(check_listing(&what, list(&o, size), &keys), 0, "{what}");
+        }
+    }
+    let ints: Vec<Vec<u8>> = (0..1000u64).map(|i| u64_key(i * 3).to_vec()).collect();
+    let o = object_with_dkeys(&c, ObjectType::DkeyUint64, ec, &ints);
+    for size in sizes {
+        let what = format!("integer dkeys {size:?}");
+        assert_eq!(check_listing(&what, list(&o, size), &ints), 0, "{what}");
+    }
+    assert!(matches!(
+        o.akeys(&u64_key(3)),
+        Err(Error::Unsupported { .. })
+    ));
+
+    let akeys = &keys[..300];
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed, ec), OpenMode::ReadWrite)
+        .unwrap();
+    for_each_key(akeys, |k| o.put_single(None, b"d", k, b"v").unwrap());
+    for size in sizes {
+        let mut it = o.akeys(b"d").unwrap();
+        if let Some((n, bytes)) = size {
+            it = it.batch_size(n, bytes);
+        }
+        let what = format!("akeys {size:?}");
+        let got = it.map(Result::unwrap).collect();
+        assert_eq!(check_listing(&what, got, akeys), 0, "{what}");
+    }
+
+    let kv = c
+        .kv(oid(&c, ObjectType::KvHashed, ec), OpenMode::ReadWrite)
+        .unwrap();
+    for_each_key(&keys, |k| {
+        kv.put(None, std::str::from_utf8(k).unwrap(), b"v").unwrap()
+    });
+    for size in sizes {
+        let mut it = kv.keys().unwrap();
+        if let Some((n, bytes)) = size {
+            it = it.batch_size(n, bytes);
+        }
+        let what = format!("KV keys {size:?}");
+        let got = it.map(|k| k.unwrap().into_bytes()).collect();
+        assert_eq!(check_listing(&what, got, &keys), 0, "{what}");
+    }
+
+    let lexical = c
+        .kv(oid(&c, ObjectType::KvLexical, ec), OpenMode::ReadWrite)
+        .unwrap();
+    assert!(matches!(lexical.keys(), Err(Error::Unsupported { .. })));
+    let lexical = c
+        .object(oid(&c, ObjectType::DkeyLexical, ec), OpenMode::ReadWrite)
+        .unwrap();
+    assert!(matches!(lexical.dkeys(), Err(Error::Unsupported { .. })));
+
+    // Each of the five shards is asked for part of a batch only, so a key
+    // can come from two of them in different calls.
+    if pool.query().unwrap().nodes >= 5 {
+        let class = ObjectClass::EC_4P1G1;
+        let o = object_with_dkeys(&c, ObjectType::MultiHashed, class, &keys);
+        for size in sizes {
+            let what = format!("{class:?} {size:?}");
+            let repeats = check_listing(&what, list(&o, size), &keys);
+            println!("{what}: {repeats} repeats");
+        }
+    } else {
+        println!("EC_4P1G1: left out, it needs 5 engines");
+    }
+    assert_eq!(leaked(), start);
+}
+
+/// libdaos keeps memory for an unfinished dkey listing of an erasure-code
+/// object, and none for one of a replicated object: shown by a listing that
+/// is dropped when the container is closed, which cannot free it.
+fn multi_engine_ec_listing_attaches_memory() {
+    let (_pool, tc, c) = ec_listing_setup();
+    let keys = numbered_keys(0, 1000);
+    let mut c = Some(c);
+    for (class, want) in [(ObjectClass::EC_2P1G1, 1), (ObjectClass::RP_2G1, 0)] {
+        let open = c.take().unwrap_or_else(|| tc.open());
+        let o = object_with_dkeys(&open, ObjectType::MultiHashed, class, &keys);
+        let mut it = o.dkeys().unwrap();
+        read_one_batch(&mut it, keys.len());
+        let start = leaked();
+        open.close(T).unwrap();
+        drop(it);
+        println!("{class:?}: {} left", leaked() - start);
+        assert_eq!(leaked() - start, want, "{class:?}");
+    }
+    // Akeys: a full group asks one shard. Printed only.
+    let open = tc.open();
+    let class = ObjectClass::EC_2P1G1;
+    let o = open
+        .object(
+            oid(&open, ObjectType::MultiHashed, class),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    for_each_key(&keys[..300], |k| o.put_single(None, b"d", k, b"v").unwrap());
+    let mut it = o.akeys(b"d").unwrap();
+    read_one_batch(&mut it, 300);
+    let start = leaked();
+    open.close(T).unwrap();
+    drop(it);
+    println!("akeys of {class:?}: {} left", leaked() - start);
+}
+
+/// Resident memory of the process in KiB.
+fn vm_rss_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.trim().strip_suffix("kB"))
+        .and_then(|v| v.trim().parse().ok())
+        .expect("VmRSS")
+}
+
+/// Listings dropped after one batch free their memory: 300 of them would
+/// leave about 60 MiB. A few may be counted after 2 seconds or more.
+fn multi_engine_ec_listing_drop_drains() {
+    let (_pool, _tc, c) = ec_listing_setup();
+    let keys = numbered_keys(0, 1000);
+    let o = object_with_dkeys(&c, ObjectType::MultiHashed, ObjectClass::EC_2P1G1, &keys);
+    // The number of drops counted after 2 seconds or more.
+    let rounds = |n: usize| {
+        let late = |_: &usize| {
+            let mut it = o.dkeys().unwrap();
+            read_one_batch(&mut it, keys.len());
+            !drop_runs_out(it)
+        };
+        (0..n).filter(late).count()
+    };
+    // What the library allocates once is there before the first reading.
+    rounds(20);
+    let before = vm_rss_kib();
+    let t0 = Instant::now();
+    let late = rounds(300);
+    let after = vm_rss_kib();
+    println!(
+        "300 rounds in {:.2}s, {late} counted late, VmRSS {before} KiB before, {after} KiB after",
+        t0.elapsed().as_secs_f64()
+    );
+    assert!(late <= 15, "{late} of 300 drops were counted");
+    assert!(after.saturating_sub(before) < 16 << 10);
+}
+
+/// A listing with more keys than the drop lists: the drop leaves its memory
+/// and counts it, `finish` runs to the end.
+fn multi_engine_ec_listing_budget() {
+    let (_pool, _tc, c) = ec_listing_setup();
+    let keys = numbered_keys(0, 9000);
+    let o = object_with_dkeys(&c, ObjectType::MultiHashed, ObjectClass::EC_2P1G1, &keys);
+    let start = leaked();
+    let mut it = o.dkeys().unwrap();
+    read_one_batch(&mut it, keys.len());
+    let t0 = Instant::now();
+    drop(it);
+    println!("drop: {:.3}s", t0.elapsed().as_secs_f64());
+    assert_eq!(leaked() - start, 1);
+    let mut it = o.dkeys().unwrap();
+    read_one_batch(&mut it, keys.len());
+    let t0 = Instant::now();
+    it.finish().unwrap();
+    println!("finish: {:.3}s", t0.elapsed().as_secs_f64());
+    assert_eq!(leaked() - start, 1);
+    let got = o.dkeys().unwrap().map(Result::unwrap).collect();
+    check_listing("9,000 keys", got, &keys);
+    assert_eq!(leaked() - start, 1);
+}
+
+/// With two groups the memory is freed at the end of the first one, which a
+/// drop reaches although the whole listing has more calls than it makes.
+fn multi_engine_ec_listing_groups() {
+    let (_e, pool) = setup();
+    require_engines(&pool, 3, "EC_2P1G2");
+    let have = targets(&pool);
+    if have < 6 {
+        skip(&format!("EC_2P1G2 needs 6 targets, the pool has {have}"));
+    }
+    let (_tc, c) = open_for_ec_listing(rank_level_container(&pool));
+    let class = ObjectClass::from_name("EC_2P1G2").unwrap();
+    let keys = numbered_keys(0, 9000);
+    let o = object_with_dkeys(&c, ObjectType::MultiHashed, class, &keys);
+    assert_eq!(o.id().geometry().unwrap().groups, 2);
+    one_drop_runs_out(|| {
+        let mut it = o.dkeys().unwrap();
+        read_one_batch(&mut it, keys.len());
+        it
+    });
+}
+
+/// A key that fills the buffer exactly is listed, and the listing ends.
+fn multi_engine_ec_listing_exact_fit() {
+    let (_pool, _tc, c) = ec_listing_setup();
+    let start = leaked();
+    let keys = [vec![b'k'; 64], vec![b'l'; 64]];
+    for class in [ObjectClass::EC_2P1G1, ObjectClass::RP_2G1] {
+        for n in [1, 2] {
+            let o = object_with_dkeys(&c, ObjectType::MultiHashed, class, &keys[..n]);
+            let it = o.dkeys().unwrap().batch_size(4, 64);
+            let got = it.map(Result::unwrap).collect();
+            let what = format!("{class:?}, {n} keys of 64 bytes");
+            assert_eq!(check_listing(&what, got, &keys[..n]), 0);
+        }
+    }
+    assert_eq!(leaked(), start);
+}
+
+/// Listings in a transaction are run out by the drop as well, and the
+/// transaction goes on.
+fn multi_engine_ec_listing_in_transaction() {
+    let (_pool, _tc, c) = ec_listing_setup();
+    let keys = numbered_keys(0, 1000);
+    let o = object_with_dkeys(&c, ObjectType::MultiHashed, ObjectClass::EC_2P1G1, &keys);
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    one_drop_runs_out(|| one_batch_in(&o, &tx, keys.len()));
+    o.put_single(Some(&tx), b"in-tx", b"a", b"v").unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(
+        o.get_single_vec(None, b"in-tx", b"a").unwrap().as_deref(),
+        Some(&b"v"[..])
+    );
+
+    // A snapshot: the drop lists the keys of now, twice as many.
+    let snapshot = c.create_snapshot().unwrap();
+    for_each_key(&numbered_keys(1000, 1000), |k| {
+        o.put_single(None, k, b"a", b"v").unwrap()
+    });
+    let tx = c.snapshot_tx(snapshot.epoch).unwrap();
+    one_drop_runs_out(|| one_batch_in(&o, &tx, keys.len()));
+    let start = leaked();
+    let mut want = keys.clone();
+    want.push(b"in-tx".to_vec());
+    let got = o.dkeys_in(&tx).unwrap().map(Result::unwrap).collect();
+    check_listing("through the snapshot", got, &want);
+    tx.close().unwrap();
+    assert_eq!(leaked(), start);
+}
+
+/// Both directory listings of a directory of an erasure-code class: complete,
+/// run out by a drop, and counted when the mount is closed first. The
+/// directory is made by a C program, since the crate makes none.
+fn multi_engine_ec_directory_listing() {
+    const FILES: usize = 2000;
+    let (e, pool) = setup();
+    require_engines(&pool, 3, "a directory of EC_2P1G1");
+    let program = build_ec_dir().unwrap_or_else(|reason| skip_ec_listing(&reason));
+    let (tc, c) = open_for_ec_listing(TestCont::create(
+        &pool,
+        "",
+        ContainerCreate::new()
+            .layout(Layout::Posix)
+            .redundancy_factor(1)
+            .redundancy_level(RedundancyLevel::Rank),
+    ));
+    let mut command = std::process::Command::new(&program);
+    command.args([&e.pool, &tc.label, "ec"]).args(&e.sys);
+    let made = command.output().unwrap();
+    assert!(
+        made.status.success(),
+        "{}: {}",
+        made.status,
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let dfs = c.mount_dfs().unwrap();
+    let layout = dfs.layout("/ec").unwrap();
+    println!("/ec: {layout:?}");
+    assert_eq!(layout.object_class, ObjectClass::EC_2P1G1);
+    let names: Vec<Vec<u8>> = (0..FILES).map(|i| format!("f{i:04}").into()).collect();
+    for_each_key(&names, |n| {
+        let path = format!("/ec/{}", std::str::from_utf8(n).unwrap());
+        dfs.write(&path, b"").unwrap()
+    });
+    let start = leaked();
+    let got = dfs
+        .read_dir("/ec")
+        .unwrap()
+        .map(|e| e.unwrap().name_bytes().to_vec())
+        .collect();
+    assert_eq!(check_listing("read_dir", got, &names), 0);
+    let got = dfs
+        .read_dir_plus("/ec")
+        .unwrap()
+        .map(|e| {
+            let (entry, md) = e.unwrap();
+            assert!(md.is_file() && md.len() == 0);
+            entry.name_bytes().to_vec()
+        })
+        .collect();
+    assert_eq!(check_listing("read_dir_plus", got, &names), 0);
+    assert_eq!(leaked(), start);
+    // One batch, then a drop.
+    one_drop_runs_out(|| {
+        let mut listing = dfs.read_dir("/ec").unwrap();
+        listing.next().unwrap().unwrap();
+        listing
+    });
+    one_drop_runs_out(|| {
+        let mut listing = dfs.read_dir_plus("/ec").unwrap();
+        listing.next().unwrap().unwrap();
+        listing
+    });
+    // One batch, then the end of the mount.
+    let mut names_only = dfs.read_dir("/ec").unwrap();
+    names_only.next().unwrap().unwrap();
+    let mut with_metadata = dfs.read_dir_plus("/ec").unwrap();
+    with_metadata.next().unwrap().unwrap();
+    let start = leaked();
+    dfs.close(T).unwrap();
+    drop(names_only);
+    assert_eq!(leaked() - start, 1);
+    drop(with_metadata);
+    assert_eq!(leaked() - start, 2);
+    c.close(T).unwrap();
 }
 
 /// `rd_fac` 1 at rank level (2 engines).
@@ -3836,6 +4404,38 @@ fn main() {
         case(
             "multi_engine_ec_objects_ec_4p1",
             multi_engine_ec_objects_ec_4p1,
+        ),
+        case(
+            "multi_engine_ec_listing_complete",
+            multi_engine_ec_listing_complete,
+        ),
+        case(
+            "multi_engine_ec_listing_attaches_memory",
+            multi_engine_ec_listing_attaches_memory,
+        ),
+        case(
+            "multi_engine_ec_listing_drop_drains",
+            multi_engine_ec_listing_drop_drains,
+        ),
+        case(
+            "multi_engine_ec_listing_budget",
+            multi_engine_ec_listing_budget,
+        ),
+        case(
+            "multi_engine_ec_listing_groups",
+            multi_engine_ec_listing_groups,
+        ),
+        case(
+            "multi_engine_ec_listing_exact_fit",
+            multi_engine_ec_listing_exact_fit,
+        ),
+        case(
+            "multi_engine_ec_listing_in_transaction",
+            multi_engine_ec_listing_in_transaction,
+        ),
+        case(
+            "multi_engine_ec_directory_listing",
+            multi_engine_ec_directory_listing,
         ),
         case(
             "multi_engine_container_redundancy_rank",

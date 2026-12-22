@@ -454,14 +454,44 @@ not counted as a pass.
 |---|---|
 | `multi_engine_rp2_objects` | 2 engines (`RP_2G1`, `RP_2GX`) |
 | `multi_engine_rp3_objects` | 3 engines (`RP_3G1`, `RP_3GX`) |
-| `multi_engine_ec_objects_ec_2p1` | 3 engines (`EC_2P1G1`); key enumeration of the object and of a KV returns `Unsupported` |
+| `multi_engine_ec_objects_ec_2p1` | 3 engines (`EC_2P1G1`); the object and a KV list their key, or return `Unsupported` where the crate does not offer that on the DAOS release |
 | `multi_engine_ec_objects_ec_4p1` | 5 engines (`EC_4P1G1`); as above |
+| `multi_engine_ec_listing_complete` | 3 engines; the group class `EC_2P1G2` in it 6 targets, `EC_4P1G1` 5 engines, each left out with a printed line otherwise |
+| `multi_engine_ec_listing_attaches_memory` | 3 engines |
+| `multi_engine_ec_listing_drop_drains` | 3 engines |
+| `multi_engine_ec_listing_budget` | 3 engines |
+| `multi_engine_ec_listing_groups` | 3 engines and 6 targets in use (`EC_2P1G2`) |
+| `multi_engine_ec_listing_exact_fit` | 3 engines |
+| `multi_engine_ec_listing_in_transaction` | 3 engines |
+| `multi_engine_ec_directory_listing` | 3 engines, a C compiler and the DAOS headers |
 | `multi_engine_directory_ec_defaults` | 3 engines (`EC_2P1G1` as the default of a directory on DAOS 2.8; refused on 2.6) |
 | `multi_engine_container_redundancy_rank` | 2 engines, `rd_fac` 1 at rank level |
 | `multi_engine_container_redundancy_node` | `rd_fac` 2 at node level: 3 engines on 3 nodes; runs only with `RUST_DAOS_TEST_NODES=3` (or more) |
 | `multi_engine_eq_object_classes` (feature `eq`) | Array, KV and single-value round trips through a queue on `S2` and `S6` (2 and 6 targets, in a container with the default redundancy factor), `RP_2G1`, `RP_2GX` (2 engines), `RP_3G1`, `EC_2P1G1`, `EC_2P1GX` (3 engines) and `EC_4P1G1` (5 engines), each skipped with its reason when the pool is too narrow; each of the two containers is made only when one of its classes can run; the case is skipped when no class can run and prints the classes that ran. For each EC class, array writes of one cell minus 1, one cell and one stripe plus 1 (cells of 64 KiB) |
 
-The seven cases before `multi_engine_eq_object_classes` were run, and passed, on a DAOS 2.6.4 and a DAOS 2.8.1 system of
+The `multi_engine_ec_listing_*` cases and `multi_engine_ec_directory_listing`
+list erasure-code objects and look at `Stats::enumerations_leaked`: every key
+comes back at several batch sizes, lexical keys and akeys under integer dkeys
+are refused, a listing dropped after one batch leaves nothing (also with two
+groups, and in a transaction), one with 9,000 keys is counted when dropped
+and freed by `finish`, and one that outlives its container or mount is
+counted. A drop starts no call after 2 seconds, so on a busy system one can
+be counted that would have ended a little later. The cases accept a counted
+drop only when it took 2 seconds or longer, for at most 15 of 300 drops, and
+elsewhere try up to three times; they cannot tell a call that failed that late
+from the time limit. The directory case builds `tests/real/ec_dir.c` with the C compiler
+(`CC`, default `cc`) against the installed client to make a directory of
+class `EC_2P1G1`, which the crate does not do. Each case stores less than
+2 MiB. Where the crate does not offer these listings on the DAOS release, a
+case checks for `Unsupported` and is skipped with `not offered on this line`;
+`RUST_DAOS_REQUIRE_EC_LISTING=1` makes that a failure, as it does a C program
+that cannot be built. The two `multi_engine_ec_objects_*` cases fail with the
+variable too when a listing is refused; without it their object and KV must
+both be listed or both be refused. This version of the crate offers them on no release
+yet. The single-engine CI system skips them all.
+
+The seven cases that are neither among these nor
+`multi_engine_eq_object_classes` were run, and passed, on a DAOS 2.6.4 and a DAOS 2.8.1 system of
 five engines with one target each, in three fault domains (two, two and one
 engine), with a pool that spans all five and `RUST_DAOS_TEST_NODES=3`. The
 30 cases of `real_daos` and the 20 other cases of `real_daos_obj` passed on
@@ -509,7 +539,3 @@ the end. The probe counters and the open counts in between are printed.
 The `enumeration` case inserts 2,000 keys per class on 8 threads sharing one
 object and times each listing pass; `RUST_DAOS_ENUM_KEYS=20000` gives the
 long variant.
-
-Kept as a note for the release that adds key enumeration of erasure-code
-objects: an exact-fit `DER_KEY2BIG` on an erasure-code object (the mocks
-cover the rule itself).

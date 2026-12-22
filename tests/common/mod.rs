@@ -819,6 +819,32 @@ pub fn build_probe() -> Option<PathBuf> {
     }
 }
 
+/// Build the program of `tests/real/ec_dir.c` against the installed DAOS
+/// client. `Err` is the reason when it cannot be built.
+pub fn build_ec_dir() -> Result<PathBuf, String> {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("daos-c-real");
+    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let out = root.join("ec_dir");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/real/ec_dir.c");
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let built = Command::new(&cc)
+        .args(["-O1", "-Wall", "-o"])
+        .arg(&out)
+        .arg(&src)
+        .args(["-ldfs", "-ldaos"])
+        .output()
+        .map_err(|e| format!("no C compiler ({cc}): {e}"))?;
+    if built.status.success() {
+        return Ok(out);
+    }
+    let text = String::from_utf8_lossy(&built.stderr);
+    let first = text.lines().find(|l| l.contains("error"));
+    Err(format!(
+        "tests/real/ec_dir.c cannot be built: {}",
+        first.unwrap_or("no message").trim()
+    ))
+}
+
 /// Path of `libdfs_mock.so` of a variant, or skip the case.
 pub fn mock_lib(v: MockVariant) -> PathBuf {
     match std::env::var_os("RUST_DAOS_MOCK_DIR") {
