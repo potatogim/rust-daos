@@ -2868,6 +2868,159 @@ fn listing_memory_of_the_c_mock() {
     assert_eq!(ctl.attached_listings(), 0);
 }
 
+/// An erasure-code object with `n` dkeys, on the library of `init_mock`.
+fn ec_object(c: &Container, n: usize) -> daos::Object {
+    let oid = c
+        .oid_allocator()
+        .next(
+            ObjectType::MultiHashed,
+            ObjectClass::EC_2P1G1,
+            ClassHints::default(),
+        )
+        .unwrap();
+    let o = c.object(oid, OpenMode::ReadWrite).unwrap();
+    for i in 0..n {
+        o.put_single(None, format!("key-{i:05}").as_bytes(), b"a", b"v")
+            .unwrap();
+    }
+    o
+}
+
+/// A drop runs an unfinished listing out through the loaded library; what 64
+/// calls do not reach the end of is counted, and `finish` has no limit.
+fn ec_listing_drains_through_the_loaded_library() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let c = Container::open("pool", "c").unwrap();
+    let o = ec_object(&c, 1000);
+    let calls = || ctl.calls("daos_obj_list_dkey");
+    let left = || (ctl.attached_listings(), daos::stats().enumerations_leaked);
+    assert_eq!(o.dkeys().unwrap().map(Result::unwrap).count(), 1000);
+    assert_eq!((calls(), left()), (8, (0, 0)));
+    let started = |batch: u32| {
+        let mut it = o.dkeys().unwrap().batch_size(batch, 64 << 10);
+        let n = it.next_batch().unwrap().unwrap().count();
+        assert_eq!(n, batch as usize);
+        it
+    };
+    let it = started(128);
+    assert_eq!((calls(), left()), (9, (1, 0)));
+    drop(it);
+    assert_eq!((calls(), left()), (16, (0, 0)));
+    // Batches of ten: 100 calls in all.
+    started(10).finish().unwrap();
+    assert_eq!((calls(), left()), (116, (0, 0)));
+    // The memory that the drop leaves is lost, so this is the last one.
+    drop(started(10));
+    assert_eq!((calls(), left()), (116 + 65, (1, 1)));
+}
+
+/// Both listings of an erasure-code directory, dropped after one batch and
+/// run out by `finish`, through the loaded library.
+fn ec_directory_listing_drains_through_the_loaded_library() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    dfs.create_dir("/ec").unwrap();
+    for i in 0..1100 {
+        dfs.write(&format!("/ec/f{i:04}"), b"").unwrap();
+    }
+    ctl.set_dir_class("/ec", ObjectClass::EC_2P1G1.id());
+    let calls = || (ctl.calls("dfs_iterate"), ctl.calls("dfs_readdirplus"));
+    let left = || {
+        (
+            ctl.attached_dir_listings(),
+            daos::stats().enumerations_leaked,
+        )
+    };
+    assert_eq!(
+        dfs.read_dir("/ec").unwrap().map(Result::unwrap).count(),
+        1100
+    );
+    let plus = dfs.read_dir_plus("/ec").unwrap();
+    assert_eq!(plus.map(Result::unwrap).count(), 1100);
+    assert_eq!((calls(), left()), ((2, 9), (0, 0)));
+    for (n, finish) in [(0, false), (1, true)] {
+        let mut names = dfs.read_dir("/ec").unwrap();
+        names.next().unwrap().unwrap();
+        let mut entries = dfs.read_dir_plus("/ec").unwrap();
+        entries.next().unwrap().unwrap();
+        assert_eq!((calls(), left()), ((3 + 10 * n, 10 + n), (2, 0)));
+        if finish {
+            names.finish().unwrap();
+            entries.finish().unwrap();
+        } else {
+            drop(names);
+            drop(entries);
+        }
+        // One call for the names, eight for the entries, without metadata.
+        assert_eq!((calls(), left()), ((12 + 10 * n, 10 + n), (0, 0)));
+    }
+    dfs.close(T).unwrap();
+}
+
+/// Which library lines list the keys of erasure-code objects: each line is
+/// one library, so one process each.
+fn ec_listing_offered_by_line() {
+    // Skips the case when there is no C mock.
+    let _ = mock_lib(MockVariant::Full);
+    for (variant, offered) in [("full", "1"), ("snap", "1"), ("noreinit", "0")] {
+        assert!(
+            run_helper(
+                "ec_listing_line",
+                &[
+                    ("RUST_DAOS_HELPER_VARIANT", variant),
+                    ("RUST_DAOS_HELPER_OFFERED", offered),
+                ],
+            ),
+            "{variant}"
+        );
+    }
+}
+
+fn helper_ec_listing_line() {
+    let variant = match std::env::var("RUST_DAOS_HELPER_VARIANT").unwrap().as_str() {
+        "full" => MockVariant::Full,
+        "snap" => MockVariant::ConnectSnap,
+        "noreinit" => MockVariant::NoReinit,
+        other => panic!("{other}"),
+    };
+    let offered = std::env::var("RUST_DAOS_HELPER_OFFERED").unwrap() == "1";
+    init_mock(variant);
+    let ctl = MockCtl::open(variant);
+    let c = Container::open("pool", "c").unwrap();
+    let o = ec_object(&c, 3);
+    let oid = c
+        .oid_allocator()
+        .next(
+            ObjectType::KvHashed,
+            ObjectClass::EC_2P1G1,
+            ClassHints::default(),
+        )
+        .unwrap();
+    let kv = c.kv(oid, OpenMode::ReadWrite).unwrap();
+    kv.put(None, "k", b"v").unwrap();
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    dfs.write("/ec/f", b"").unwrap();
+    ctl.set_dir_class("/ec", ObjectClass::EC_2P1G1.id());
+    /// The number of entries, or `None` for a refusal.
+    fn count<T, I: Iterator<Item = Result<T, Error>>>(r: Result<I, Error>) -> Option<usize> {
+        match r {
+            Ok(it) => Some(it.map(|k| assert!(k.is_ok())).count()),
+            Err(Error::Unsupported { .. }) => None,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    let when = |n: usize| offered.then_some(n);
+    assert_eq!(count(o.dkeys()), when(3));
+    assert_eq!(count(o.akeys(b"key-00000")), when(1));
+    assert_eq!(count(kv.keys()), when(1));
+    assert_eq!(count(dfs.read_dir_plus("/ec")), when(1));
+    // Names alone are listed on every line.
+    assert_eq!(count(dfs.read_dir("/ec")), Some(1));
+    dfs.close(T).unwrap();
+}
+
 /// Restart loop driven by DER_TX_RESTART from the mock's commit.
 fn libdaos_tx_restart_loop() {
     init_mock(MockVariant::Full);
@@ -4182,6 +4335,16 @@ fn main() {
         case("libdaos_lazy_missing_group", libdaos_lazy_missing_group),
         case("libdaos_key2big_rules", libdaos_key2big_rules),
         case("listing_memory_of_the_c_mock", listing_memory_of_the_c_mock),
+        case(
+            "ec_listing_drains_through_the_loaded_library",
+            ec_listing_drains_through_the_loaded_library,
+        ),
+        case(
+            "ec_directory_listing_drains_through_the_loaded_library",
+            ec_directory_listing_drains_through_the_loaded_library,
+        ),
+        case("ec_listing_offered_by_line", ec_listing_offered_by_line),
+        case("helper_ec_listing_line", helper_ec_listing_line),
         case("libdaos_tx_restart_loop", libdaos_tx_restart_loop),
         case("libdaos_tx_state_rules", libdaos_tx_state_rules),
         case("libdaos_last_close_no_reinit", libdaos_last_close_no_reinit),

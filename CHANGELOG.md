@@ -194,6 +194,11 @@ minor-version change and are listed here.
 - `Stats::queues_open`, `Stats::queues_leaked` and
   `Stats::queue_destroys_pending`, and `Remaining::queues`; they read 0
   without feature `eq`. In-memory backend: `MemDfs::open_queues`.
+- Key listings of erasure-code objects: `Object::dkeys`, `akeys` and
+  `Kv::keys` and their transaction forms, and `Dfs::read_dir_plus` of a
+  directory of an erasure-code class, on DAOS 2.8 and on 2.6.4 and 2.6.5
+  (run on 2.8.1 and 2.6.4). libdaos can return a key of such an object more
+  than once. Older libraries return `Error::Unsupported` as before.
 - `finish()` of `KeyIter`, `TxKeyIter`, `KvKeys` and `TxKvKeys`, and
   `Stats::enumerations_leaked`. libdaos keeps memory for a listing of an
   erasure-code object until the listing reaches its end, or the end of one
@@ -201,7 +206,6 @@ minor-version change and are listed here.
   none is left. A drop before the end does the same for at most 64 calls,
   starting none after 2 seconds, and counts the listing when memory is left.
   Both make their calls outside a transaction, also for a listing in one.
-  The listings themselves are still `Unsupported`.
 - `finish()` of `ReadDir` and `ReadDirPlus`, which does the same for a
   listing of a directory whose object class is an erasure-code class.
 
@@ -395,8 +399,14 @@ minor-version change and are listed here.
   stay, and the crate cannot tell a corrected library from the others.
   `Array::set_size` refuses `k * chunk_size + 1` cells (and 1) for the same
   reason.
-- `read_dir_plus` returns `Unsupported` for a directory whose own object
-  class is an erasure-code class.
+- On objects of an erasure-code class lexical keys, and akeys where only one
+  of dkeys and akeys are integers, cannot be listed (`Unsupported`): libdaos
+  would return many lexical keys, and integer akeys under other dkeys, more
+  than once, and can end the process on other akeys under integer dkeys.
+- Memory that libdaos keeps for an unfinished listing of an erasure-code
+  object is freed only by continuing the listing. What a drop does not reach
+  in 64 calls or 2 seconds, or after the container or mount was closed, stays
+  allocated until the process exits.
 - The MR cache state describes the request this process saw before its own
   `daos_init`. When another component initialised libdaos first, or the
   servers supply `CRT_MRC_ENABLE`, the value applied by the library can
@@ -404,8 +414,7 @@ minor-version change and are listed here.
 
 ### Tests
 - `real_daos_obj` gains eight `multi_engine_*` cases for listings of
-  erasure-code objects and directories. They are skipped on every DAOS
-  release for as long as the crate refuses such listings.
+  erasure-code objects and directories, run on DAOS 2.8.1 and 2.6.4.
 - The JavaScript actions of the workflows run on Node 24, and all actions
   are pinned by commit.
 - `manual_evicted_pool_handles` takes the size arguments of its pool from

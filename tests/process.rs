@@ -173,6 +173,46 @@ fn fork_refuses_libdaos_handles() {
     assert_eq!(code, 0);
 }
 
+/// A listing of an erasure-code object for which the library keeps memory: a
+/// child that drops it, or calls `finish`, makes no list call and counts
+/// nothing, and the parent runs its own out.
+fn fork_child_drops_an_attached_listing_without_a_call() {
+    use daos::cont::ContainerOptions;
+    use daos::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
+    let mem = Arc::new(MemDfs::new());
+    let c = daos::Container::open_mock(mem.clone(), &ContainerOptions::new("p", "c")).unwrap();
+    let oid = c
+        .oid_allocator()
+        .next(
+            ObjectType::MultiHashed,
+            ObjectClass::EC_2P1G1,
+            ClassHints::default(),
+        )
+        .unwrap();
+    let o = c.object(oid, OpenMode::ReadWrite).unwrap();
+    for i in 0..1000 {
+        o.put_single(None, format!("k{i:04}").as_bytes(), b"a", b"v")
+            .unwrap();
+    }
+    let calls = || mem.calls("daos_obj_list_dkey");
+    let leaked = || mem.stats().enumerations_leaked;
+    let mut it = Some(o.dkeys().unwrap());
+    let first = it.as_mut().unwrap().next_batch().unwrap().unwrap().count();
+    assert_eq!((first, calls(), leaked()), (128, 1, 0));
+    let code = fork_and_wait(|| {
+        drop(it.take());
+        i32::from((calls(), leaked()) != (1, 0))
+    });
+    assert_eq!(code, 0);
+    let code = fork_and_wait(|| {
+        let ok = is_forked(it.take().unwrap().finish());
+        i32::from(!ok || (calls(), leaked()) != (1, 0))
+    });
+    assert_eq!(code, 0);
+    drop(it);
+    assert_eq!((calls(), leaked()), (8, 0));
+}
+
 /// A child forked while parent threads hold the registry lock (a connect in
 /// progress) and the allocator's range lock (inside `daos_cont_alloc_oids`)
 /// gets `Forked` from `destroy_container` and `OidAllocator::next` at once.
@@ -471,6 +511,10 @@ fn main() {
             fork_child_with_parent_thread_inside_a_call,
         ),
         case("fork_before_connect_is_fine", fork_before_connect_is_fine),
+        case(
+            "fork_child_drops_an_attached_listing_without_a_call",
+            fork_child_drops_an_attached_listing_without_a_call,
+        ),
         case(
             "fork_after_mock_use_reaches_the_loader",
             fork_after_mock_use_reaches_the_loader,

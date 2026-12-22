@@ -36,14 +36,14 @@
 //! limited number of calls, and `finish` does so without a limit
 //! ([`KeyIter`]). A key of such an object can be returned more than once.
 //!
-//! These listings are offered per DAOS release, after they were run on it;
-//! elsewhere they are [`Error::Unsupported`]. This version offers them on no
-//! release yet. Some key types are refused on every release, because libdaos
-//! would return many keys twice or end the process: lexical keys
-//! (`DkeyLexical`, `MultiLexical` and `KvLexical` for dkeys, `AkeyLexical`
-//! and `MultiLexical` for akeys), and akeys when only one of the two levels
-//! has integer keys (`DkeyUint64`, `AkeyUint64`, `KvUint64` and the array
-//! types).
+//! These listings are offered on DAOS 2.8 and on 2.6.4 and 2.6.5, and were
+//! run on 2.8.1 and 2.6.4. On an older library they are
+//! [`Error::Unsupported`]. Some key types are refused everywhere. libdaos
+//! would return many keys more than once for lexical keys (`DkeyLexical`,
+//! `MultiLexical` and `KvLexical` for dkeys, `AkeyLexical` and
+//! `MultiLexical` for akeys) and for integer akeys under other dkeys
+//! (`AkeyUint64`), and it can end the process on other akeys under integer
+//! dkeys (`DkeyUint64`, `KvUint64` and the array types).
 //!
 //! ```no_run
 //! # fn main() -> daos::Result<()> {
@@ -165,8 +165,9 @@ pub enum KeyLevel {
     /// [`Error::Unsupported`]: an object spread over several groups with
     /// more shards can be asked through a path of the library that reports
     /// a key 0 that does not exist. Such an object
-    /// can be listed with [`Object::dkeys`] when it is not of an
-    /// erasure-code class; else the caller keeps the highest key itself.
+    /// can be listed with [`Object::dkeys`] (one of an erasure-code class
+    /// with a library of DAOS 2.6.4 or newer), or the caller keeps the
+    /// highest key itself.
     ///
     /// On an object of one group whose id shows three or more shards, or
     /// does not show their number (`RP_XSF`), the dkey is found only
@@ -423,9 +424,9 @@ impl Object {
         Ok(Recx::new(start, len as u64 / record_size))
     }
 
-    /// The dkeys (see [`KeyIter`]). [`Error::Unsupported`] for objects of an
-    /// erasure-code class where the crate does not offer it (see the
-    /// [module docs](crate::obj)).
+    /// The dkeys (see [`KeyIter`]). For objects of an erasure-code class
+    /// [`Error::Unsupported`] with a library older than DAOS 2.6.4, and for
+    /// lexical dkeys (see the [module docs](crate::obj#enumeration)).
     ///
     /// On an object of an erasure-code class libdaos can return a key more
     /// than once. If the keys do not change meanwhile and the listing
@@ -437,7 +438,9 @@ impl Object {
         })
     }
 
-    /// The akeys of `dkey`; otherwise as [`Object::dkeys`].
+    /// The akeys of `dkey`; otherwise as [`Object::dkeys`]. For objects of
+    /// an erasure-code class [`Error::Unsupported`] for lexical akeys and
+    /// when only one of dkeys and akeys are integers.
     pub fn akeys(&self, dkey: &[u8]) -> Result<KeyIter> {
         let k = Key::new(dkey, self.key_types().0)?.to_owned_key();
         Ok(KeyIter {
@@ -455,7 +458,7 @@ impl Object {
     }
 
     /// The akeys of `dkey` as seen by a transaction; otherwise as
-    /// [`Object::dkeys`].
+    /// [`Object::akeys`].
     pub fn akeys_in<'tx>(&self, tx: &'tx Tx<'tx>, dkey: &[u8]) -> Result<TxKeyIter<'tx>> {
         tx.handle_for(&self.inner.cont, false)?;
         let k = Key::new(dkey, self.key_types().0)?.to_owned_key();

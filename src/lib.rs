@@ -9,8 +9,9 @@
 //! Unix machine and reports a clear error when the libraries are absent. One
 //! binary works with the DAOS 2.6 and 2.8 client libraries: tested against
 //! DAOS 2.8.1 and 2.6.4 systems; the 2.6.0 client library loads (I/O not run
-//! before 2.6.4). Two-way replicated classes are tested on two engines;
-//! three-way replicated and erasure-code classes are offered and untested.
+//! before 2.6.4). Two- and three-way replicated classes and the erasure-code
+//! classes `EC_2P1G1`, `EC_2P1G2` and `EC_4P1G1` are tested on five engines;
+//! other erasure-code classes are offered and untested.
 //!
 //! # Quick start
 //!

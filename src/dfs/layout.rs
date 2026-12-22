@@ -287,9 +287,11 @@ impl Dfs {
     /// It does not set the default for files created in the directory; that
     /// is [`set_dir_defaults`](Dfs::set_dir_defaults).
     ///
-    /// [`Error::Unsupported`] for an erasure-code class (a listing of such
-    /// a directory keeps memory in libdaos until it reaches its end), and
-    /// with a libdfs older than DAOS 2.6.4.
+    /// [`Error::Unsupported`] for an erasure-code class, and with a libdfs
+    /// older than DAOS 2.6.4. A directory of an erasure-code class that
+    /// another program made can be used and listed; a listing of it keeps
+    /// memory in libdaos until it reaches its end (see
+    /// [`ReadDir`](crate::ReadDir)).
     pub fn create_dir_with(&self, path: &str, class: ObjectClass) -> Result<()> {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;

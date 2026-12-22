@@ -2911,15 +2911,26 @@ fn multi_engine_ec_listing_complete() {
         .unwrap();
     assert!(matches!(lexical.dkeys(), Err(Error::Unsupported { .. })));
 
-    // Each of the five shards is asked for part of a batch only, so a key
-    // can come from two of them in different calls.
+    // Of a large batch each of the five shards is asked for a part only, so a
+    // key can come from two of them in different calls.
     if pool.query().unwrap().nodes >= 5 {
         let class = ObjectClass::EC_4P1G1;
         let o = object_with_dkeys(&c, ObjectType::MultiHashed, class, &keys);
-        for size in sizes {
+        // A buffer of one byte as well: the crate asks for one key then,
+        // because libdaos cannot divide such a buffer between the shards.
+        for size in sizes.into_iter().chain([Some((128, 1))]) {
             let what = format!("{class:?} {size:?}");
             let repeats = check_listing(&what, list(&o, size), &keys);
             println!("{what}: {repeats} repeats");
+        }
+        // Keys that fit the limit of the buffer, but not the part of a shard
+        // in the first request (192), or in any (128).
+        let long: Vec<Vec<u8>> = (0..5).map(|i| vec![b'a' + i; 100]).collect();
+        let o = object_with_dkeys(&c, ObjectType::MultiHashed, class, &long);
+        for limit in [192, 128] {
+            let it = o.dkeys().unwrap().batch_size(128, 128);
+            let got = it.max_key_buffer(limit).map(Result::unwrap).collect();
+            check_listing(&format!("{class:?} limit {limit}"), got, &long);
         }
     } else {
         println!("EC_4P1G1: left out, it needs 5 engines");

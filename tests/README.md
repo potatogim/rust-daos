@@ -471,8 +471,8 @@ not counted as a pass.
 
 The `multi_engine_ec_listing_*` cases and `multi_engine_ec_directory_listing`
 list erasure-code objects and look at `Stats::enumerations_leaked`: every key
-comes back at several batch sizes, lexical keys and akeys under integer dkeys
-are refused, a listing dropped after one batch leaves nothing (also with two
+comes back at several batch sizes, lexical keys and akeys that are not
+integers under integer dkeys are refused, a listing dropped after one batch leaves nothing (also with two
 groups, and in a transaction), one with 9,000 keys is counted when dropped
 and freed by `finish`, and one that outlives its container or mount is
 counted. A drop starts no call after 2 seconds, so on a busy system one can
@@ -487,8 +487,7 @@ case checks for `Unsupported` and is skipped with `not offered on this line`;
 `RUST_DAOS_REQUIRE_EC_LISTING=1` makes that a failure, as it does a C program
 that cannot be built. The two `multi_engine_ec_objects_*` cases fail with the
 variable too when a listing is refused; without it their object and KV must
-both be listed or both be refused. This version of the crate offers them on no release
-yet. The single-engine CI system skips them all.
+both be listed or both be refused. The single-engine CI system skips them all.
 
 The seven cases that are neither among these nor
 `multi_engine_eq_object_classes` were run, and passed, on a DAOS 2.6.4 and a DAOS 2.8.1 system of
@@ -499,6 +498,10 @@ the same systems. The 2.8.1 system kept its metadata on a file bdev
 (MD-on-SSD), the 2.6.4 system in memory only. The pool had the property
 `rd_fac:0`: the cases that name a class without redundancy need containers
 whose default redundancy factor is 0.
+
+The ten `multi_engine_ec_*` cases were run, and passed, on systems of the same
+shape with two targets per engine, which `EC_2P1G2` needs, with
+`RUST_DAOS_REQUIRE_EC_LISTING=1`.
 
 ## Manual cases
 

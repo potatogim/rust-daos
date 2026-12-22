@@ -317,9 +317,9 @@ impl Kv {
 
     /// The keys (`daos_kv_list`); order unspecified.
     ///
-    /// [`Error::Unsupported`] for objects of an erasure-code class where
-    /// the crate does not offer it (see the [module docs](crate::obj)), and
-    /// always for `KvLexical` objects of such a class.
+    /// For objects of an erasure-code class [`Error::Unsupported`] with a
+    /// library older than DAOS 2.6.4, and for `KvLexical` objects (see the
+    /// [`obj`](crate::obj#enumeration) module).
     ///
     /// On an object of an erasure-code class libdaos can return a key more
     /// than once. If the keys do not change meanwhile and the listing

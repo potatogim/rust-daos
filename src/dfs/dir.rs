@@ -529,6 +529,7 @@ mod tests {
     use crate::mock::MemDfs;
     use crate::obj::ObjectClass;
     use crate::sys::api::Raw;
+    use crate::sys::Line;
     use crate::{Dfs, Error};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -582,6 +583,25 @@ mod tests {
     /// Calls of `dfs_iterate` and of `dfs_readdirplus`.
     fn calls(mem: &MemDfs) -> (u64, u64) {
         (mem.calls("dfs_iterate"), mem.calls("dfs_readdirplus"))
+    }
+
+    #[test]
+    fn read_dir_plus_lists_an_erasure_code_directory() {
+        let (mem, dfs) = ec_dir(numbered(300));
+        for line in [Line::V28, Line::V26] {
+            mem.set_line(line);
+            let listed: Vec<String> = dfs
+                .read_dir_plus("/ec")
+                .unwrap()
+                .map(|e| {
+                    let (entry, md) = e.unwrap();
+                    assert!(md.is_file());
+                    entry.file_name().to_str().unwrap().to_string()
+                })
+                .collect();
+            assert_eq!(listed, numbered(300).collect::<Vec<_>>());
+        }
+        assert_eq!((calls(&mem), left(&mem)), ((0, 6), (0, 0)));
     }
 
     #[test]
@@ -872,6 +892,7 @@ mod tests {
         // A directory of an erasure-code class.
         make_ec_dir(&mem, &dfs);
         dfs.write("/ec/f", b"x").unwrap();
+        mem.set_line(Line::Other);
         match dfs.read_dir_plus("/ec") {
             Err(Error::Unsupported { .. }) => {}
             other => panic!("{other:?}"),

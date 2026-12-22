@@ -1325,7 +1325,7 @@ fn enumeration_batches_growth_and_limits() {
     assert!(r
         .iter()
         .any(|k| matches!(k, Err(Error::BufferTooSmall { .. }))));
-    // Erasure-code classes are not enumerable, before any call.
+    // Erasure-code classes are listed as well.
     let ec = c
         .generate_oid(
             1,
@@ -1337,10 +1337,10 @@ fn enumeration_batches_growth_and_limits() {
         .unwrap();
     assert!(ec.is_erasure_coded());
     let eo = c.object(ec, OpenMode::ReadWrite).unwrap();
-    let lists = mem.calls("daos_obj_list_dkey");
-    assert!(matches!(eo.dkeys(), Err(Error::Unsupported { .. })));
-    assert!(matches!(eo.akeys(b"d"), Err(Error::Unsupported { .. })));
-    assert_eq!(mem.calls("daos_obj_list_dkey"), lists);
+    assert_eq!(eo.dkeys().unwrap().count(), 0);
+    eo.put_single(None, b"d", b"a", b"v").unwrap();
+    assert_eq!(eo.dkeys().unwrap().next().unwrap().unwrap(), b"d");
+    assert_eq!(eo.akeys(b"d").unwrap().next().unwrap().unwrap(), b"a");
     let ekv = c
         .generate_oid(
             2,
@@ -1350,12 +1350,120 @@ fn enumeration_batches_growth_and_limits() {
             ClassHints::default(),
         )
         .unwrap();
-    assert!(matches!(
-        c.kv(ekv, OpenMode::ReadWrite).unwrap().keys(),
-        Err(Error::Unsupported { .. })
-    ));
-    // Update and fetch on EC objects are offered.
-    eo.put_single(None, b"d", b"a", b"v").unwrap();
+    let ekv = c.kv(ekv, OpenMode::ReadWrite).unwrap();
+    ekv.put(None, "k", b"v").unwrap();
+    assert_eq!(ekv.keys().unwrap().next().unwrap().unwrap(), "k");
+}
+
+/// Dkeys, akeys and KV keys of erasure-code objects at several batch sizes;
+/// the key types that the library would not merge are refused before a call.
+#[test]
+fn ec_keys_are_listed_complete() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let new = |ty| {
+        c.oid_allocator()
+            .next(ty, ObjectClass::EC_2P1G1, ClassHints::default())
+            .unwrap()
+    };
+    let object = |ty| c.object(new(ty), OpenMode::ReadWrite).unwrap();
+    let want: Vec<Vec<u8>> = (0..500)
+        .map(|i| format!("key-{i:05}").into_bytes())
+        .collect();
+    let o = object(ObjectType::MultiHashed);
+    let kv = c
+        .kv(new(ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    for k in &want {
+        o.put_single(None, k, b"a", b"v").unwrap();
+        o.put_single(None, &want[0], k, b"v").unwrap();
+        kv.put(None, std::str::from_utf8(k).unwrap(), b"v").unwrap();
+    }
+    let mut akeys = vec![b"a".to_vec()];
+    akeys.extend(want.iter().cloned());
+    let tx = c.tx(TxMode::ReadOnly).unwrap();
+    for size in [Some((8, 256)), Some((97, 2048)), None] {
+        let (keys, bytes) = size.unwrap_or((
+            daos::obj::DEFAULT_BATCH_KEYS,
+            daos::obj::DEFAULT_BATCH_BYTES,
+        ));
+        for got in [
+            o.dkeys().unwrap().batch_size(keys, bytes).collect(),
+            o.dkeys_in(&tx).unwrap().batch_size(keys, bytes).collect(),
+            kv.keys()
+                .unwrap()
+                .batch_size(keys, bytes)
+                .map(|k| k.map(String::into_bytes))
+                .collect(),
+            kv.keys_in(&tx)
+                .unwrap()
+                .batch_size(keys, bytes)
+                .map(|k| k.map(String::into_bytes))
+                .collect::<Result<Vec<_>, _>>(),
+        ] {
+            assert_eq!(got.unwrap(), want, "{size:?}");
+        }
+        let it = o.akeys(&want[0]).unwrap().batch_size(keys, bytes);
+        assert_eq!(it.collect::<Result<Vec<_>, _>>().unwrap(), akeys);
+        let it = o.akeys_in(&tx, &want[0]).unwrap().batch_size(keys, bytes);
+        assert_eq!(it.collect::<Result<Vec<_>, _>>().unwrap(), akeys);
+    }
+    tx.close().unwrap();
+    // Dropped early and run out, through the public API.
+    let mut it = o.dkeys().unwrap().batch_size(8, 256);
+    it.next().unwrap().unwrap();
+    drop(it);
+    let mut it = kv.keys().unwrap().batch_size(8, 256);
+    it.next().unwrap().unwrap();
+    it.finish().unwrap();
+    assert_eq!(mem.stats().enumerations_leaked, 0);
+
+    let calls =
+        || ["daos_obj_list_dkey", "daos_obj_list_akey", "daos_kv_list"].map(|op| mem.calls(op));
+    let before = calls();
+    let refused = |r: Result<daos::obj::KeyIter, Error>| {
+        assert!(matches!(r, Err(Error::Unsupported { .. })), "{r:?}")
+    };
+    refused(object(ObjectType::DkeyLexical).dkeys());
+    refused(object(ObjectType::MultiLexical).dkeys());
+    refused(object(ObjectType::DkeyUint64).akeys(&u64_key(1)));
+    refused(object(ObjectType::AkeyUint64).akeys(b"d"));
+    let lexical = c
+        .kv(new(ObjectType::KvLexical), OpenMode::ReadWrite)
+        .unwrap();
+    assert!(matches!(lexical.keys(), Err(Error::Unsupported { .. })));
+    assert_eq!(calls(), before);
+}
+
+/// A buffer of a few bytes grows. Objects of five shards are asked for no
+/// more keys than it has bytes: libdaos would divide it for many keys, and a
+/// shard would get none.
+#[test]
+fn ec_keys_are_listed_from_a_tiny_buffer() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let new = |ty| {
+        c.oid_allocator()
+            .next(ty, ObjectClass::EC_4P1G1, ClassHints::default())
+            .unwrap()
+    };
+    let o = c
+        .object(new(ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let kv = c
+        .kv(new(ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    for i in 0..100 {
+        let k = format!("key-{i:05}");
+        o.put_single(None, k.as_bytes(), b"a", b"v").unwrap();
+        kv.put(None, &k, b"v").unwrap();
+    }
+    for bytes in 0..20 {
+        let it = o.dkeys().unwrap().batch_size(128, bytes);
+        assert_eq!(it.map(Result::unwrap).count(), 100, "{bytes}");
+        let it = kv.keys().unwrap().batch_size(128, bytes);
+        assert_eq!(it.map(Result::unwrap).count(), 100, "{bytes}");
+    }
 }
 
 #[test]

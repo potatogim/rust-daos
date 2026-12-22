@@ -1462,9 +1462,14 @@ static long            list_group_keys;
 static int             list_fail_first;
 static long            list_in_tx;
 
+/* The attachments are in a list, so that the memory of a listing that a test
+ * leaves unfinished on purpose is still reachable for a leak checker; the
+ * tests look at the counts above. */
 struct attachment {
-	int dir;
+	int                dir;
+	struct attachment *prev, *next;
 };
+static struct attachment *list_first;
 
 /* True for the redundancy values of the erasure-code classes. */
 int
@@ -1493,6 +1498,11 @@ mock_list_begin(void *a, int attaches, int dir)
 	memcpy(&pos, anchor->da_buf, sizeof(pos));
 	pthread_mutex_lock(&list_lock);
 	list_attached[dir]++;
+	m->prev = NULL;
+	m->next = list_first;
+	if (list_first)
+		list_first->prev = m;
+	list_first = m;
 	if (pos == 0) {
 		rc              = list_fail_first;
 		list_fail_first = 0;
@@ -1545,6 +1555,12 @@ mock_list_page(void *a, const size_t *lens, size_t total, size_t max, size_t cap
 	if (m && (end >= total || end == group_end)) {
 		pthread_mutex_lock(&list_lock);
 		list_attached[m->dir]--;
+		if (m->prev)
+			m->prev->next = m->next;
+		else
+			list_first = m->next;
+		if (m->next)
+			m->next->prev = m->prev;
 		pthread_mutex_unlock(&list_lock);
 		free(m);
 		anchor->da_sub_anchors = 0;

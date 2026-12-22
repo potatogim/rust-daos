@@ -26,7 +26,7 @@ Supported DAOS client libraries:
 
 | Line | DFS | Pool, container, object, KV, array, transaction |
 |---|---|---|
-| 2.8.x | Tested: full integration suite against a DAOS 2.8.1 system. | Tested on DAOS 2.8.1 (five engines in three fault domains) with non-redundant, replicated (`RP_2*`, `RP_3*`) and erasure-code (`EC_2P1G1`, `EC_4P1G1`) classes, with redundancy factor 1 at rank level and 2 at node level. |
+| 2.8.x | Tested: full integration suite against a DAOS 2.8.1 system. | Tested on DAOS 2.8.1 (five engines in three fault domains) with non-redundant, replicated (`RP_2*`, `RP_3*`) and erasure-code (`EC_2P1G1`, `EC_2P1G2`, `EC_4P1G1`) classes, with redundancy factor 1 at rank level and 2 at node level. |
 | 2.6.4 | Tested: full integration suite against a DAOS 2.6.4 system (2.6.4 client and server). | Tested on DAOS 2.6.4 (five engines in three fault domains) with the same classes and redundancy factors. |
 | 2.6.0 to 2.6.3 | Loading verified with the 2.6.0 client (all symbols resolve, `daos_init` reached; no `daos_reinit` before 2.6.4); layout verified by the ABI probe against the 2.6.0 headers; I/O not run. | Declarations and prototypes verified by the ABI probe and the header check against the 2.6.0 headers; not run. |
 
@@ -40,14 +40,14 @@ told apart.
 | Consistency modes, `rename`, `rename_dir`, `file_type`, `read_dir_plus`, `layout`, `attributes`, `write_with` | Run against DAOS 2.8.1 (three and five engines). | Run against DAOS 2.6.4 (five engines). | Offered; not run. |
 | `create_dir_with`, `set_dir_defaults`, `ContainerCreate::hints` | Run against DAOS 2.8.1; an erasure-code class is accepted as the default of a directory. | Run against DAOS 2.6.4; an erasure-code default is refused. | Refused with `Unsupported`. |
 | `File::set_len`, `File::punch` | Run against DAOS 2.8.1. Sizes one byte past the start of a chunk are refused on every line. | Run against DAOS 2.6.4, with the same refusal. | Refused with `Unsupported`. |
+| Key listings of erasure-code objects (`Object::dkeys`, `akeys`, `Kv::keys`) and `read_dir_plus` of erasure-code directories | Run against DAOS 2.8.1 (five engines) with `EC_2P1G1`, `EC_2P1G2` and `EC_4P1G1`. | Run against DAOS 2.6.4 (five engines) with the same classes; not run on 2.6.5. | Refused with `Unsupported`. |
 
-Replication (`RP_2*`, `RP_3*`), the erasure-code classes `EC_2P1G1` and
-`EC_4P1G1`, and redundancy at rank and at node level were run on DAOS 2.6.4
-and 2.8.1 systems with five engines in three fault domains. The cases that
-need several engines are in the suite and run only with `--ignored` (see
-`tests/README.md`); the CI system has one engine and does not run them.
-Other erasure-code classes, and a rebuild after the loss of an engine, are
-untested.
+Replication (`RP_2*`, `RP_3*`), the erasure-code classes `EC_2P1G1`, `EC_2P1G2`
+and `EC_4P1G1`, and redundancy at rank and at node level were run on DAOS 2.6.4
+and 2.8.1 systems with five engines in three fault domains. The cases that need
+several engines are in the suite and run only with `--ignored` (see
+`tests/README.md`); the CI system has one engine and does not run them. Other
+erasure-code classes, and a rebuild after the loss of an engine, are untested.
 
 Differences seen between the 2.6.4 and 2.8.1 runs, none of which needed a
 change in the crate: `LibraryInfo::has_connect_snap` is false on 2.6;
@@ -234,7 +234,7 @@ with three engines, 300 entries took 68 ms this way and 108 ms with one
 `metadata` call each. When libdfs fails inside a batch, it has already moved
 past it, so the iterator returns the error once and ends; list again to
 retry. A directory whose own object class is an erasure-code class is
-refused with `Unsupported` (see "Known limitations").
+refused with `Unsupported` on a library older than DAOS 2.6.4.
 
 ### Paths and symbolic links
 
@@ -631,22 +631,21 @@ Things to know:
   | given | given | smallest | replicated or without redundancy |
 
   "Replicated or without redundancy" means a class the crate knows from the
-  object id; an id it cannot classify is refused where the table names
-  these objects. The largest or smallest dkey is not found on an object
-  that is spread over several groups and has more than two shards (`SX`,
-  `RP_2G2`, ...; `S2` has two and is asked) or of an erasure-code class:
-  such an object can be asked through a path of the library that reports a
-  key 0 that does not exist. List the dkeys instead (`dkeys()`; not offered
-  for erasure-code classes), or keep the highest key yourself. On an object
-  of one group whose id shows three or more shards or no number of shards
-  (`RP_3G1`, `RP_XSF`), the dkey is found only without a transaction or in a
-  snapshot transaction. An akey is not found under a given dkey, nor
-  together with the extent. A given akey without the extent does not narrow
-  the search for the dkey. On an erasure-code object only the end of the
-  largest extent (`index + count`) is exact. `None` means that nothing was
-  found; the key 0 is a key. A query that looks for nothing (dkey given, no
-  akey looked for, no extent) is passed on and fails with the `DER_INVAL`
-  of the library.
+  object id; an id it cannot classify is refused where the table names these
+  objects. The largest or smallest dkey is not found on an object that is
+  spread over several groups and has more than two shards (`SX`, `RP_2G2`,
+  ...; `S2` has two and is asked) or of an erasure-code class: such an object
+  can be asked through a path of the library that reports a key 0 that does
+  not exist. List the dkeys instead (`dkeys()`; for erasure-code classes from
+  DAOS 2.6.4), or keep the highest key yourself. On an object of one group
+  whose id shows three or more shards or no number of shards (`RP_3G1`,
+  `RP_XSF`), the dkey is found only without a transaction or in a snapshot
+  transaction. An akey is not found under a given dkey, nor together with the
+  extent. A given akey without the extent does not narrow the search for the
+  dkey. On an erasure-code object only the end of the largest extent (`index
+  + count`) is exact. `None` means that nothing was found; the key 0 is a
+  key. A query that looks for nothing (dkey given, no akey looked for, no
+  extent) is passed on and fails with the `DER_INVAL` of the library.
 
   The refused search for both keys with the extent has no replacement by
   two calls. Where the dkey and akey may be found together (the third row),
@@ -660,8 +659,11 @@ Things to know:
 - `ObjectClass::from_name` and `name` use the library loaded by `init`;
   `Container::class_from_name` and `class_name` use the container's own
   library or in-memory backend.
-- Key enumeration of objects of an erasure-code class returns
-  `Error::Unsupported` in this version (see "Known limitations").
+- Key iterators of an erasure-code object can return a key more than once.
+  A drop before the end makes up to 64 more list calls, and `finish` as many
+  as it takes, so that libdaos frees the memory it keeps for the listing;
+  `stats().enumerations_leaked` counts the listings whose memory was left.
+  Some key types are refused on such objects (see "Known limitations").
 - Object ids come from `Container::oid_allocator()` (`daos_cont_alloc_oids`
   plus `daos_obj_generate_oid`). Objects created through `Container` in a
   POSIX container are invisible to DFS, and a DFS consistency check may report
@@ -1140,23 +1142,26 @@ have their own registry.
   `Error::Forked`. `Dfs::connect_with`, `Pool::connect_with`,
   `Container::open_with` and `Dfs::connect_mock_with` with options made
   before the clone do not have this step.
-- Key enumeration of objects of an erasure-code class (`Object::dkeys`,
-  `akeys`, `Kv::keys`) returns `Error::Unsupported`. libdaos attaches memory
-  to the enumeration anchor on such objects and frees it only when the
-  enumeration reaches its end; there is no public call to free it when an
-  iterator is dropped early. Update, fetch, punch, `query_key`, KV get and put
-  and all array calls on such objects are offered.
-- On a directory whose object class is an erasure-code class libdaos keeps
-  memory for a `Dfs::read_dir` that is dropped before its end. The drop
-  continues the listing for at most 64 calls, starting none after 2 seconds,
-  to have that memory freed; `ReadDir::finish` does so without a limit. A
-  listing whose memory is left, also because the mount was closed first, is
-  counted in `stats().enumerations_leaked`. Directories get replicated
-  classes by default, so this needs an erasure-code class chosen for
-  directories on purpose. `Dfs::read_dir_plus` refuses such a directory with
-  `Error::Unsupported`.
-- Three-way replication, erasure-code classes and redundancy at node level
-  are untested (see the table above).
+- On objects of an erasure-code class some key types cannot be listed and
+  return `Error::Unsupported`. Of lexical dkeys (`DkeyLexical`,
+  `MultiLexical`, and `Kv::keys` of a `KvLexical` object) libdaos would
+  return many more than once. When a group has lost a shard it would do the
+  same with lexical akeys (`AkeyLexical`, `MultiLexical`) and with integer
+  akeys under other dkeys (`AkeyUint64`), and it can end the process on
+  other akeys under integer dkeys (`DkeyUint64`, `KvUint64` and the array
+  types).
+- libdaos keeps memory for a listing of an erasure-code object or directory
+  until its end, or the end of one group of the object, and no public call
+  frees it. A drop before that continues the listing for at most 64 calls,
+  starting none after 2 seconds; the call it is in is not interrupted. The
+  `finish` method of the iterators does so without a limit. Memory that is
+  left, also because the container or mount was closed first, stays
+  allocated until the process exits, and the listing is counted in
+  `stats().enumerations_leaked`.
+- Listings of erasure-code objects were not run while a shard of the object
+  was lost or being rebuilt.
+- Erasure-code classes other than `EC_2P1G1`, `EC_2P1G2` and `EC_4P1G1`,
+  and a rebuild after the loss of an engine, are untested.
 - Not offered: event queues and asynchronous calls, container attributes,
   ACLs, pool properties, renaming containers (`set_label`), named snapshots,
   extent maps (`daos_iom_t`), handle sharing between processes, management
@@ -1305,7 +1310,7 @@ pool creation and other management calls; handle sharing between
 processes; non-Linux platforms at run time; the items under "Known
 limitations".
 
-Roadmap: vectored I/O and directory handles; extent maps and key enumeration of erasure-code objects; container
+Roadmap: vectored I/O and directory handles; extent maps; container
 and pool attributes; symlinks and xattrs; unified namespace paths; an
 event-queue layer for asynchronous calls; fork support that reconnects in the
 child; several systems per process.

@@ -2065,10 +2065,9 @@ impl Dfs {
     /// `ENOENT` with `op` `"dfs_lookup_rel"`.
     ///
     /// [`Error::Unsupported`] for a directory whose own object class is an
-    /// erasure-code class, except on the DAOS releases where the crate
-    /// offers key listings of such objects (see the
-    /// [`obj`](crate::obj#enumeration) module). [`Error::MissingSymbol`]
-    /// when the loaded libdfs has no `dfs_readdirplus` or `dfs_obj2id`.
+    /// erasure-code class, with a library older than DAOS 2.6.4.
+    /// [`Error::MissingSymbol`] when the loaded libdfs has no
+    /// `dfs_readdirplus` or `dfs_obj2id`.
     ///
     /// On a directory of an erasure-code class libdaos can return a name
     /// more than once. If the names do not change meanwhile and the listing

@@ -520,7 +520,7 @@ impl Line {
 
     /// The lines on which the keys of an erasure-code object can be listed:
     /// the lines whose real-DAOS cases were run.
-    const EC_LISTING_ON: &'static [Line] = &[];
+    const EC_LISTING_ON: &'static [Line] = &[Line::V26, Line::V28];
 
     /// True when [`Line::EC_LISTING_ON`] has this line.
     pub(crate) fn offers_ec_listing(self) -> bool {
