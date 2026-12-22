@@ -1146,12 +1146,15 @@ have their own registry.
   enumeration reaches its end; there is no public call to free it when an
   iterator is dropped early. Update, fetch, punch, `query_key`, KV get and put
   and all array calls on such objects are offered.
-- The same applies to `Dfs::read_dir` on a directory whose object class is an
-  erasure-code class: dropping the `ReadDir` before its end leaves that memory
-  allocated inside libdfs. Directories get replicated classes by default, so
-  this needs an erasure-code class chosen for directories on purpose. Iterate
-  such directories to the end. `Dfs::read_dir_plus` refuses such a directory
-  with `Error::Unsupported`, because a failed batch ends its listing early.
+- On a directory whose object class is an erasure-code class libdaos keeps
+  memory for a `Dfs::read_dir` that is dropped before its end. The drop
+  continues the listing for at most 64 calls, starting none after 2 seconds,
+  to have that memory freed; `ReadDir::finish` does so without a limit. A
+  listing whose memory is left, also because the mount was closed first, is
+  counted in `stats().enumerations_leaked`. Directories get replicated
+  classes by default, so this needs an erasure-code class chosen for
+  directories on purpose. `Dfs::read_dir_plus` refuses such a directory with
+  `Error::Unsupported`.
 - Three-way replication, erasure-code classes and redundancy at node level
   are untested (see the table above).
 - Not offered: event queues and asynchronous calls, container attributes,

@@ -202,6 +202,8 @@ minor-version change and are listed here.
   starting none after 2 seconds, and counts the listing when memory is left.
   Both make their calls outside a transaction, also for a listing in one.
   The listings themselves are still `Unsupported`.
+- `finish()` of `ReadDir` and `ReadDirPlus`, which does the same for a
+  listing of a directory whose object class is an erasure-code class.
 
 ### Changed
 - The crate may start one helper thread ("daos-helper") per backend, at the
@@ -255,6 +257,11 @@ minor-version change and are listed here.
   rejects, such as `0` followed by a space, now produces it. The warning texts
   are unchanged.
 
+- Dropping a `ReadDir` early on a directory of an erasure-code class
+  continues the listing for at most 64 calls of `dfs_iterate`, starting none
+  after 2 seconds, so that libdaos frees the memory it keeps for it. That
+  memory stayed allocated before. A listing it could not free is counted in
+  `Stats::enumerations_leaked`.
 - `Object::query_key`, `max_dkey_u64` and `max_recx` pass a query to the
   library only where its answer can be relied on, and are
   `Error::Unsupported` otherwise, without a call. The largest or smallest

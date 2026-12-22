@@ -12,8 +12,11 @@ use std::sync::Arc;
 
 use super::metadata::{FileType, Metadata};
 use super::{DirHandle, MountRef};
+use crate::drain::{self, Budget, Listing};
 use crate::error::{Error, Result};
+use crate::fork::Stamp;
 use crate::path;
+use crate::stats::Gauges;
 use crate::sys::{self, daos_anchor_t, dfs_obj_t, dfs_t, DFS_MAX_NAME};
 
 /// Names requested per `dfs_iterate` call.
@@ -25,6 +28,106 @@ const MAX_EMPTY_BATCHES: u32 = 64;
 /// Entries requested per `dfs_readdirplus` call: each costs libdfs one
 /// lookup of the entry, and one size query for a file.
 const PLUS_BATCH: u32 = 128;
+/// Bytes per `dfs_iterate` call that runs such a listing out. One more than
+/// the longest name for each entry: names that end exactly at the end of the
+/// buffer make libdfs list once more into what is left, which fails.
+const PLUS_DRAIN_BYTES: usize = PLUS_BATCH as usize * (DFS_MAX_NAME + 1);
+
+/// The position of a directory listing: the anchor and what it belongs to.
+struct Position {
+    mount: Arc<MountRef>,
+    dir: Arc<DirHandle>,
+    path: Arc<str>,
+    anchor: Box<daos_anchor_t>,
+    /// The anchor reached the end of the listing.
+    ended: bool,
+    /// Names and bytes of a `dfs_iterate` call without a callback.
+    drain: (u32, usize),
+}
+
+impl Position {
+    fn new(
+        mount: Arc<MountRef>,
+        dir: Arc<DirHandle>,
+        path: String,
+        drain: (u32, usize),
+    ) -> Position {
+        Position {
+            mount,
+            dir,
+            path: path.into(),
+            anchor: Box::new(daos_anchor_t::new()),
+            ended: false,
+            drain,
+        }
+    }
+}
+
+impl Listing for Position {
+    fn stamp(&self) -> Stamp {
+        self.mount.stamp
+    }
+
+    fn gauges(&self) -> &Gauges {
+        self.mount.gauges()
+    }
+
+    fn holds_memory(&self) -> bool {
+        !self.ended && self.anchor.da_sub_anchors != 0
+    }
+
+    fn forget_memory(&mut self) {
+        self.anchor.da_sub_anchors = 0;
+    }
+
+    /// With `dfs_iterate` for every kind of listing: names only, so nothing
+    /// is looked up for an entry. One call can make several list calls
+    /// inside; the memory it frees is seen when it returns.
+    fn run_out(&mut self, budget: &mut Budget) -> Result<()> {
+        let mut empty = 0;
+        while self.holds_memory() && budget.take() {
+            let op = self.mount.enter()?;
+            if budget.expired() {
+                return Ok(());
+            }
+            let (mut nr, bytes) = self.drain;
+            // SAFETY: live dfs_t and directory handle under the gate; the
+            // anchor is owned by this listing; without a callback libdfs
+            // passes the names to nobody.
+            let rc = unsafe {
+                op.backend().dfs_iterate(
+                    op.dfs(),
+                    self.dir.obj.0,
+                    &mut *self.anchor,
+                    &mut nr,
+                    bytes,
+                    None,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return Err(Error::dfs("dfs_iterate", rc, &*self.path));
+            }
+            drop(op);
+            self.ended = self.anchor.is_eof();
+            if nr > 0 {
+                empty = 0;
+                continue;
+            }
+            empty += 1;
+            if empty >= MAX_EMPTY_BATCHES && self.holds_memory() {
+                return Err(Error::dfs("dfs_iterate", libc::EIO, &*self.path));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Position {
+    fn drop(&mut self) {
+        drain::on_drop(self);
+    }
+}
 
 /// One entry of a directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,20 +202,21 @@ unsafe extern "C" fn filler(
 /// In a fork child `next` returns [`Error::Forked`](crate::Error::Forked)
 /// once, also when names were buffered, and then `None`. An iterator that
 /// had already ended with an error before the fork returns `None`. These
-/// calls free nothing; dropping the iterator releases its memory as usual.
+/// calls free nothing; dropping the iterator releases its own memory as
+/// usual.
 ///
-/// Known limitation: on a directory whose object class is an erasure-code
-/// class, libdaos attaches memory to the listing anchor and frees it only
-/// when the listing reaches its end. Dropping the iterator earlier leaves
-/// that memory allocated. Directories get replicated classes by default;
-/// iterate directories of an erasure-code class to the end.
+/// Dropping the iterator before its end while libdaos keeps memory for it,
+/// as it does for a directory of an erasure-code class, continues the
+/// listing for at most 64 calls, starting no call after 2 seconds; a call
+/// that has started is not interrupted, so the drop is bounded in calls, not
+/// in time. Memory still attached after that, or when the mount is closed,
+/// stays allocated until the process exits and is counted in
+/// [`Stats::enumerations_leaked`](crate::Stats::enumerations_leaked). In a
+/// fork child the drop makes no call. Use `finish` to run the cleanup to
+/// completion.
 pub struct ReadDir {
-    mount: Arc<MountRef>,
-    dir: Arc<DirHandle>,
-    path: Arc<str>,
-    anchor: Box<daos_anchor_t>,
+    at: Position,
     pending: VecDeque<OsString>,
-    done: bool,
     /// An error was returned; `next` returns `None` from now on.
     failed: bool,
 }
@@ -120,8 +224,8 @@ pub struct ReadDir {
 impl fmt::Debug for ReadDir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadDir")
-            .field("path", &self.path)
-            .field("done", &self.done)
+            .field("path", &self.at.path)
+            .field("done", &(self.at.ended || self.failed))
             .finish()
     }
 }
@@ -129,12 +233,8 @@ impl fmt::Debug for ReadDir {
 impl ReadDir {
     pub(crate) fn new(mount: Arc<MountRef>, dir: Arc<DirHandle>, path: String) -> ReadDir {
         ReadDir {
-            mount,
-            dir,
-            path: path.into(),
-            anchor: Box::new(daos_anchor_t::new()),
+            at: Position::new(mount, dir, path, (BATCH_NAMES, BATCH_BYTES)),
             pending: VecDeque::new(),
-            done: false,
             failed: false,
         }
     }
@@ -148,22 +248,36 @@ impl ReadDir {
     /// [`Error::InvalidArgument`]. An entry removed since it was listed
     /// gives `ENOENT`.
     pub fn file_type_of(&self, entry: &DirEntry) -> Result<FileType> {
-        if !Arc::ptr_eq(&self.path, &entry.parent) {
+        if !Arc::ptr_eq(&self.at.path, &entry.parent) {
             return Err(Error::InvalidArgument(
                 "the entry does not belong to this listing",
             ));
         }
-        self.mount.stamp.check()?;
+        self.at.mount.stamp.check()?;
         let name = std::ffi::CString::new(entry.name.as_bytes())
             .map_err(|_| Error::InvalidArgument("the entry name contains a NUL byte"))?;
-        let op = self.mount.enter()?;
-        super::entry_type(&op, self.dir.obj.0, &name, &entry.path())
+        let op = self.at.mount.enter()?;
+        super::entry_type(&op, self.at.dir.obj.0, &name, &entry.path())
+    }
+
+    /// Stop this listing and let libdaos free what it keeps for it.
+    ///
+    /// A listing of a directory of an erasure-code class can make libdaos
+    /// keep memory attached to the listing position until the listing
+    /// reaches its end, or the end of one group of a directory object with
+    /// several groups. This call continues the listing without returning
+    /// names until no such memory is left, with no limit on the number of
+    /// calls. When none is attached it returns at once. If an error leaves
+    /// memory attached, the listing is counted in
+    /// [`Stats::enumerations_leaked`](crate::Stats::enumerations_leaked).
+    pub fn finish(mut self) -> Result<()> {
+        drain::finish(&mut self.at)
     }
 
     /// Fetch batches until at least one name arrives or the end is reached.
     fn fetch(&mut self) -> Result<()> {
-        self.mount.stamp.check()?;
-        let op = self.mount.enter()?;
+        self.at.mount.stamp.check()?;
+        let op = self.at.mount.enter()?;
         let mut empty = 0;
         loop {
             let mut batch = Batch {
@@ -177,8 +291,8 @@ impl ReadDir {
             let rc = unsafe {
                 op.backend().dfs_iterate(
                     op.dfs(),
-                    self.dir.obj.0,
-                    &mut *self.anchor,
+                    self.at.dir.obj.0,
+                    &mut *self.at.anchor,
                     &mut nr,
                     BATCH_BYTES,
                     Some(filler),
@@ -186,15 +300,15 @@ impl ReadDir {
                 )
             };
             if batch.panicked {
-                return Err(Error::dfs("dfs_iterate", libc::EIO, &*self.path));
+                return Err(Error::dfs("dfs_iterate", libc::EIO, &*self.at.path));
             }
             if rc != 0 {
-                return Err(Error::dfs("dfs_iterate", rc, &*self.path));
+                return Err(Error::dfs("dfs_iterate", rc, &*self.at.path));
             }
             let got = batch.names.len();
             self.pending.extend(batch.names);
-            if self.anchor.is_eof() {
-                self.done = true;
+            if self.at.anchor.is_eof() {
+                self.at.ended = true;
                 return Ok(());
             }
             if got > 0 {
@@ -202,7 +316,7 @@ impl ReadDir {
             }
             empty += 1;
             if empty >= MAX_EMPTY_BATCHES {
-                return Err(Error::dfs("dfs_iterate", libc::EIO, &*self.path));
+                return Err(Error::dfs("dfs_iterate", libc::EIO, &*self.at.path));
             }
         }
     }
@@ -215,7 +329,7 @@ impl Iterator for ReadDir {
         if self.failed {
             return None;
         }
-        if let Err(e) = self.mount.stamp.check() {
+        if let Err(e) = self.at.mount.stamp.check() {
             // Leave the buffered names alone: freeing them could wait for an
             // allocator lock that a thread of the parent held at the fork.
             self.failed = true;
@@ -224,16 +338,15 @@ impl Iterator for ReadDir {
         loop {
             if let Some(name) = self.pending.pop_front() {
                 return Some(Ok(DirEntry {
-                    parent: self.path.clone(),
+                    parent: self.at.path.clone(),
                     name,
                 }));
             }
-            if self.done {
+            if self.at.ended {
                 return None;
             }
             if let Err(e) = self.fetch() {
                 self.failed = true;
-                self.done = true;
                 self.pending.clear();
                 return Some(Err(e));
             }
@@ -265,13 +378,19 @@ impl DirEntry {
 /// [`ReadDir`]: entries already read may still be returned after a close
 /// before [`Error::Closed`](crate::Error::Closed); in a fork child `next`
 /// returns [`Error::Forked`](crate::Error::Forked) once and then `None`.
+///
+/// Dropping the iterator before its end while libdaos keeps memory for it,
+/// as it does for a directory of an erasure-code class, continues the
+/// listing for at most 64 calls, starting no call after 2 seconds; a call
+/// that has started is not interrupted, so the drop is bounded in calls, not
+/// in time. Memory still attached after that, or when the mount is closed,
+/// stays allocated until the process exits and is counted in
+/// [`Stats::enumerations_leaked`](crate::Stats::enumerations_leaked). In a
+/// fork child the drop makes no call. Use `finish` to run the cleanup to
+/// completion.
 pub struct ReadDirPlus {
-    mount: Arc<MountRef>,
-    dir: Arc<DirHandle>,
-    path: Arc<str>,
-    anchor: Box<daos_anchor_t>,
+    at: Position,
     pending: VecDeque<(OsString, Metadata)>,
-    done: bool,
     /// An error was returned; `next` returns `None` from now on.
     failed: bool,
 }
@@ -279,8 +398,8 @@ pub struct ReadDirPlus {
 impl fmt::Debug for ReadDirPlus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadDirPlus")
-            .field("path", &self.path)
-            .field("done", &self.done)
+            .field("path", &self.at.path)
+            .field("done", &(self.at.ended || self.failed))
             .finish()
     }
 }
@@ -288,22 +407,32 @@ impl fmt::Debug for ReadDirPlus {
 impl ReadDirPlus {
     pub(crate) fn new(mount: Arc<MountRef>, dir: Arc<DirHandle>, path: String) -> ReadDirPlus {
         ReadDirPlus {
-            mount,
-            dir,
-            path: path.into(),
-            anchor: Box::new(daos_anchor_t::new()),
+            at: Position::new(mount, dir, path, (PLUS_BATCH, PLUS_DRAIN_BYTES)),
             pending: VecDeque::new(),
-            done: false,
             failed: false,
         }
+    }
+
+    /// Stop this listing and let libdaos free what it keeps for it.
+    ///
+    /// A listing of a directory of an erasure-code class can make libdaos
+    /// keep memory attached to the listing position until the listing
+    /// reaches its end, or the end of one group of a directory object with
+    /// several groups. This call continues the listing without returning
+    /// names until no such memory is left, with no limit on the number of
+    /// calls. When none is attached it returns at once. If an error leaves
+    /// memory attached, the listing is counted in
+    /// [`Stats::enumerations_leaked`](crate::Stats::enumerations_leaked).
+    pub fn finish(mut self) -> Result<()> {
+        drain::finish(&mut self.at)
     }
 
     /// Fetch batches until at least one entry arrives or the end is
     /// reached.
     fn fetch(&mut self) -> Result<()> {
-        self.mount.stamp.check()?;
-        let op = self.mount.enter()?;
-        let failed = |errno| Error::dfs("dfs_readdirplus", errno, &*self.path);
+        self.at.mount.stamp.check()?;
+        let op = self.at.mount.enter()?;
+        let failed = |errno| Error::dfs("dfs_readdirplus", errno, &*self.at.path);
         let mut empty = 0;
         loop {
             // Zeroed for every call: after an error libdfs has written
@@ -318,8 +447,8 @@ impl ReadDirPlus {
                 crate::sys::api::opt::dfs_readdirplus(
                     op.backend(),
                     op.dfs(),
-                    self.dir.obj.0,
-                    &mut *self.anchor,
+                    self.at.dir.obj.0,
+                    &mut *self.at.anchor,
                     &mut nr,
                     dirs.as_mut_ptr(),
                     stats.as_mut_ptr(),
@@ -343,8 +472,8 @@ impl ReadDirPlus {
                 self.pending
                     .push_back((OsString::from_vec(name), Metadata::from_stat(st)));
             }
-            if self.anchor.is_eof() {
-                self.done = true;
+            if self.at.anchor.is_eof() {
+                self.at.ended = true;
                 return Ok(());
             }
             if got > 0 {
@@ -365,7 +494,7 @@ impl Iterator for ReadDirPlus {
         if self.failed {
             return None;
         }
-        if let Err(e) = self.mount.stamp.check() {
+        if let Err(e) = self.at.mount.stamp.check() {
             // Leave the buffered entries alone: freeing them could wait for
             // an allocator lock that a thread of the parent held at the
             // fork.
@@ -375,17 +504,16 @@ impl Iterator for ReadDirPlus {
         loop {
             if let Some((name, metadata)) = self.pending.pop_front() {
                 let entry = DirEntry {
-                    parent: self.path.clone(),
+                    parent: self.at.path.clone(),
                     name,
                 };
                 return Some(Ok((entry, metadata)));
             }
-            if self.done {
+            if self.at.ended {
                 return None;
             }
             if let Err(e) = self.fetch() {
                 self.failed = true;
-                self.done = true;
                 self.pending.clear();
                 return Some(Err(e));
             }
@@ -395,13 +523,244 @@ impl Iterator for ReadDirPlus {
 
 #[cfg(all(test, feature = "mock"))]
 mod tests {
+    use super::ReadDirPlus;
     use crate::fork::testing::{fork_child, wait_child};
+    use crate::gate::testing;
     use crate::mock::MemDfs;
     use crate::obj::ObjectClass;
     use crate::sys::api::Raw;
     use crate::{Dfs, Error};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    /// Entries of the larger directories below. Miri needs too long for
+    /// more than a little over one batch of names.
+    const ENTRIES: usize = if cfg!(miri) { 1100 } else { 3000 };
+
+    /// A directory `/ec` of an erasure-code class, made through the backend,
+    /// with one file per name.
+    fn ec_dir(names: impl Iterator<Item = String>) -> (Arc<MemDfs>, Dfs) {
+        let mem = Arc::new(MemDfs::new());
+        let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+        make_ec_dir(&mem, &dfs);
+        mem.add_files("ec", names);
+        (mem, dfs)
+    }
+
+    fn make_ec_dir(mem: &MemDfs, dfs: &Dfs) {
+        let raw = dfs.mount.cookie() as *mut crate::sys::dfs_t;
+        // SAFETY: a live mount of this backend; NUL-terminated name; NULL
+        // names the root directory.
+        let rc = unsafe {
+            mem.dfs_mkdir(
+                raw,
+                std::ptr::null_mut(),
+                c"ec".as_ptr(),
+                0o755,
+                ObjectClass::EC_2P1G1.id(),
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+
+    fn numbered(n: usize) -> impl Iterator<Item = String> {
+        (0..n).map(|i| format!("f{i:04}"))
+    }
+
+    /// A listing of `/ec` with metadata, below the check of the class.
+    fn plus(dfs: &Dfs) -> ReadDirPlus {
+        let op = dfs.mount.enter().unwrap();
+        let (dir, _) = dfs.mount.dir_handle_checked(&op, "/ec", true).unwrap();
+        ReadDirPlus::new(dfs.mount.clone(), dir, "/ec".to_string())
+    }
+
+    /// Tokens left and leaks counted.
+    fn left(mem: &MemDfs) -> (usize, u64) {
+        (mem.attached_listings(), mem.stats().enumerations_leaked)
+    }
+
+    /// Calls of `dfs_iterate` and of `dfs_readdirplus`.
+    fn calls(mem: &MemDfs) -> (u64, u64) {
+        (mem.calls("dfs_iterate"), mem.calls("dfs_readdirplus"))
+    }
+
+    #[test]
+    fn read_dir_drop_drains_an_erasure_code_directory() {
+        let (mem, dfs) = ec_dir(numbered(ENTRIES));
+        let mut iter = dfs.read_dir("/ec").unwrap();
+        assert!(iter.next().unwrap().is_ok());
+        assert_eq!((calls(&mem), left(&mem)), ((1, 0), (1, 0)));
+        drop(iter);
+        let all = ENTRIES.div_ceil(1024) as u64;
+        assert_eq!((calls(&mem), left(&mem)), ((all, 0), (0, 0)));
+        // Read to its end, and not started.
+        assert_eq!(dfs.read_dir("/ec").unwrap().count(), ENTRIES);
+        drop(dfs.read_dir("/ec").unwrap());
+        assert_eq!((calls(&mem), left(&mem)), ((2 * all, 0), (0, 0)));
+        // A directory of another class.
+        dfs.create_dir("/plain").unwrap();
+        mem.add_files("plain", numbered(1100));
+        let mut iter = dfs.read_dir("/plain").unwrap();
+        assert!(iter.next().unwrap().is_ok());
+        assert_eq!(left(&mem), (0, 0));
+        drop(iter);
+        assert_eq!((calls(&mem), left(&mem)), ((2 * all + 1, 0), (0, 0)));
+    }
+
+    #[test]
+    fn read_dir_plus_drop_drains_with_names_only() {
+        let (mem, dfs) = ec_dir(numbered(ENTRIES));
+        let mut iter = plus(&dfs);
+        assert!(iter.next().unwrap().is_ok());
+        assert_eq!((calls(&mem), left(&mem)), ((0, 1), (1, 0)));
+        drop(iter);
+        let rest = (ENTRIES - 128).div_ceil(128) as u64;
+        assert_eq!((calls(&mem), left(&mem)), ((rest, 1), (0, 0)));
+    }
+
+    #[test]
+    fn read_dir_plus_failed_batch_then_drop_drains() {
+        let (mem, dfs) = ec_dir(numbered(300));
+        // The second batch fails, then the first of a new listing.
+        for first in [false, true] {
+            let mut iter = plus(&dfs);
+            if first {
+                mem.fail_first_list_attached(libc::EIO);
+            } else {
+                for _ in 0..128 {
+                    assert!(iter.next().unwrap().is_ok());
+                }
+                mem.fail_next("dfs_readdirplus", libc::EIO);
+            }
+            let e = iter.next().unwrap().unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::EIO));
+            assert_eq!(left(&mem), (1, 0));
+            assert!(iter.next().is_none());
+            let before = mem.calls("dfs_iterate");
+            drop(iter);
+            assert_eq!(left(&mem), (0, 0));
+            // Both listings are past their first 128 names, the second one
+            // because the call moves on before it asks for the metadata.
+            assert_eq!(mem.calls("dfs_iterate") - before, 2);
+        }
+    }
+
+    #[test]
+    fn read_dir_finish() {
+        let (mem, dfs) = ec_dir(numbered(ENTRIES));
+        let mut names = dfs.read_dir("/ec").unwrap();
+        assert!(names.next().unwrap().is_ok());
+        let mut entries = plus(&dfs);
+        assert!(entries.next().unwrap().is_ok());
+        assert_eq!(left(&mem), (2, 0));
+        names.finish().unwrap();
+        assert_eq!(left(&mem), (1, 0));
+        entries.finish().unwrap();
+        assert_eq!(left(&mem), (0, 0));
+        // Nothing attached: no call.
+        let before = calls(&mem);
+        dfs.read_dir("/ec").unwrap().finish().unwrap();
+        plus(&dfs).finish().unwrap();
+        assert_eq!(calls(&mem), before);
+
+        // The longest names: 128 of them are left after the first batch.
+        let (mem, dfs) = ec_dir((0..256).map(|i| format!("{i:0255}")));
+        let mut entries = plus(&dfs);
+        assert!(entries.next().unwrap().is_ok());
+        assert_eq!(entries.pending.len(), 127);
+        assert_eq!(left(&mem), (1, 0));
+        entries.finish().unwrap();
+        assert_eq!((calls(&mem), left(&mem)), ((1, 1), (0, 0)));
+        assert_eq!(dfs.read_dir("/ec").unwrap().count(), 256);
+    }
+
+    #[test]
+    fn failed_finish_of_a_directory_listing_counts_once() {
+        let (mem, dfs) = ec_dir(numbered(300));
+        let mut iter = plus(&dfs);
+        assert!(iter.next().unwrap().is_ok());
+        mem.fail_next("dfs_iterate", libc::EIO);
+        let e = iter.finish().unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EIO));
+        assert_eq!((calls(&mem), left(&mem)), ((1, 1), (1, 1)));
+    }
+
+    #[test]
+    fn directory_listing_without_progress_is_left_after_64_calls() {
+        let (mem, dfs) = ec_dir(numbered(300));
+        let (mut dropped, mut finished) = (plus(&dfs), plus(&dfs));
+        assert!(dropped.next().unwrap().is_ok());
+        assert!(finished.next().unwrap().is_ok());
+        mem.set_iterate_stall(true);
+        drop(dropped);
+        assert_eq!((calls(&mem), left(&mem)), ((64, 2), (2, 1)));
+        let e = finished.finish().unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EIO));
+        assert_eq!((calls(&mem), left(&mem)), ((128, 2), (2, 2)));
+    }
+
+    #[test]
+    fn directory_drain_that_waited_for_the_gate_too_long_makes_no_call() {
+        let (mem, dfs) = ec_dir(numbered(300));
+        // The time runs out between the first check of it and the gate.
+        let late = || {
+            testing::set("BeforeSharedLock", None, |_| {
+                testing::set_clock(Some(Instant::now() + Duration::from_secs(3600)));
+            });
+        };
+        let (mut dropped, mut finished) = (plus(&dfs), plus(&dfs));
+        assert!(dropped.next().unwrap().is_ok());
+        assert!(finished.next().unwrap().is_ok());
+        late();
+        drop(dropped);
+        assert_eq!((calls(&mem), left(&mem)), ((0, 2), (2, 1)));
+        // finish has no limit.
+        testing::clear();
+        late();
+        finished.finish().unwrap();
+        testing::clear();
+        assert_eq!((calls(&mem), left(&mem)), ((2, 2), (1, 1)));
+    }
+
+    #[test]
+    fn closed_mount_counts_a_leak() {
+        let (mem, dfs) = ec_dir(numbered(300));
+        let (mut dropped, mut finished) = (plus(&dfs), plus(&dfs));
+        assert!(dropped.next().unwrap().is_ok());
+        assert!(finished.next().unwrap().is_ok());
+        dfs.close(Duration::from_secs(1)).unwrap();
+        drop(dropped);
+        assert_eq!((calls(&mem), left(&mem)), ((0, 2), (2, 1)));
+        assert!(matches!(finished.finish(), Err(Error::Closed)));
+        assert_eq!((calls(&mem), left(&mem)), ((0, 2), (2, 2)));
+        assert_eq!(mem.open_objects(), 0);
+    }
+
+    #[test]
+    fn fork_child_makes_no_call_for_an_attached_directory_listing() {
+        let (mem, dfs) = ec_dir(numbered(300));
+        let mut its = Some((plus(&dfs), plus(&dfs)));
+        let (a, b) = its.as_mut().unwrap();
+        assert!(a.next().unwrap().is_ok());
+        assert!(b.next().unwrap().is_ok());
+        let child = fork_child(|| {
+            let (dropped, finished) = its.take().unwrap();
+            drop(dropped);
+            if !matches!(finished.finish(), Err(Error::Forked { .. })) {
+                return 1;
+            }
+            if calls(&mem) != (0, 2) {
+                return 2;
+            }
+            if left(&mem) != (2, 0) {
+                return 3;
+            }
+            0
+        });
+        assert_eq!(wait_child(child, Duration::from_secs(30)), 0);
+        drop(its);
+        assert_eq!(left(&mem), (0, 0));
+    }
 
     #[test]
     fn plus_refusal_keeps_the_buffered_entries() {
@@ -510,20 +869,8 @@ mod tests {
         let mem = Arc::new(MemDfs::new());
         let dfs = Dfs::connect_mock(mem.clone()).unwrap();
         dfs.create_dir("/plain").unwrap();
-        // A directory of an erasure-code class, made through the backend.
-        let raw = dfs.mount.cookie() as *mut crate::sys::dfs_t;
-        // SAFETY: a live mount of this backend; NUL-terminated name; NULL
-        // names the root directory.
-        let rc = unsafe {
-            mem.dfs_mkdir(
-                raw,
-                std::ptr::null_mut(),
-                c"ec".as_ptr(),
-                0o755,
-                ObjectClass::EC_2P1G1.id(),
-            )
-        };
-        assert_eq!(rc, 0);
+        // A directory of an erasure-code class.
+        make_ec_dir(&mem, &dfs);
         dfs.write("/ec/f", b"x").unwrap();
         match dfs.read_dir_plus("/ec") {
             Err(Error::Unsupported { .. }) => {}

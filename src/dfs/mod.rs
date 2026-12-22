@@ -644,7 +644,6 @@ impl Mount {
     }
 
     /// The counters of the backend.
-    #[cfg(feature = "eq")]
     pub(crate) fn gauges(&self) -> &Arc<crate::stats::Gauges> {
         &self.gauges
     }
@@ -2037,6 +2036,11 @@ impl Dfs {
     }
 
     /// Iterate over the names in a directory.
+    ///
+    /// On a directory of an erasure-code class libdaos can return a name
+    /// more than once. If the names do not change meanwhile and the listing
+    /// completes without an error, every name is returned. Collect into a
+    /// set when repeats matter.
     pub fn read_dir(&self, path: &str) -> Result<ReadDir> {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;
@@ -2061,10 +2065,15 @@ impl Dfs {
     /// `ENOENT` with `op` `"dfs_lookup_rel"`.
     ///
     /// [`Error::Unsupported`] for a directory whose own object class is an
-    /// erasure-code class: libdaos attaches memory to the listing position
-    /// on such objects and frees it only at the end of the listing, and a
-    /// failed batch ends this iterator before that. [`Error::MissingSymbol`]
+    /// erasure-code class, except on the DAOS releases where the crate
+    /// offers key listings of such objects (see the
+    /// [`obj`](crate::obj#enumeration) module). [`Error::MissingSymbol`]
     /// when the loaded libdfs has no `dfs_readdirplus` or `dfs_obj2id`.
+    ///
+    /// On a directory of an erasure-code class libdaos can return a name
+    /// more than once. If the names do not change meanwhile and the listing
+    /// completes without an error, every name is returned. Collect into a
+    /// set when repeats matter.
     pub fn read_dir_plus(&self, path: &str) -> Result<ReadDirPlus> {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;
@@ -2078,9 +2087,12 @@ impl Dfs {
         let mut walk = walk::Walk::resolve(&self.mount, &op, &p, true, "read_dir_plus")?;
         let h = self.mount.adopt_dir(walk.take_dir("read_dir_plus", &p)?);
         walk.finish()?;
-        if walk::object_id(&op, h.obj, &p)?.is_erasure_coded() {
+        if walk::object_id(&op, h.obj, &p)?.is_erasure_coded()
+            && !op.backend().line().offers_ec_listing()
+        {
             return Err(Error::Unsupported {
-                what: "a listing with metadata of a directory of an erasure-code class",
+                what: "a listing with metadata of a directory of an erasure-code class on this \
+                       DAOS release",
             });
         }
         drop(op);

@@ -288,9 +288,8 @@ impl Dfs {
     /// is [`set_dir_defaults`](Dfs::set_dir_defaults).
     ///
     /// [`Error::Unsupported`] for an erasure-code class (a listing of such
-    /// a directory keeps memory in libdaos until it reaches its end, and
-    /// [`read_dir_plus`](Dfs::read_dir_plus) refuses it), and with a libdfs
-    /// older than DAOS 2.6.4.
+    /// a directory keeps memory in libdaos until it reaches its end), and
+    /// with a libdfs older than DAOS 2.6.4.
     pub fn create_dir_with(&self, path: &str, class: ObjectClass) -> Result<()> {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;

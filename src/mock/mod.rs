@@ -678,6 +678,20 @@ fn now_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// The group that owns every entry.
+fn group_id() -> libc::gid_t {
+    // Miri has no getegid.
+    #[cfg(miri)]
+    {
+        0
+    }
+    #[cfg(not(miri))]
+    // SAFETY: getegid has no preconditions.
+    unsafe {
+        libc::getegid()
+    }
+}
+
 impl MemDfs {
     /// An empty file system with only the root directory.
     pub fn new() -> MemDfs {
@@ -870,6 +884,24 @@ impl MemDfs {
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn fail_first_list_attached(&self, rc: c_int) {
         self.listings.watched.lock().unwrap().fail_first = Some(rc);
+    }
+
+    /// Enter an empty file for each of `names` in the directory `dir` of
+    /// the root directory, without a call for each.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn add_files(&self, dir: &str, names: impl Iterator<Item = String>) {
+        let mut st = self.state.lock().unwrap();
+        let oid = st.nodes[&ROOT].children[dir.as_bytes()];
+        for name in names {
+            st.add(
+                oid,
+                name.as_bytes(),
+                sys::S_IFREG | 0o644,
+                b"",
+                FILE_CLASS,
+                0,
+            );
+        }
     }
 
     /// The library line this backend stands for from now on. Without this
@@ -1839,8 +1871,7 @@ impl MemDfs {
         out.st_size = e.data.len().max(e.link.len()) as _;
         // SAFETY: no preconditions.
         out.st_uid = unsafe { libc::geteuid() } as _;
-        // SAFETY: no preconditions.
-        out.st_gid = unsafe { libc::getegid() } as _;
+        out.st_gid = group_id() as _;
         out.st_mtime = e.mtime as _;
         out.st_ctime = e.mtime as _;
         out.st_atime = e.mtime as _;
@@ -3798,6 +3829,11 @@ unsafe impl Raw for MemDfs {
         if nr.is_null() || anchor.is_null() {
             return libc::EINVAL;
         }
+        if self.iterate_stall.load(Ordering::SeqCst) {
+            // SAFETY: in/out pointer from the caller.
+            unsafe { *nr = 0 };
+            return 0;
+        }
         let (names, attaches): (Vec<Vec<u8>>, bool) = {
             let st = self.state.lock().unwrap();
             if obj.is_null() {
@@ -3821,10 +3857,6 @@ unsafe impl Raw for MemDfs {
         // SAFETY: in/out pointers from the caller.
         let (anchor, nr) = unsafe { (&mut *anchor, &mut *nr) };
         if size == 0 || *nr == 0 {
-            return 0;
-        }
-        if self.iterate_stall.load(Ordering::SeqCst) {
-            *nr = 0;
             return 0;
         }
         let null_name = self.iterate_null_name.load(Ordering::SeqCst);
