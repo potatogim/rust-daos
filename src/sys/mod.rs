@@ -517,6 +517,15 @@ impl Line {
     pub(crate) fn offers_ranges(self) -> bool {
         Self::RANGES_ON.contains(&self)
     }
+
+    /// The lines on which the keys of an erasure-code object can be listed:
+    /// the lines whose real-DAOS cases were run.
+    const EC_LISTING_ON: &'static [Line] = &[];
+
+    /// True when [`Line::EC_LISTING_ON`] has this line.
+    pub(crate) fn offers_ec_listing(self) -> bool {
+        Self::EC_LISTING_ON.contains(&self)
+    }
 }
 
 /// `DFS_BALANCED` (`daos_fs.h`): mount flag and container mode in which

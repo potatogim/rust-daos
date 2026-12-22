@@ -67,6 +67,13 @@ pub struct Stats {
     /// that were closed while in use, and mounts whose last handle went
     /// away where no unmount may run. Lowered when an item has run.
     pub deferred_pending: usize,
+    /// Listings dropped while libdaos still kept memory for them: a listing
+    /// of an erasure-code object or directory that did not reach its end,
+    /// and that the drop could not run far enough (call limit, error, closed
+    /// container or mount, panic in progress), or whose `finish` failed with
+    /// memory still attached. Each one leaves that memory allocated until
+    /// the process exits. Counted once per listing.
+    pub enumerations_leaked: u64,
 }
 
 /// Numbers of pool handles, container handles and DFS mounts.
@@ -153,6 +160,7 @@ pub(crate) fn stats_of(registry: &Registry, stamp: Stamp) -> Stats {
         async_abandoned: load(&g.async_abandoned),
         deferred_release_errors: g.deferred_release_errors.load(Ordering::SeqCst),
         deferred_pending: load(&g.deferred_pending),
+        enumerations_leaked: g.enumerations_leaked.load(Ordering::SeqCst),
         io: IoStats {
             file_read: g.file_read.load(),
             file_write: g.file_write.load(),
@@ -188,6 +196,7 @@ pub(crate) struct Gauges {
     pub(crate) array_write: IoGauge,
     pub(crate) deferred_release_errors: AtomicU64,
     pub(crate) deferred_pending: AtomicUsize,
+    pub(crate) enumerations_leaked: AtomicU64,
     pub(crate) queues_open: AtomicUsize,
     pub(crate) queues_leaked: AtomicU64,
     pub(crate) queue_destroys_pending: AtomicUsize,

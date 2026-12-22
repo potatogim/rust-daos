@@ -194,6 +194,14 @@ minor-version change and are listed here.
 - `Stats::queues_open`, `Stats::queues_leaked` and
   `Stats::queue_destroys_pending`, and `Remaining::queues`; they read 0
   without feature `eq`. In-memory backend: `MemDfs::open_queues`.
+- `finish()` of `KeyIter`, `TxKeyIter`, `KvKeys` and `TxKvKeys`, and
+  `Stats::enumerations_leaked`. libdaos keeps memory for a listing of an
+  erasure-code object until the listing reaches its end, or the end of one
+  group of an object with several. `finish` continues the listing until
+  none is left. A drop before the end does the same for at most 64 calls,
+  starting none after 2 seconds, and counts the listing when memory is left.
+  Both make their calls outside a transaction, also for a listing in one.
+  The listings themselves are still `Unsupported`.
 
 ### Changed
 - The crate may start one helper thread ("daos-helper") per backend, at the

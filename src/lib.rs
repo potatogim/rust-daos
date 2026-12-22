@@ -167,6 +167,7 @@ mod classify;
 mod conn;
 pub mod cont;
 mod dfs;
+mod drain;
 #[cfg(feature = "eq")]
 pub mod eq;
 mod error;

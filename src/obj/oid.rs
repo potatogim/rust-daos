@@ -283,6 +283,36 @@ impl ObjectType {
         )
     }
 
+    /// Whether the dkeys of an erasure-code object of this type (with
+    /// `akeys`, the akeys of one of its dkeys) are listed as libdaos merges
+    /// them. The client merges the keys of several shards by the hash of the
+    /// key, or by value when the type has integer dkeys; it looks at the dkey
+    /// type for akeys too.
+    ///
+    /// Lexical keys, and integer akeys under other dkeys, come from the
+    /// servers in another order, so many are returned twice. An akey that is
+    /// not 8 bytes long under integer dkeys ends the process in an assertion
+    /// of libdaos. A full group asks one shard for akeys and merges nothing,
+    /// but the loss of a shard changes that under a running program, so such
+    /// types are refused in every state of the object.
+    pub(crate) fn ec_listing_merges(self, akeys: bool) -> bool {
+        if akeys {
+            matches!(
+                self,
+                ObjectType::MultiHashed
+                    | ObjectType::DkeyLexical
+                    | ObjectType::KvHashed
+                    | ObjectType::KvLexical
+                    | ObjectType::MultiUint64
+            )
+        } else {
+            !matches!(
+                self,
+                ObjectType::DkeyLexical | ObjectType::MultiLexical | ObjectType::KvLexical
+            )
+        }
+    }
+
     /// An array type (`daos_is_array_type`).
     pub fn is_array(self) -> bool {
         matches!(
@@ -686,6 +716,33 @@ pub(crate) fn probe_lines() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_types_that_can_be_listed() {
+        use ObjectType::*;
+        // Type, dkeys, akeys.
+        let table = [
+            (MultiHashed, true, true),
+            (DkeyUint64, true, false),
+            (AkeyUint64, true, false),
+            (MultiUint64, true, true),
+            (DkeyLexical, false, true),
+            (AkeyLexical, true, false),
+            (MultiLexical, false, false),
+            (KvHashed, true, true),
+            (KvUint64, true, false),
+            (KvLexical, false, true),
+            (Array, true, false),
+            (ArrayAttr, true, false),
+            (ArrayByte, true, false),
+        ];
+        for ((ty, dkeys, akeys), (all, ..)) in table.into_iter().zip(ObjectType::ALL) {
+            assert_eq!(ty, all);
+            assert_eq!(ty.ec_listing_merges(false), dkeys, "dkeys of {ty:?}");
+            assert_eq!(ty.ec_listing_merges(true), akeys, "akeys of {ty:?}");
+        }
+        assert_eq!(table.len(), ObjectType::ALL.len());
+    }
 
     #[test]
     fn class_geometry_from_object_ids() {

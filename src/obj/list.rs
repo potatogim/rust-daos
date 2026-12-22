@@ -11,10 +11,12 @@
 //! collect and sort when order matters. `query_key` finds the largest or
 //! smallest integer key.
 //!
-//! Objects of erasure-code classes are not enumerable in this version
-//! ([`Error::Unsupported`]): libdaos attaches memory to the anchor at the
-//! first call and frees it only at the end of the enumeration, and there is
-//! no public call to free it when an iterator is dropped early.
+//! For an object of an erasure-code class libdaos attaches memory to the
+//! anchor and frees it when the listing reaches its end, or the end of one
+//! group of an object with several. No public call frees it earlier, so the
+//! drop of an iterator, and `finish`, continue the listing without returning
+//! keys until nothing is attached. Which listings of such objects are
+//! offered is in [`check_listing`].
 //!
 //! An iterator inside a transaction borrows it and cannot leave its thread:
 //!
@@ -39,8 +41,14 @@ use std::sync::Arc;
 
 use super::handle::ObjInner;
 use super::key::OwnedKey;
+use crate::drain::{self, Budget, Listing};
 use crate::error::{Error, Result};
-use crate::sys::{d_iov_t, d_sg_list_t, daos_anchor_t, daos_handle_t, daos_key_desc_t};
+use crate::fork::Stamp;
+use crate::gate::Pass;
+use crate::stats::Gauges;
+use crate::sys::{
+    d_iov_t, d_sg_list_t, daos_anchor_t, daos_handle_t, daos_key_desc_t, DAOS_TX_NONE,
+};
 use crate::tx::{self, Tx};
 
 /// Default keys per refill.
@@ -73,6 +81,93 @@ impl ListKind {
     }
 }
 
+/// Whether the keys of `kind` of this object can be listed. Always for an
+/// object without an erasure code. For one with it, on the DAOS releases
+/// where the crate offers that, and for the key types that libdaos merges
+/// from several shards as the servers list them. The type of `Kv` objects is
+/// checked like that of dkeys, which their keys are.
+fn check_listing(obj: &ObjInner, kind: &ListKind) -> Result<()> {
+    if !obj.oid.is_erasure_coded() {
+        return Ok(());
+    }
+    if !obj.cont.backend.line().offers_ec_listing() {
+        return Err(Error::Unsupported {
+            what: "key enumeration of objects of an erasure-code class on this DAOS release",
+        });
+    }
+    let akeys = matches!(kind, ListKind::Akeys(_));
+    match obj.oid.object_type() {
+        Some(ty) if ty.ec_listing_merges(akeys) => Ok(()),
+        _ => Err(Error::Unsupported {
+            what: "enumeration of keys of this type on objects of an erasure-code class",
+        }),
+    }
+}
+
+/// The native list call for `kind` of `obj`, whose gate `_pass` holds.
+/// Returns the raw rc and the number of keys.
+fn list(
+    obj: &ObjInner,
+    _pass: &Pass<'_>,
+    kind: &ListKind,
+    th: daos_handle_t,
+    kds: &mut [daos_key_desc_t],
+    buf: &mut [u8],
+    anchor: &mut daos_anchor_t,
+) -> (i32, u32) {
+    let mut nr = kds.len() as u32;
+    let mut iov = d_iov_t {
+        iov_buf: buf.as_mut_ptr().cast(),
+        iov_buf_len: buf.len(),
+        iov_len: buf.len(),
+    };
+    let mut sgl = d_sg_list_t {
+        sg_nr: 1,
+        sg_nr_out: 0,
+        sg_iovs: &mut iov,
+    };
+    let backend = obj.cont.backend.as_ref();
+    // SAFETY: live handle (gate held); nr, kds, sgl and the buffer describe
+    // memory of the calling cursor, alive for the blocking call; the anchor
+    // is owned by the cursor and used for one enumeration only; ev NULL.
+    let rc = unsafe {
+        match kind {
+            ListKind::Dkeys => backend.daos_obj_list_dkey(
+                obj.oh,
+                th,
+                &mut nr,
+                kds.as_mut_ptr(),
+                &mut sgl,
+                anchor,
+                std::ptr::null_mut(),
+            ),
+            ListKind::Akeys(dkey) => {
+                let mut d = dkey.iov();
+                backend.daos_obj_list_akey(
+                    obj.oh,
+                    th,
+                    &mut d,
+                    &mut nr,
+                    kds.as_mut_ptr(),
+                    &mut sgl,
+                    anchor,
+                    std::ptr::null_mut(),
+                )
+            }
+            ListKind::KvKeys => backend.daos_kv_list(
+                obj.oh,
+                th,
+                &mut nr,
+                kds.as_mut_ptr(),
+                &mut sgl,
+                anchor,
+                std::ptr::null_mut(),
+            ),
+        }
+    };
+    (rc, nr)
+}
+
 /// Refill logic shared by the iterator types.
 pub(crate) struct Cursor {
     obj: Arc<ObjInner>,
@@ -87,17 +182,23 @@ pub(crate) struct Cursor {
     /// refill (the current batch still points into `buf`).
     pending_batch: Option<(u32, usize)>,
     next: usize,
-    done: bool,
+    /// The anchor reached the end of the listing.
+    ended: bool,
+    /// An error was returned; the iterator yields nothing from now on.
+    failed: bool,
 }
 
 impl Cursor {
+    /// The cursor of a listing that the public API makes.
+    pub(crate) fn open(obj: Arc<ObjInner>, kind: ListKind) -> Result<Cursor> {
+        obj.cont.stamp.check()?;
+        check_listing(&obj, &kind)?;
+        Cursor::new(obj, kind)
+    }
+
+    /// A cursor over any object, without the check of [`Cursor::open`].
     pub(crate) fn new(obj: Arc<ObjInner>, kind: ListKind) -> Result<Cursor> {
         obj.cont.stamp.check()?;
-        if obj.oid.is_erasure_coded() {
-            return Err(Error::Unsupported {
-                what: "key enumeration of objects of an erasure-code class",
-            });
-        }
         Ok(Cursor {
             obj,
             kind,
@@ -108,7 +209,8 @@ impl Cursor {
             batch: Vec::new(),
             pending_batch: None,
             next: 0,
-            done: false,
+            ended: false,
+            failed: false,
         })
     }
 
@@ -125,62 +227,43 @@ impl Cursor {
         }
     }
 
-    /// One list call. Returns the number of keys or the raw rc.
+    /// One list call. Returns the raw rc and the number of keys.
     fn call(&mut self, th: daos_handle_t) -> Result<(i32, u32)> {
-        let mut nr = self.kds.len() as u32;
-        let mut iov = d_iov_t {
-            iov_buf: self.buf.as_mut_ptr().cast(),
-            iov_buf_len: self.buf.len(),
-            iov_len: self.buf.len(),
-        };
-        let mut sgl = d_sg_list_t {
-            sg_nr: 1,
-            sg_nr_out: 0,
-            sg_iovs: &mut iov,
-        };
-        let obj = &self.obj;
-        let _pass = obj.enter()?;
-        let backend = obj.cont.backend.as_ref();
-        // SAFETY: live handle (gate held); nr, kds, sgl and the buffer
-        // describe memory owned by this cursor, alive for the blocking call;
-        // the anchor is owned by the cursor and used for one enumeration
-        // only; ev NULL.
-        let rc = unsafe {
-            match &self.kind {
-                ListKind::Dkeys => backend.daos_obj_list_dkey(
-                    obj.oh,
-                    th,
-                    &mut nr,
-                    self.kds.as_mut_ptr(),
-                    &mut sgl,
-                    &mut *self.anchor,
-                    std::ptr::null_mut(),
-                ),
-                ListKind::Akeys(dkey) => {
-                    let mut d = dkey.iov();
-                    backend.daos_obj_list_akey(
-                        obj.oh,
-                        th,
-                        &mut d,
-                        &mut nr,
-                        self.kds.as_mut_ptr(),
-                        &mut sgl,
-                        &mut *self.anchor,
-                        std::ptr::null_mut(),
-                    )
-                }
-                ListKind::KvKeys => backend.daos_kv_list(
-                    obj.oh,
-                    th,
-                    &mut nr,
-                    self.kds.as_mut_ptr(),
-                    &mut sgl,
-                    &mut *self.anchor,
-                    std::ptr::null_mut(),
-                ),
+        let pass = self.obj.enter()?;
+        Ok(list(
+            &self.obj,
+            &pass,
+            &self.kind,
+            th,
+            &mut self.kds,
+            &mut self.buf,
+            &mut self.anchor,
+        ))
+    }
+
+    /// A larger buffer after `DER_KEY2BIG`. `rounds` counts these results
+    /// since the last progress.
+    fn grow(&mut self, rounds: &mut u32) -> Result<()> {
+        let op = self.kind.op();
+        *rounds += 1;
+        if *rounds > MAX_KEY2BIG_ROUNDS {
+            return Err(self.obj.cont.noted(Error::daos(op, KEY2BIG)));
+        }
+        // The reported size is a hint only; the new capacity is strictly
+        // larger than both the old one and the hint.
+        let needed = self.kds[0].kd_key_len;
+        let base = (self.buf.len() as u64).max(needed);
+        let cap = base.checked_mul(2).and_then(|c| usize::try_from(c).ok());
+        match cap {
+            Some(c) if c <= self.max_key_buffer => {
+                self.buf = vec![0; c];
+                Ok(())
             }
-        };
-        Ok((rc, nr))
+            _ => Err(Error::BufferTooSmall {
+                op,
+                needed: needed.max(self.buf.len() as u64 + 1),
+            }),
+        }
     }
 
     /// Refill until a batch with at least one key arrives or the end is
@@ -189,7 +272,7 @@ impl Cursor {
         self.batch.clear();
         self.next = 0;
         self.apply_batch();
-        if self.done {
+        if self.ended || self.failed {
             return Ok(false);
         }
         let th = tx::th(tx, &self.obj.cont, false)?;
@@ -200,24 +283,7 @@ impl Cursor {
             let (rc, nr) = self.call(th)?;
             tx::note(tx, rc);
             if rc == KEY2BIG {
-                key2big += 1;
-                if key2big > MAX_KEY2BIG_ROUNDS {
-                    return Err(self.obj.cont.noted(Error::daos(op, rc)));
-                }
-                // The reported size is a hint only; the new capacity is
-                // strictly larger than both the old one and the hint.
-                let needed = self.kds[0].kd_key_len;
-                let base = (self.buf.len() as u64).max(needed);
-                let cap = base.checked_mul(2).and_then(|c| usize::try_from(c).ok());
-                match cap {
-                    Some(c) if c <= self.max_key_buffer => self.buf = vec![0; c],
-                    _ => {
-                        return Err(Error::BufferTooSmall {
-                            op,
-                            needed: needed.max(self.buf.len() as u64 + 1),
-                        })
-                    }
-                }
+                self.grow(&mut key2big)?;
                 continue;
             }
             if rc != 0 {
@@ -237,12 +303,12 @@ impl Cursor {
                 }
             }
             if self.anchor.is_eof() {
-                self.done = true;
+                self.ended = true;
             }
             if !self.batch.is_empty() {
                 return Ok(true);
             }
-            if self.done {
+            if self.ended {
                 return Ok(false);
             }
             empty += 1;
@@ -258,7 +324,7 @@ impl Cursor {
                 Ok(true) => {}
                 Ok(false) => return None,
                 Err(e) => {
-                    self.done = true;
+                    self.failed = true;
                     return Some(Err(e));
                 }
             }
@@ -275,7 +341,7 @@ impl Cursor {
                 Ok(true) => {}
                 Ok(false) => return Ok(None),
                 Err(e) => {
-                    self.done = true;
+                    self.failed = true;
                     return Err(e);
                 }
             }
@@ -287,6 +353,80 @@ impl Cursor {
             ranges: &self.batch[start..],
             pos: 0,
         }))
+    }
+
+    /// `finish(self)` of the iterator types.
+    pub(crate) fn finish(mut self) -> Result<()> {
+        drain::finish(&mut self)
+    }
+}
+
+impl Listing for Cursor {
+    fn stamp(&self) -> Stamp {
+        self.obj.cont.stamp
+    }
+
+    fn gauges(&self) -> &Gauges {
+        &self.obj.cont.gauges
+    }
+
+    fn holds_memory(&self) -> bool {
+        !self.ended && self.anchor.da_sub_anchors != 0
+    }
+
+    fn forget_memory(&mut self) {
+        self.anchor.da_sub_anchors = 0;
+    }
+
+    /// Outside a transaction also for a listing in one: the keys are thrown
+    /// away, and the calls would add reads to the transaction or make it
+    /// need a restart. With the batch sizes in use: libdaos keeps buffers of
+    /// that size for every shard, and larger ones would be larger memory to
+    /// leave behind.
+    fn run_out(&mut self, budget: &mut Budget) -> Result<()> {
+        let op = self.kind.op();
+        let mut key2big = 0;
+        let mut empty = 0;
+        while self.holds_memory() && budget.take() {
+            let pass = self.obj.enter()?;
+            if budget.expired() {
+                return Ok(());
+            }
+            let (rc, nr) = list(
+                &self.obj,
+                &pass,
+                &self.kind,
+                DAOS_TX_NONE,
+                &mut self.kds,
+                &mut self.buf,
+                &mut self.anchor,
+            );
+            drop(pass);
+            if rc == KEY2BIG {
+                self.grow(&mut key2big)?;
+                continue;
+            }
+            if rc != 0 {
+                return Err(self.obj.cont.noted(Error::daos(op, rc)));
+            }
+            key2big = 0;
+            self.ended = self.anchor.is_eof();
+            if nr > 0 {
+                empty = 0;
+                continue;
+            }
+            empty += 1;
+            if empty >= MAX_EMPTY_ROUNDS && self.holds_memory() {
+                return Err(Error::daos(op, DER_IO));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Cursor {
+    fn drop(&mut self) {
+        drain::on_drop(self);
     }
 }
 
@@ -317,12 +457,31 @@ impl KeyBatch<'_> {
 
 /// Iterator over keys without a transaction: owns its object handle, so it
 /// is `'static` and `Send`. See the [module docs](crate::obj).
+///
+/// Dropping the iterator before its end while libdaos keeps memory for it
+/// continues the listing for at most 64 calls, starting no call after 2
+/// seconds; a call that has started is not interrupted, so the drop is
+/// bounded in calls, not in time. Memory still attached after that, or when
+/// the container is closed, stays allocated until the process exits and is
+/// counted in [`Stats::enumerations_leaked`](crate::Stats::enumerations_leaked).
+/// In a fork child the drop makes no call. Use `finish` to run the cleanup
+/// to completion.
 pub struct KeyIter {
     pub(crate) cur: Cursor,
 }
 
 /// Iterator over keys inside a transaction: borrows it, so it stays on the
 /// transaction's thread and cannot outlive it.
+///
+/// Dropping the iterator before its end while libdaos keeps memory for it
+/// continues the listing for at most 64 calls, starting no call after 2
+/// seconds; a call that has started is not interrupted, so the drop is
+/// bounded in calls, not in time. Memory still attached after that, or when
+/// the container is closed, stays allocated until the process exits and is
+/// counted in [`Stats::enumerations_leaked`](crate::Stats::enumerations_leaked).
+/// In a fork child the drop makes no call. Use `finish` to run the cleanup
+/// to completion.
+/// The calls of the drop are made outside the transaction.
 pub struct TxKeyIter<'tx> {
     pub(crate) cur: Cursor,
     pub(crate) tx: &'tx Tx<'tx>,
@@ -345,6 +504,21 @@ macro_rules! iter_common {
             pub fn max_key_buffer(mut self, bytes: usize) -> Self {
                 self.cur.max_key_buffer = bytes;
                 self
+            }
+
+            /// Stop this listing and let libdaos free what it keeps for it.
+            ///
+            /// A listing of an erasure-code object can make libdaos keep
+            /// memory attached to the listing position until the listing
+            /// reaches its end, or the end of one group of an object with
+            /// several groups. This call continues the listing without
+            /// returning keys until no such memory is left, with no limit on
+            /// the number of calls. When none is attached it returns at once.
+            /// If an error leaves memory attached, the listing is counted in
+            /// [`Stats::enumerations_leaked`](crate::Stats::enumerations_leaked).
+            /// The calls are made outside any transaction.
+            pub fn finish(self) -> Result<()> {
+                self.cur.finish()
             }
         }
     };
@@ -400,5 +574,379 @@ impl std::fmt::Debug for TxKeyIter<'_> {
         f.debug_struct("TxKeyIter")
             .field("oid", &self.cur.obj.oid)
             .finish()
+    }
+}
+
+#[cfg(all(test, feature = "mock"))]
+mod tests {
+    use super::*;
+    use crate::cont::{Container, ContainerOptions};
+    use crate::fork::testing::{fork_child, wait_child};
+    use crate::gate::testing;
+    use crate::mock::MemDfs;
+    use crate::obj::{ClassHints, Key, Object, ObjectClass, ObjectType, OpenMode};
+    use crate::sys::Line;
+    use crate::tx::TxMode;
+    use std::time::{Duration, Instant};
+
+    /// Keys of a listing that 64 calls after the first do not end, and the
+    /// keys per call. Miri needs too long for the larger figures.
+    const MANY: usize = if cfg!(miri) { 600 } else { 9000 };
+    const BATCH: u32 = if cfg!(miri) { 8 } else { DEFAULT_BATCH_KEYS };
+    const T: Duration = Duration::from_secs(5);
+
+    struct Fixture {
+        mem: Arc<MemDfs>,
+        cont: Container,
+        obj: Object,
+    }
+
+    /// An object of `class` with `n` dkeys.
+    fn fixture(class: ObjectClass, n: usize) -> Fixture {
+        let mem = Arc::new(MemDfs::new());
+        let cont = Container::open_mock(mem.clone(), &ContainerOptions::new("pool", "c")).unwrap();
+        let obj = object(&cont, ObjectType::MultiHashed, class);
+        for i in 0..n {
+            obj.put_single(None, format!("key-{i:05}").as_bytes(), b"a", b"v")
+                .unwrap();
+        }
+        Fixture { mem, cont, obj }
+    }
+
+    fn object(cont: &Container, ty: ObjectType, class: ObjectClass) -> Object {
+        let oid = cont
+            .oid_allocator()
+            .next(ty, class, ClassHints::default())
+            .unwrap();
+        cont.object(oid, OpenMode::ReadWrite).unwrap()
+    }
+
+    impl Fixture {
+        /// A listing of the dkeys, below the check of the class.
+        fn cursor(&self) -> Cursor {
+            Cursor::new(self.obj.inner.clone(), ListKind::Dkeys).unwrap()
+        }
+
+        fn keys(&self) -> KeyIter {
+            KeyIter { cur: self.cursor() }.batch_size(BATCH, DEFAULT_BATCH_BYTES)
+        }
+
+        /// The same with one batch read.
+        fn started(&self) -> KeyIter {
+            let mut it = self.keys();
+            let batch = it.next_batch().unwrap().unwrap();
+            assert_eq!(batch.count(), BATCH as usize);
+            it
+        }
+
+        fn calls(&self) -> u64 {
+            self.mem.calls("daos_obj_list_dkey")
+        }
+
+        fn leaked(&self) -> u64 {
+            self.mem.stats().enumerations_leaked
+        }
+
+        /// Tokens left and leaks counted.
+        fn left(&self) -> (usize, u64) {
+            (self.mem.attached_listings(), self.leaked())
+        }
+    }
+
+    #[test]
+    fn dropped_listing_runs_to_the_end_when_attached() {
+        let f = fixture(ObjectClass::EC_2P1G1, 1000);
+        let mut it = f.keys().batch_size(128, DEFAULT_BATCH_BYTES);
+        assert_eq!(it.next_batch().unwrap().unwrap().count(), 128);
+        assert_eq!((f.calls(), f.left()), (1, (1, 0)));
+        drop(it);
+        assert_eq!((f.calls(), f.left()), (1 + 7, (0, 0)));
+        // Read to its end, a listing leaves nothing to a drop.
+        assert_eq!(f.keys().map(Result::unwrap).count(), 1000);
+        assert_eq!(f.left(), (0, 0));
+        let calls = f.calls();
+        drop(f.keys());
+        assert_eq!((f.calls(), f.left()), (calls, (0, 0)));
+    }
+
+    #[test]
+    fn dropped_listing_makes_no_call_when_not_attached() {
+        let f = fixture(ObjectClass::RP_2G1, 1000);
+        drop(f.started());
+        assert_eq!((f.calls(), f.left()), (1, (0, 0)));
+    }
+
+    #[test]
+    fn drain_stops_after_64_calls_and_counts_one_leak() {
+        let f = fixture(ObjectClass::EC_2P1G1, MANY);
+        drop(f.started());
+        assert_eq!((f.calls(), f.left()), (1 + 64, (1, 1)));
+    }
+
+    #[test]
+    fn drain_stops_when_the_attachment_clears() {
+        let f = fixture(ObjectClass::EC_2P1G1, 1000);
+        f.mem.set_ec_group_keys(Some(500));
+        let mut it = f.keys().batch_size(128, DEFAULT_BATCH_BYTES);
+        assert_eq!(it.next_batch().unwrap().unwrap().count(), 128);
+        drop(it);
+        assert_eq!((f.calls(), f.left()), (1 + 3, (0, 0)));
+    }
+
+    #[test]
+    fn drain_counts_key2big_retries_as_calls() {
+        let f = fixture(ObjectClass::EC_2P1G1, MANY);
+        let it = f.started();
+        f.mem.inject_key2big(3, None);
+        drop(it);
+        assert_eq!((f.calls(), f.left()), (1 + 64, (1, 1)));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "the deadline is longer there")]
+    fn drain_starts_no_call_after_the_deadline() {
+        let f = fixture(ObjectClass::EC_2P1G1, MANY);
+        let it = f.started();
+        f.mem
+            .latency("daos_obj_list_dkey", Duration::from_millis(100));
+        let start = Instant::now();
+        drop(it);
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        let drained = f.calls() - 1;
+        assert!((1..=21).contains(&drained), "{drained} calls");
+        assert_eq!(f.left(), (1, 1));
+    }
+
+    #[test]
+    fn drain_that_waited_for_the_gate_too_long_makes_no_call() {
+        let f = fixture(ObjectClass::EC_2P1G1, 300);
+        // The time runs out between the first check of it and the gate.
+        let late = || {
+            testing::set("BeforeSharedLock", None, |_| {
+                testing::set_clock(Some(Instant::now() + Duration::from_secs(3600)));
+            });
+        };
+        let (dropped, finished) = (f.started(), f.started());
+        assert_eq!((f.calls(), f.left()), (2, (2, 0)));
+        late();
+        drop(dropped);
+        assert_eq!((f.calls(), f.left()), (2, (2, 1)));
+        // finish has no limit.
+        testing::clear();
+        late();
+        finished.finish().unwrap();
+        testing::clear();
+        assert!(f.calls() > 2);
+        assert_eq!(f.left(), (1, 1));
+    }
+
+    #[test]
+    fn failed_first_call_that_attached_is_drained() {
+        let f = fixture(ObjectClass::EC_2P1G1, 1000);
+        // A failed request, then a key said to be larger than the limit of
+        // the buffer.
+        for too_big in [false, true] {
+            if too_big {
+                f.mem.inject_key2big(1, Some(1 << 40));
+            } else {
+                f.mem.fail_first_list_attached(DER_IO);
+            }
+            let mut it = f.keys().batch_size(128, DEFAULT_BATCH_BYTES);
+            match it.next() {
+                Some(Err(Error::BufferTooSmall { .. })) if too_big => {}
+                Some(Err(Error::Daos { code, .. })) if !too_big => {
+                    assert_eq!(code.value(), -DER_IO)
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(it.next().is_none());
+            assert_eq!(f.left(), (1, 0));
+            drop(it);
+            assert_eq!(f.left(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn failing_drain_call_counts_one_leak() {
+        let f = fixture(ObjectClass::EC_2P1G1, 1000);
+        let it = f.started();
+        f.mem.fail_next("daos_obj_list_dkey", DER_IO);
+        drop(it);
+        assert_eq!((f.calls(), f.left()), (1 + 1, (1, 1)));
+    }
+
+    #[test]
+    fn finish_runs_until_the_memory_is_freed() {
+        let f = fixture(ObjectClass::EC_2P1G1, MANY);
+        let it = f.started();
+        assert_eq!(f.left(), (1, 0));
+        it.finish().unwrap();
+        assert!(f.calls() > 1 + 64, "{} calls", f.calls());
+        assert_eq!(f.left(), (0, 0));
+        // Nothing attached: not started, at the end, a replicated object.
+        let calls = f.calls();
+        f.keys().finish().unwrap();
+        assert_eq!(f.calls(), calls);
+        let mut it = f.keys().batch_size(MANY as u32, 1 << 20);
+        while it.next_batch().unwrap().is_some() {}
+        let calls = f.calls();
+        it.finish().unwrap();
+        assert_eq!((f.calls(), f.left()), (calls, (0, 0)));
+        let f = fixture(ObjectClass::RP_2G1, 1000);
+        f.started().finish().unwrap();
+        assert_eq!((f.calls(), f.left()), (1, (0, 0)));
+    }
+
+    #[test]
+    fn failed_finish_counts_once_and_drop_makes_no_call() {
+        let f = fixture(ObjectClass::EC_2P1G1, 1000);
+        let it = f.started();
+        f.mem.fail_next("daos_obj_list_dkey", DER_IO);
+        let e = it.finish().unwrap_err();
+        assert!(
+            matches!(
+                e,
+                Error::Daos {
+                    op: "daos_obj_list_dkey",
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        assert_eq!((f.calls(), f.left()), (1 + 1, (1, 1)));
+    }
+
+    #[test]
+    fn transaction_listing_drains_outside_the_transaction() {
+        let f = fixture(ObjectClass::EC_2P1G1, 1000);
+        for finish in [false, true] {
+            let (calls, inside) = (f.calls(), f.mem.list_calls_in_transaction());
+            let mut tx = f.cont.tx(TxMode::ReadWrite).unwrap();
+            let mut it = TxKeyIter {
+                cur: f.cursor(),
+                tx: &tx,
+            };
+            assert_eq!(it.next_batch().unwrap().unwrap().count(), 128);
+            assert_eq!(f.left(), (1, 0));
+            if finish {
+                it.finish().unwrap();
+            } else {
+                drop(it);
+            }
+            assert_eq!(f.mem.list_calls_in_transaction() - inside, 1);
+            assert_eq!(f.calls() - calls, 1 + 7);
+            assert_eq!(f.left(), (0, 0));
+            f.obj.put_single(Some(&tx), b"new", b"a", b"v").unwrap();
+            tx.commit().unwrap();
+            f.obj.punch_dkeys(None, &[b"new"]).unwrap();
+        }
+    }
+
+    #[test]
+    fn closed_container_counts_a_leak_without_a_call() {
+        let f = fixture(ObjectClass::EC_2P1G1, 1000);
+        let (dropped, finished) = (f.started(), f.started());
+        let Fixture { mem, cont, obj } = f;
+        cont.close(T).unwrap();
+        let calls = mem.calls("daos_obj_list_dkey");
+        drop(dropped);
+        assert_eq!(mem.stats().enumerations_leaked, 1);
+        assert!(matches!(finished.finish(), Err(Error::Closed)));
+        assert_eq!(mem.stats().enumerations_leaked, 2);
+        assert_eq!(mem.calls("daos_obj_list_dkey"), calls);
+        drop(obj);
+    }
+
+    #[test]
+    fn drop_during_a_panic_counts_without_a_call() {
+        let f = fixture(ObjectClass::EC_2P1G1, 1000);
+        let it = f.started();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _it = it;
+            // Unwinds as a panic does, without its message.
+            std::panic::resume_unwind(Box::new(()));
+        }));
+        assert!(r.is_err());
+        assert_eq!((f.calls(), f.left()), (1, (1, 1)));
+    }
+
+    #[test]
+    fn akey_listing_attaches_only_when_the_group_is_degraded() {
+        let f = fixture(ObjectClass::EC_2P1G1, 0);
+        for i in 0..300 {
+            f.obj
+                .put_single(None, b"d", format!("a{i:03}").as_bytes(), b"v")
+                .unwrap();
+        }
+        let calls = || f.mem.calls("daos_obj_list_akey");
+        for (degraded, drained) in [(false, 0), (true, 2)] {
+            f.mem.set_ec_akey_listing_attaches(degraded);
+            let dkey = Key::new(b"d", false).unwrap().to_owned_key();
+            let cur = Cursor::new(f.obj.inner.clone(), ListKind::Akeys(dkey)).unwrap();
+            let mut it = KeyIter { cur };
+            let before = calls();
+            assert_eq!(it.next_batch().unwrap().unwrap().count(), 128);
+            assert_eq!(f.left(), (usize::from(degraded), 0));
+            drop(it);
+            assert_eq!(calls() - before, 1 + drained);
+            assert_eq!(f.left(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn ec_listing_refused_on_other_lines() {
+        let f = fixture(ObjectClass::EC_2P1G1, 1);
+        f.mem.set_line(Line::Other);
+        let kv = object(&f.cont, ObjectType::KvHashed, ObjectClass::EC_2P1G1).id();
+        let kv = f.cont.kv(kv, OpenMode::ReadWrite).unwrap();
+        let tx = f.cont.tx(TxMode::ReadOnly).unwrap();
+        let refused = [
+            f.obj.dkeys().err(),
+            f.obj.akeys(b"key-00000").err(),
+            f.obj.dkeys_in(&tx).err(),
+            f.obj.akeys_in(&tx, b"key-00000").err(),
+            kv.keys().err(),
+            kv.keys_in(&tx).err(),
+        ];
+        for (i, e) in refused.into_iter().enumerate() {
+            match e {
+                Some(Error::Unsupported { what }) => {
+                    assert!(what.ends_with("on this DAOS release"), "{i}: {what}")
+                }
+                other => panic!("{i}: {other:?}"),
+            }
+        }
+        for op in ["daos_obj_list_dkey", "daos_obj_list_akey", "daos_kv_list"] {
+            assert_eq!(f.mem.calls(op), 0);
+        }
+        // Other classes are listed on every line.
+        let plain = object(&f.cont, ObjectType::DkeyLexical, ObjectClass::RP_2G1);
+        assert_eq!(plain.dkeys().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn fork_child_makes_no_call_for_an_attached_listing() {
+        let f = fixture(ObjectClass::EC_2P1G1, 1000);
+        let mut its = Some((f.started(), f.started()));
+        let calls = f.calls();
+        let child = fork_child(|| {
+            let (dropped, finished) = its.take().unwrap();
+            drop(dropped);
+            if !matches!(finished.finish(), Err(Error::Forked { .. })) {
+                return 1;
+            }
+            if f.calls() != calls {
+                return 2;
+            }
+            if f.left() != (2, 0) {
+                return 3;
+            }
+            0
+        });
+        assert_eq!(wait_child(child, Duration::from_secs(30)), 0);
+        let (dropped, finished) = its.take().unwrap();
+        drop(dropped);
+        finished.finish().unwrap();
+        assert_eq!(f.left(), (0, 0));
     }
 }

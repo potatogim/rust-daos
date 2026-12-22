@@ -235,15 +235,9 @@ impl DaosInner {
     fn write_view(&mut self, th: daos_handle_t, cont: [u8; 16], oid: (u64, u64)) -> &mut ObjData {
         self.objs.epoch += 1;
         let epoch = self.objs.epoch;
-        let current = self
-            .objs
-            .conts
-            .entry(cont)
-            .or_default()
-            .objects
-            .get(&oid)
-            .cloned();
         let o = if th.cookie != 0 {
+            let store = self.objs.conts.entry(cont).or_default();
+            let current = store.objects.get(&oid).cloned();
             let t = self
                 .objs
                 .txs

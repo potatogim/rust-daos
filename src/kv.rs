@@ -315,19 +315,27 @@ impl Kv {
         remove_result(&self.inner.cont.native, rc)
     }
 
-    /// The keys (`daos_kv_list`); order unspecified. [`Error::Unsupported`]
-    /// for objects of an erasure-code class.
+    /// The keys (`daos_kv_list`); order unspecified.
+    ///
+    /// [`Error::Unsupported`] for objects of an erasure-code class where
+    /// the crate does not offer it (see the [module docs](crate::obj)), and
+    /// always for `KvLexical` objects of such a class.
+    ///
+    /// On an object of an erasure-code class libdaos can return a key more
+    /// than once. If the keys do not change meanwhile and the listing
+    /// completes without an error, every key is returned. Collect into a set
+    /// when repeats matter.
     pub fn keys(&self) -> Result<KvKeys> {
         Ok(KvKeys {
-            cur: Cursor::new(self.inner.clone(), ListKind::KvKeys)?,
+            cur: Cursor::open(self.inner.clone(), ListKind::KvKeys)?,
         })
     }
 
-    /// The keys as seen by a transaction.
+    /// The keys as seen by a transaction; otherwise as [`Kv::keys`].
     pub fn keys_in<'tx>(&self, tx: &'tx Tx<'tx>) -> Result<TxKvKeys<'tx>> {
         tx.handle_for(&self.inner.cont, false)?;
         Ok(TxKvKeys {
-            cur: Cursor::new(self.inner.clone(), ListKind::KvKeys)?,
+            cur: Cursor::open(self.inner.clone(), ListKind::KvKeys)?,
             tx,
         })
     }
@@ -361,11 +369,30 @@ fn utf8(r: Result<Vec<u8>>) -> Result<String> {
 }
 
 /// Keys of a [`Kv`] without a transaction (`'static`, `Send`).
+///
+/// Dropping the iterator before its end while libdaos keeps memory for it
+/// continues the listing for at most 64 calls, starting no call after 2
+/// seconds; a call that has started is not interrupted, so the drop is
+/// bounded in calls, not in time. Memory still attached after that, or when
+/// the container is closed, stays allocated until the process exits and is
+/// counted in [`Stats::enumerations_leaked`](crate::Stats::enumerations_leaked).
+/// In a fork child the drop makes no call. Use `finish` to run the cleanup
+/// to completion.
 pub struct KvKeys {
     cur: Cursor,
 }
 
 /// Keys of a [`Kv`] inside a transaction.
+///
+/// Dropping the iterator before its end while libdaos keeps memory for it
+/// continues the listing for at most 64 calls, starting no call after 2
+/// seconds; a call that has started is not interrupted, so the drop is
+/// bounded in calls, not in time. Memory still attached after that, or when
+/// the container is closed, stays allocated until the process exits and is
+/// counted in [`Stats::enumerations_leaked`](crate::Stats::enumerations_leaked).
+/// In a fork child the drop makes no call. Use `finish` to run the cleanup
+/// to completion.
+/// The calls of the drop are made outside the transaction.
 pub struct TxKvKeys<'tx> {
     cur: Cursor,
     tx: &'tx Tx<'tx>,
@@ -403,6 +430,21 @@ macro_rules! kv_iter_common {
             pub fn max_key_buffer(mut self, bytes: usize) -> Self {
                 self.cur.max_key_buffer = bytes;
                 self
+            }
+
+            /// Stop this listing and let libdaos free what it keeps for it.
+            ///
+            /// A listing of an erasure-code object can make libdaos keep
+            /// memory attached to the listing position until the listing
+            /// reaches its end, or the end of one group of an object with
+            /// several groups. This call continues the listing without
+            /// returning keys until no such memory is left, with no limit on
+            /// the number of calls. When none is attached it returns at once.
+            /// If an error leaves memory attached, the listing is counted in
+            /// [`Stats::enumerations_leaked`](crate::Stats::enumerations_leaked).
+            /// The calls are made outside any transaction.
+            pub fn finish(self) -> Result<()> {
+                self.cur.finish()
             }
         }
     };
@@ -485,3 +527,91 @@ const _: () = {
     send_sync::<Kv>();
     send::<KvKeys>();
 };
+
+#[cfg(all(test, feature = "mock"))]
+mod tests {
+    use super::*;
+    use crate::cont::ContainerOptions;
+    use crate::mock::MemDfs;
+    use crate::obj::{ClassHints, ObjectClass, DEFAULT_BATCH_BYTES};
+    use crate::tx::TxMode;
+
+    /// Keys of a listing that 64 calls after the first do not end, and the
+    /// keys per call. Miri needs too long for the larger figures.
+    const MANY: usize = if cfg!(miri) { 600 } else { 9000 };
+    const BATCH: u32 = if cfg!(miri) { 8 } else { 128 };
+
+    fn fixture(n: usize) -> (Arc<MemDfs>, Container, Kv) {
+        let mem = Arc::new(MemDfs::new());
+        let c = Container::open_mock(mem.clone(), &ContainerOptions::new("pool", "c")).unwrap();
+        let oid = c
+            .oid_allocator()
+            .next(
+                ObjectType::KvHashed,
+                ObjectClass::EC_2P1G1,
+                ClassHints::default(),
+            )
+            .unwrap();
+        let kv = c.kv(oid, OpenMode::ReadWrite).unwrap();
+        for i in 0..n {
+            kv.put(None, &format!("key-{i:05}"), b"v").unwrap();
+        }
+        (mem, c, kv)
+    }
+
+    fn cursor(kv: &Kv) -> Cursor {
+        Cursor::new(kv.inner.clone(), ListKind::KvKeys).unwrap()
+    }
+
+    #[test]
+    fn kv_keys_drain_like_object_keys() {
+        let (mem, c, kv) = fixture(1000);
+        let calls = || mem.calls("daos_kv_list");
+        let left = || (mem.attached_listings(), mem.stats().enumerations_leaked);
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        for (n, finish) in [(0, false), (1, true)] {
+            let mut keys = KvKeys { cur: cursor(&kv) };
+            assert_eq!(keys.next().unwrap().unwrap(), "key-00000");
+            assert_eq!((calls(), left()), (16 * n + 1, (1, 0)));
+            if finish {
+                keys.finish().unwrap();
+            } else {
+                drop(keys);
+            }
+            assert_eq!((calls(), left()), (16 * n + 8, (0, 0)));
+            let mut keys = TxKvKeys {
+                cur: cursor(&kv),
+                tx: &tx,
+            };
+            assert_eq!(keys.next().unwrap().unwrap(), "key-00000");
+            assert_eq!((calls(), left()), (16 * n + 9, (1, 0)));
+            if finish {
+                keys.finish().unwrap();
+            } else {
+                drop(keys);
+            }
+            assert_eq!((calls(), left()), (16 * n + 16, (0, 0)));
+        }
+        assert_eq!(mem.list_calls_in_transaction(), 2);
+        tx.commit().unwrap();
+
+        // More keys than the drop lists.
+        let (mem, c, kv) = fixture(MANY);
+        let calls = || mem.calls("daos_kv_list");
+        let left = || (mem.attached_listings(), mem.stats().enumerations_leaked);
+        let tx = c.tx(TxMode::ReadOnly).unwrap();
+        let mut keys = KvKeys { cur: cursor(&kv) }.batch_size(BATCH, DEFAULT_BATCH_BYTES);
+        assert!(keys.next().unwrap().is_ok());
+        drop(keys);
+        assert_eq!((calls(), left()), (65, (1, 1)));
+        let mut keys = TxKvKeys {
+            cur: cursor(&kv),
+            tx: &tx,
+        }
+        .batch_size(BATCH, DEFAULT_BATCH_BYTES);
+        assert!(keys.next().unwrap().is_ok());
+        drop(keys);
+        assert_eq!((calls(), left()), (130, (2, 2)));
+        tx.close().unwrap();
+    }
+}

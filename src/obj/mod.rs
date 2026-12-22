@@ -29,10 +29,21 @@
 //! [`KeyIter`] (and [`TxKeyIter`] inside a transaction) lists keys with an
 //! anchor owned by the iterator. The order is unspecified: collect and sort
 //! when it matters; [`Object::query_key`] finds the extreme integer key.
-//! Objects of an erasure-code class are not enumerable in this version
-//! ([`Error::Unsupported`]): libdaos attaches memory to the anchor and frees
-//! it only at the end of the enumeration, with no public call to free it when
-//! an iterator is dropped early.
+//!
+//! For an object of an erasure-code class libdaos keeps memory for a listing
+//! until it reaches its end, or the end of one group of an object with
+//! several. Dropping an iterator early therefore continues the listing for a
+//! limited number of calls, and `finish` does so without a limit
+//! ([`KeyIter`]). A key of such an object can be returned more than once.
+//!
+//! These listings are offered per DAOS release, after they were run on it;
+//! elsewhere they are [`Error::Unsupported`]. This version offers them on no
+//! release yet. Some key types are refused on every release, because libdaos
+//! would return many keys twice or end the process: lexical keys
+//! (`DkeyLexical`, `MultiLexical` and `KvLexical` for dkeys, `AkeyLexical`
+//! and `MultiLexical` for akeys), and akeys when only one of the two levels
+//! has integer keys (`DkeyUint64`, `AkeyUint64`, `KvUint64` and the array
+//! types).
 //!
 //! ```no_run
 //! # fn main() -> daos::Result<()> {
@@ -413,36 +424,43 @@ impl Object {
     }
 
     /// The dkeys (see [`KeyIter`]). [`Error::Unsupported`] for objects of an
-    /// erasure-code class.
+    /// erasure-code class where the crate does not offer it (see the
+    /// [module docs](crate::obj)).
+    ///
+    /// On an object of an erasure-code class libdaos can return a key more
+    /// than once. If the keys do not change meanwhile and the listing
+    /// completes without an error, every key is returned. Collect into a set
+    /// when repeats matter.
     pub fn dkeys(&self) -> Result<KeyIter> {
         Ok(KeyIter {
-            cur: Cursor::new(self.inner.clone(), ListKind::Dkeys)?,
+            cur: Cursor::open(self.inner.clone(), ListKind::Dkeys)?,
         })
     }
 
-    /// The akeys of `dkey`.
+    /// The akeys of `dkey`; otherwise as [`Object::dkeys`].
     pub fn akeys(&self, dkey: &[u8]) -> Result<KeyIter> {
         let k = Key::new(dkey, self.key_types().0)?.to_owned_key();
         Ok(KeyIter {
-            cur: Cursor::new(self.inner.clone(), ListKind::Akeys(k))?,
+            cur: Cursor::open(self.inner.clone(), ListKind::Akeys(k))?,
         })
     }
 
-    /// The dkeys as seen by a transaction.
+    /// The dkeys as seen by a transaction; otherwise as [`Object::dkeys`].
     pub fn dkeys_in<'tx>(&self, tx: &'tx Tx<'tx>) -> Result<TxKeyIter<'tx>> {
         tx.handle_for(&self.inner.cont, false)?;
         Ok(TxKeyIter {
-            cur: Cursor::new(self.inner.clone(), ListKind::Dkeys)?,
+            cur: Cursor::open(self.inner.clone(), ListKind::Dkeys)?,
             tx,
         })
     }
 
-    /// The akeys of `dkey` as seen by a transaction.
+    /// The akeys of `dkey` as seen by a transaction; otherwise as
+    /// [`Object::dkeys`].
     pub fn akeys_in<'tx>(&self, tx: &'tx Tx<'tx>, dkey: &[u8]) -> Result<TxKeyIter<'tx>> {
         tx.handle_for(&self.inner.cont, false)?;
         let k = Key::new(dkey, self.key_types().0)?.to_owned_key();
         Ok(TxKeyIter {
-            cur: Cursor::new(self.inner.clone(), ListKind::Akeys(k))?,
+            cur: Cursor::open(self.inner.clone(), ListKind::Akeys(k))?,
             tx,
         })
     }
