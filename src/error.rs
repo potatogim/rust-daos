@@ -217,7 +217,9 @@ pub enum Error {
     BufferTooSmall {
         /// C function name.
         op: &'static str,
-        /// Bytes needed, as reported by libdaos; 0 when not reported.
+        /// Bytes needed, as reported by libdaos; 0 when not reported. For a
+        /// key listing that asks several shards of an erasure-code object it
+        /// is one more than the length of the key, which libdaos needs there.
         needed: u64,
     },
     /// The operation exists in DAOS but this crate version does not offer it

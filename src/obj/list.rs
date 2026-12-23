@@ -105,7 +105,8 @@ fn check_listing(obj: &ObjInner, kind: &ListKind) -> Result<()> {
 }
 
 /// The native list call for `kind` of `obj`, whose gate `_pass` holds.
-/// Returns the raw rc and the number of keys.
+/// `one`: ask for one key only. Returns the raw rc and the number of keys.
+#[allow(clippy::too_many_arguments)]
 fn list(
     obj: &ObjInner,
     _pass: &Pass<'_>,
@@ -114,8 +115,16 @@ fn list(
     kds: &mut [daos_key_desc_t],
     buf: &mut [u8],
     anchor: &mut daos_anchor_t,
+    one: bool,
 ) -> (i32, u32) {
-    let mut nr = kds.len() as u32;
+    // No more keys than bytes. For many keys of an erasure-code object libdaos
+    // gives each shard a part of the buffer, and ends the process when a
+    // buffer of a few bytes makes that part empty.
+    let mut nr = if one {
+        1
+    } else {
+        kds.len().min(buf.len()) as u32
+    };
     let mut iov = d_iov_t {
         iov_buf: buf.as_mut_ptr().cast(),
         iov_buf_len: buf.len(),
@@ -228,7 +237,7 @@ impl Cursor {
     }
 
     /// One list call. Returns the raw rc and the number of keys.
-    fn call(&mut self, th: daos_handle_t) -> Result<(i32, u32)> {
+    fn call(&mut self, th: daos_handle_t, one: bool) -> Result<(i32, u32)> {
         let pass = self.obj.enter()?;
         Ok(list(
             &self.obj,
@@ -238,32 +247,42 @@ impl Cursor {
             &mut self.kds,
             &mut self.buf,
             &mut self.anchor,
+            one,
         ))
     }
 
-    /// A larger buffer after `DER_KEY2BIG`. `rounds` counts these results
-    /// since the last progress.
-    fn grow(&mut self, rounds: &mut u32) -> Result<()> {
+    /// A larger buffer after `DER_KEY2BIG`, up to the limit. At the limit
+    /// `one` is set for a listing that asks several shards: asked for one key,
+    /// libdaos does not divide the buffer between them. `rounds` counts these
+    /// results since the last progress.
+    fn grow(&mut self, rounds: &mut u32, one: &mut bool) -> Result<()> {
         let op = self.kind.op();
         *rounds += 1;
         if *rounds > MAX_KEY2BIG_ROUNDS {
             return Err(self.obj.cont.noted(Error::daos(op, KEY2BIG)));
         }
-        // The reported size is a hint only; the new capacity is strictly
-        // larger than both the old one and the hint.
+        // The reported size is a hint only; the new capacity is larger than
+        // the old one, and than the hint where the limit allows it.
         let needed = self.kds[0].kd_key_len;
-        let base = (self.buf.len() as u64).max(needed);
-        let cap = base.checked_mul(2).and_then(|c| usize::try_from(c).ok());
-        match cap {
-            Some(c) if c <= self.max_key_buffer => {
-                self.buf = vec![0; c];
-                Ok(())
+        let (len, limit) = (self.buf.len() as u64, self.max_key_buffer as u64);
+        let several_shards = self.anchor.da_sub_anchors != 0;
+        if needed <= limit.max(len) {
+            let cap = len.max(needed).saturating_mul(2).min(limit);
+            if cap > len {
+                self.buf = vec![0; cap as usize];
+                return Ok(());
             }
-            _ => Err(Error::BufferTooSmall {
-                op,
-                needed: needed.max(self.buf.len() as u64 + 1),
-            }),
+            if !*one && several_shards {
+                *one = true;
+                return Ok(());
+            }
         }
+        // The client merges the keys of several shards itself, and does not
+        // take one that fills the buffer exactly.
+        Err(Error::BufferTooSmall {
+            op,
+            needed: needed.saturating_add(several_shards.into()).max(len + 1),
+        })
     }
 
     /// Refill until a batch with at least one key arrives or the end is
@@ -278,6 +297,7 @@ impl Cursor {
         let th = tx::th(tx, &self.obj.cont, false)?;
         let op = self.kind.op();
         let mut key2big = 0;
+        let mut one = false;
         let mut empty = 0;
         // libdaos lists one group of the object after another. A group
         // without a key ends in an empty batch with the anchor at a shard of
@@ -285,10 +305,10 @@ impl Cursor {
         // object of any number of groups comes to an end here.
         let mut shard = self.anchor.da_shard;
         loop {
-            let (rc, nr) = self.call(th)?;
+            let (rc, nr) = self.call(th, one)?;
             tx::note(tx, rc);
             if rc == KEY2BIG {
-                self.grow(&mut key2big)?;
+                self.grow(&mut key2big, &mut one)?;
                 continue;
             }
             if rc != 0 {
@@ -396,6 +416,7 @@ impl Listing for Cursor {
     fn run_out(&mut self, budget: &mut Budget) -> Result<()> {
         let op = self.kind.op();
         let mut key2big = 0;
+        let mut one = false;
         let mut empty = 0;
         while self.holds_memory() && budget.take() {
             let pass = self.obj.enter()?;
@@ -410,16 +431,18 @@ impl Listing for Cursor {
                 &mut self.kds,
                 &mut self.buf,
                 &mut self.anchor,
+                one,
             );
             drop(pass);
             if rc == KEY2BIG {
-                self.grow(&mut key2big)?;
+                self.grow(&mut key2big, &mut one)?;
                 continue;
             }
             if rc != 0 {
                 return Err(self.obj.cont.noted(Error::daos(op, rc)));
             }
             key2big = 0;
+            one = false;
             self.ended = self.anchor.is_eof();
             if nr > 0 {
                 empty = 0;
@@ -913,6 +936,80 @@ mod tests {
                 assert_eq!(got.unwrap().len(), n);
                 assert_eq!((f.calls(), f.left()), (201, (0, 0)));
             }
+        }
+    }
+
+    #[test]
+    fn whole_buffer_limit_is_used() {
+        let (ec5, ec3) = (ObjectClass::EC_4P1G1, ObjectClass::EC_2P1G1);
+        // Class, key length, batch size, limit; the last one needs a request
+        // for one key.
+        for (class, len, batch, limit) in [
+            (ObjectClass::RP_2G1, 100, (4, 16), 100),
+            (ec3, 64, (4, 64), 96),
+            (ec5, 100, (128, 128), 192),
+            (ec5, 100, (128, 128), 128),
+        ] {
+            let f = fixture(class, 0);
+            for i in 0..5 {
+                let key = vec![b'a' + i; len];
+                f.obj.put_single(None, &key, b"a", b"v").unwrap();
+            }
+            let keys = || {
+                let it = f.keys().batch_size(batch.0, batch.1);
+                it.max_key_buffer(limit)
+            };
+            let got: Result<Vec<_>> = keys().collect();
+            assert_eq!(got.unwrap().len(), 5, "{class:?} {limit}");
+            for finish in [false, true] {
+                let mut it = keys();
+                assert_eq!(it.next().unwrap().unwrap().len(), len);
+                if finish {
+                    it.finish().unwrap();
+                } else {
+                    drop(it);
+                }
+                assert_eq!(f.left(), (0, 0), "{class:?} {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn key_over_the_buffer_limit_names_a_size_that_is_enough() {
+        for (class, enough) in [(ObjectClass::RP_2G1, 100), (ObjectClass::EC_4P1G1, 101)] {
+            let f = fixture(class, 0);
+            f.obj.put_single(None, &[b'x'; 100], b"a", b"v").unwrap();
+            let first = |limit| {
+                let it = f.keys().batch_size(128, 16);
+                it.max_key_buffer(limit).next().unwrap()
+            };
+            for limit in [16, 99, enough - 1] {
+                match first(limit) {
+                    Err(Error::BufferTooSmall { needed, .. }) => {
+                        assert_eq!(needed, enough as u64, "{class:?} {limit}")
+                    }
+                    other => panic!("{class:?} {limit}: {other:?}"),
+                }
+            }
+            assert_eq!(first(enough).unwrap().len(), 100);
+        }
+        // Akeys of an erasure-code object come from one shard, or from
+        // several when its group has lost one.
+        let f = fixture(ObjectClass::EC_2P1G1, 0);
+        f.obj.put_single(None, b"d", &[b'x'; 100], b"v").unwrap();
+        for (degraded, enough) in [(false, 100), (true, 101)] {
+            f.mem.set_ec_akey_listing_attaches(degraded);
+            let first = |limit| {
+                let dkey = Key::new(b"d", false).unwrap().to_owned_key();
+                let cur = Cursor::new(f.obj.inner.clone(), ListKind::Akeys(dkey)).unwrap();
+                let it = KeyIter { cur }.batch_size(4, 16);
+                it.max_key_buffer(limit).next().unwrap()
+            };
+            match first(99) {
+                Err(Error::BufferTooSmall { needed, .. }) => assert_eq!(needed, enough),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(first(enough as usize).unwrap().len(), 100);
         }
     }
 

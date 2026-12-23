@@ -44,7 +44,7 @@ pub(super) struct Watched {
     pub(super) in_transaction: u64,
 }
 
-fn position(anchor: &daos_anchor_t) -> usize {
+pub(super) fn position(anchor: &daos_anchor_t) -> usize {
     let mut at = [0u8; 8];
     at.copy_from_slice(&anchor.da_buf[..8]);
     u64::from_le_bytes(at) as usize

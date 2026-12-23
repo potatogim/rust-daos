@@ -20,7 +20,7 @@ use std::ffi::{c_char, c_int, CStr};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::daos::{DaosInner, DER_EXIST, DER_INVAL, DER_NONEXIST, DER_NO_HDL, DER_NO_PERM};
-use super::listing::Listings;
+use super::listing::{self, Listings};
 use crate::obj::ObjectId;
 use crate::sys::{
     self, d_iov_t, d_sg_list_t, daos_anchor_t, daos_array_iod_t, daos_handle_t, daos_iod_t,
@@ -710,6 +710,27 @@ impl DaosInner {
         }
         let max = *nr as usize;
         let view = self.read_view(th, cont, oid);
+        // Of many keys libdaos asks each shard for a part, with a part of
+        // the buffer. It ends the process in an assertion when that part has
+        // no bytes, and a key that does not fit it is too big.
+        let shards = ObjectId::new(lo, hi)
+            .geometry()
+            .map_or(1, |g| g.shards_per_group as usize);
+        if attaches && shards > 2 && max >= shards * 4 {
+            let part = (cap / (shards / 2)).next_multiple_of(64);
+            assert!(part > 0, "{cap} bytes for {shards} shards");
+            let at = listing::position(anchor);
+            let first = match &dkey {
+                None => view.and_then(|o| o.dkeys.keys().nth(at)),
+                Some(d) => view.and_then(|o| o.dkeys.get(d)?.keys().nth(at)),
+            };
+            if let Some(key) = first.filter(|k| k.len() > part) {
+                // SAFETY: at least one descriptor.
+                unsafe { (*kds).kd_key_len = key.len() as u64 };
+                *nr = 0;
+                return -DER_KEY2BIG;
+            }
+        }
         let page = match &dkey {
             None => match view.map(|o| &o.dkeys) {
                 Some(m) => listings.page(anchor, m.keys(), m.len(), max, cap),

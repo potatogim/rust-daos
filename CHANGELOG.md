@@ -341,6 +341,9 @@ minor-version change and are listed here.
 ### Fixed
 - `Object::dkeys` and `Kv::keys` of an object spread over many groups (`SX`,
   for example) failed with `DER_IO` when 64 groups in a row held no key.
+- A key listing whose buffer was too small ended with `BufferTooSmall` when
+  twice the size was over `max_key_buffer`, also for a key that fits the
+  limit. It now goes up to the limit.
 
 ### Unchanged on purpose
 - `is_not_found`, `is_already_exists`, `is_permission_denied`, `is_busy`,
