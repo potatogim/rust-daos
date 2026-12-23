@@ -338,6 +338,10 @@ minor-version change and are listed here.
   count one, and a probe of a connection the caller retired before counts
   none.
 
+### Fixed
+- `Object::dkeys` and `Kv::keys` of an object spread over many groups (`SX`,
+  for example) failed with `DER_IO` when 64 groups in a row held no key.
+
 ### Unchanged on purpose
 - `is_not_found`, `is_already_exists`, `is_permission_denied`, `is_busy`,
   `is_tx_restart` and `is_no_handle` answer exactly as in 0.1 for every DER

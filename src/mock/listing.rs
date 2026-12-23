@@ -34,6 +34,10 @@ pub(super) struct Watched {
     pub(super) ec_akeys: bool,
     /// Keys of one group.
     pub(super) group_keys: Option<usize>,
+    /// Groups without a key before the first key of every listing.
+    pub(super) empty_groups: u16,
+    /// List calls return no key and move nothing.
+    pub(super) stalled: bool,
     /// The result of the next call that starts a listing and attaches.
     pub(super) fail_first: Option<c_int>,
     /// List calls that named a transaction.
@@ -85,6 +89,19 @@ impl Listings {
     ) -> Result<Vec<&'k [u8]>, u64> {
         let attached = anchor.da_sub_anchors != 0;
         let start = position(anchor);
+        #[cfg(all(test, feature = "mock"))]
+        if self.watched.lock().unwrap().stalled {
+            return Ok(Vec::new());
+        }
+        if start == 0 && anchor.da_shard < self.empty_groups() {
+            // As libdaos ends a group: no key, not the end, and the anchor
+            // at a shard of the next group.
+            anchor.da_shard += 1;
+            if attached {
+                self.clear(anchor);
+            }
+            return Ok(Vec::new());
+        }
         let group_end = match self.group_keys() {
             Some(n) if attached => (start / n + 1) * n,
             _ => total,
@@ -135,6 +152,18 @@ impl Listings {
         #[cfg(not(all(test, feature = "mock")))]
         {
             None
+        }
+    }
+
+    /// Groups without a key before the first key, when a test set them.
+    fn empty_groups(&self) -> u16 {
+        #[cfg(all(test, feature = "mock"))]
+        {
+            self.watched.lock().unwrap().empty_groups
+        }
+        #[cfg(not(all(test, feature = "mock")))]
+        {
+            0
         }
     }
 

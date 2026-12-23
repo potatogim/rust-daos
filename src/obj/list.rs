@@ -59,7 +59,7 @@ pub const DEFAULT_BATCH_BYTES: usize = 64 << 10;
 pub const DEFAULT_MAX_KEY_BUFFER: usize = 16 << 20;
 /// Consecutive `DER_KEY2BIG` results without progress before giving up.
 const MAX_KEY2BIG_ROUNDS: u32 = 8;
-/// Consecutive empty refills without the end before giving up.
+/// Consecutive empty refills in one group of the object before giving up.
 const MAX_EMPTY_ROUNDS: u32 = 64;
 const KEY2BIG: i32 = -2012;
 const DER_IO: i32 = -2001;
@@ -279,6 +279,11 @@ impl Cursor {
         let op = self.kind.op();
         let mut key2big = 0;
         let mut empty = 0;
+        // libdaos lists one group of the object after another. A group
+        // without a key ends in an empty batch with the anchor at a shard of
+        // the next group, which is progress; the numbers only rise, so an
+        // object of any number of groups comes to an end here.
+        let mut shard = self.anchor.da_shard;
         loop {
             let (rc, nr) = self.call(th)?;
             tx::note(tx, rc);
@@ -310,6 +315,11 @@ impl Cursor {
             }
             if self.ended {
                 return Ok(false);
+            }
+            if self.anchor.da_shard > shard {
+                shard = self.anchor.da_shard;
+                empty = 0;
+                continue;
             }
             empty += 1;
             if empty >= MAX_EMPTY_ROUNDS {
@@ -890,6 +900,48 @@ mod tests {
             drop(it);
             assert_eq!(calls() - before, 1 + drained);
             assert_eq!(f.left(), (0, 0));
+        }
+    }
+
+    #[test]
+    fn groups_without_keys_are_passed() {
+        for class in [ObjectClass::EC_2P1G1, ObjectClass::SX] {
+            for n in [0, 3] {
+                let f = fixture(class, n);
+                f.mem.set_empty_groups(200);
+                let got: Result<Vec<_>> = f.keys().collect();
+                assert_eq!(got.unwrap().len(), n);
+                assert_eq!((f.calls(), f.left()), (201, (0, 0)));
+            }
+        }
+    }
+
+    #[test]
+    fn listing_without_progress_fails_after_64_calls() {
+        let io = |r: Result<()>| match r {
+            Err(Error::Daos { code, .. }) => assert_eq!(code.value(), -DER_IO),
+            other => panic!("{other:?}"),
+        };
+        for (class, attached) in [(ObjectClass::EC_2P1G1, 1), (ObjectClass::SX, 0)] {
+            let f = fixture(class, 1000);
+            f.mem.set_empty_groups(3);
+            // The groups passed first do not count.
+            let mut it = f.keys();
+            it.next().unwrap().unwrap();
+            assert_eq!(f.calls(), 4);
+            f.mem.stall_listings(true);
+            let rest: Result<Vec<_>> = it.by_ref().collect();
+            io(rest.map(drop));
+            assert_eq!((f.calls(), f.left()), (4 + 64, (attached, 0)));
+            // Nor does finish go on for ever.
+            let done = it.finish();
+            if attached == 1 {
+                io(done);
+                assert_eq!((f.calls(), f.left()), (4 + 128, (1, 1)));
+            } else {
+                done.unwrap();
+                assert_eq!(f.calls(), 4 + 64);
+            }
         }
     }
 

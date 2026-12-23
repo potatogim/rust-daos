@@ -869,6 +869,19 @@ impl MemDfs {
         self.listings.watched.lock().unwrap().group_keys = keys.filter(|n| *n > 0);
     }
 
+    /// Put `groups` groups without a key before the first key of every
+    /// listing: each takes one call, which returns no key and moves on.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn set_empty_groups(&self, groups: u16) {
+        self.listings.watched.lock().unwrap().empty_groups = groups;
+    }
+
+    /// Make list calls return no key and leave the anchor where it is.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn stall_listings(&self, on: bool) {
+        self.listings.watched.lock().unwrap().stalled = on;
+    }
+
     /// List calls of objects and key-value objects made with a transaction
     /// handle so far, without those refused by [`MemDfs::fail_next`].
     #[cfg(all(test, feature = "mock"))]
