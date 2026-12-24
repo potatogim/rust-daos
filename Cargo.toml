@@ -47,6 +47,10 @@ name = "mem_eq"
 required-features = ["mock", "eq"]
 
 [[test]]
+name = "eq_alloc"
+required-features = ["mock", "eq"]
+
+[[test]]
 name = "process"
 harness = false
 required-features = ["mock"]
@@ -67,6 +71,10 @@ harness = false
 [[test]]
 name = "real_daos_obj"
 harness = false
+
+[[example]]
+name = "bench"
+required-features = ["eq"]
 
 [package.metadata.docs.rs]
 all-features = true
