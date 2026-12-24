@@ -69,3 +69,9 @@
 //!     o.update(b"d").single(b"a", b"v").execute().unwrap();
 //! }
 //! ```
+
+/// The examples of the README. One of them runs on an event queue of the
+/// in-memory backend, so they are built with both features only.
+#[cfg(all(feature = "mock", feature = "eq"))]
+#[doc = include_str!("../README.md")]
+struct Readme;

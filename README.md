@@ -1,7 +1,8 @@
 # daos
 
 A Rust client for DAOS: the DAOS File System (DFS, POSIX containers) and the
-DAOS object, key-value, array and transaction APIs.
+DAOS object, key-value, array and transaction APIs, with blocking calls and,
+behind a feature, asynchronous I/O on DAOS event queues.
 
 `daos` loads `libdfs.so` at run time with `dlopen` and reaches libdaos through
 it. There is no build-time dependency on DAOS: the crate compiles on any Linux
@@ -13,8 +14,10 @@ DAOS Foundation or the daos-stack project. If the DAOS project would like to
 take over the `daos` crate name, the maintainer will gladly transfer it.
 
 Scope: DFS files and directories, and the DAOS pool, container, object,
-key-value, array and transaction APIs, all with blocking calls. Both layers
-share one pool and container connection when used together. The client
+key-value, array and transaction APIs. These calls block; feature `eq`
+(experimental) adds event queues for reads and writes of files, arrays,
+key-value pairs and single values. Both layers share one pool and container
+connection when used together. The client
 libraries are loaded at run time, so nothing of DAOS is needed to build. The
 crate is licensed MIT OR Apache-2.0. Other Rust DAOS bindings exist
 (`daos-rs`, `daoxide`); they wrap the object API with link-time bindings and
@@ -30,7 +33,7 @@ Supported DAOS client libraries:
 | 2.6.4 | Tested: full integration suite against a DAOS 2.6.4 system (2.6.4 client and server). | Tested on DAOS 2.6.4 (five engines in three fault domains) with the same classes and redundancy factors. |
 | 2.6.0 to 2.6.3 | Loading verified with the 2.6.0 client (all symbols resolve, `daos_init` reached; no `daos_reinit` before 2.6.4); layout verified by the ABI probe against the 2.6.0 headers; I/O not run. | Declarations and prototypes verified by the ABI probe and the header check against the 2.6.0 headers; not run. |
 
-Tested: the DFS calls added after 0.1, by library line. The crate tells the
+Tested: the calls added after 0.1, by library line. The crate tells the
 lines apart by two functions it looks for at load (`daos_reinit`, from
 2.6.4, and `dfs_connect_snap`, from 2.8); two releases of one line cannot be
 told apart.
@@ -40,14 +43,25 @@ told apart.
 | Consistency modes, `rename`, `rename_dir`, `file_type`, `read_dir_plus`, `layout`, `attributes`, `write_with` | Run against DAOS 2.8.1 (three and five engines). | Run against DAOS 2.6.4 (five engines). | Offered; not run. |
 | `create_dir_with`, `set_dir_defaults`, `ContainerCreate::hints` | Run against DAOS 2.8.1; an erasure-code class is accepted as the default of a directory. | Run against DAOS 2.6.4; an erasure-code default is refused. | Refused with `Unsupported`. |
 | `File::set_len`, `File::punch` | Run against DAOS 2.8.1. Sizes one byte past the start of a chunk are refused on every line. | Run against DAOS 2.6.4, with the same refusal. | Refused with `Unsupported`. |
-| Key listings of erasure-code objects (`Object::dkeys`, `akeys`, `Kv::keys`) and `read_dir_plus` of erasure-code directories | Run against DAOS 2.8.1 (five engines) with `EC_2P1G1`, `EC_2P1G2` and `EC_4P1G1`. | Run against DAOS 2.6.4 (five engines) with the same classes; not run on 2.6.5. | Refused with `Unsupported`. |
+| Key listings of erasure-code objects (`Object::dkeys`, `akeys`, `Kv::keys`) | Run against DAOS 2.8.1 (five engines): `dkeys` with `EC_2P1G1`, `EC_2P1G2` and `EC_4P1G1`, `akeys` with `EC_2P1G1`, `Kv::keys` with `EC_2P1G1` and `EC_4P1G1`. | Run against DAOS 2.6.4 (five engines) with the same classes for each; not run on 2.6.5. | Refused with `Unsupported`. |
+| `read_dir_plus` of erasure-code directories | Run against DAOS 2.8.1 (five engines) with `EC_2P1G1`. | Run against DAOS 2.6.4 (five engines) with `EC_2P1G1`; not run on 2.6.5. | Refused with `Unsupported`. |
+| Event queues (feature `eq`): file, array, key-value and single-value operations | Run against DAOS 2.8.1 (three and five engines). | Run against DAOS 2.6.4 (five engines); not run on 2.6.5. | Offered; not run. |
 
-Replication (`RP_2*`, `RP_3*`), the erasure-code classes `EC_2P1G1`, `EC_2P1G2`
-and `EC_4P1G1`, and redundancy at rank and at node level were run on DAOS 2.6.4
-and 2.8.1 systems with five engines in three fault domains. The cases that need
-several engines are in the suite and run only with `--ignored` (see
-`tests/README.md`); the CI system has one engine and does not run them. Other
-erasure-code classes, and a rebuild after the loss of an engine, are untested.
+The object calls were run with replication (`RP_2*`, `RP_3*`), the
+erasure-code classes `EC_2P1G1`, `EC_2P1G2` and `EC_4P1G1`, and redundancy at
+rank and at node level, on DAOS 2.6.4 and 2.8.1 systems with five engines in
+three fault domains. I/O through event queues was run there on files and
+objects of `RP_2G1`, `RP_2GX`, `RP_3G1`, `EC_2P1G1`, `EC_2P1GX` and
+`EC_4P1G1`.
+One of the five engines was also killed while queues wrote to files. On
+`RP_2G1` and `EC_2P1G1` no write failed and all data read back correctly; the
+slowest of the writes in flight at that moment took 60 to 120 seconds. On
+`SX` writes failed, the first of them with `EIO`; every submitted write
+ended, `Eq::close` succeeded and `daos::shutdown` found nothing left open.
+
+The cases that need several engines are in the suite and run only with
+`--ignored` (see `tests/README.md`); the CI system has one engine and does
+not run them. Other erasure-code classes are untested.
 
 Differences seen between the 2.6.4 and 2.8.1 runs, none of which needed a
 change in the crate: `LibraryInfo::has_connect_snap` is false on 2.6;
@@ -59,6 +73,51 @@ in its source; it was not tested); and libdfs maps
 `DER_NOTSUPPORTED` to `EIO` in 2.6.0 (`ENOTSUP` from 2.6.4), so callers
 should not tell those cases apart by errno (from `daos_der2errno` in the
 headers; not triggered by the suite).
+
+## Upgrading from 0.1
+
+Signatures of 0.1 are unchanged. What can behave differently in a program
+that is only recompiled:
+
+- Key queries (`Object::query_key`, `max_dkey_u64`, `max_recx`) whose answer
+  the library cannot be relied on for are `Error::Unsupported` and make no
+  call. When nothing is found they return `None`; `max_dkey_u64` of an object
+  without dkeys returned `Some(0)` before. The table under "Objects" says
+  which queries are passed on.
+- `Array::set_size` refuses sizes one cell past the start of a chunk (`1` and
+  `k * chunk_size + 1`) with `Unsupported`: libdaos before 2.8.1 keeps cells
+  behind such a size and overwrites the last one that was to stay.
+- `Object::punch_dkeys` with several keys works on a DAOS system, where 0.1
+  failed with `DER_INVAL` and removed nothing. It is one call per key: when
+  one fails, the keys before it are gone. Use a transaction, and abort it on
+  an error, when all or none are to go.
+- Key listings of erasure-code objects, which 0.1 refused, are offered on
+  DAOS 2.6.4 and newer. They can return a key more than once.
+- Dropping a listing of an erasure-code object or directory before its end
+  can make up to 64 more list calls.
+- A default mount of a container created in the balanced mode works; it was
+  `EPERM`.
+- A libdaos call that fails with `DER_NO_HDL`, because the servers forgot a
+  pool or container handle, marks the connection, and the next connect of the
+  same name asks the servers and replaces it when they confirm the loss; 0.1
+  kept returning the dead one. A DFS call marks nothing: a program that makes
+  only DFS calls asks with `Dfs::probe`, which retires what is gone.
+- `Error::Busy` has a new field, `async_in_flight`, and `Error` new variants.
+  Both were declared `#[non_exhaustive]`, so matches keep compiling.
+- The crate can start a helper thread, at the first `close_all` or
+  `shutdown` or when a file is closed while an asynchronous operation uses
+  it. Without those calls and without feature `eq` it starts none.
+- In the in-memory backend, reads in a transaction see committed data only,
+  as in DAOS.
+
+The CHANGELOG has the complete list.
+
+Object ids saved by a program of version 0.1.0 or 0.1.1 need a look when it
+made objects of type `MultiHashed` in POSIX containers, or `KvHashed` in
+Python containers. One with `lo` 0 can be the superblock of DFS or the root
+dictionary of PyDAOS. This version hands out no such id, but it opens a saved
+one like any other. Never punch or destroy such an object; the entry on
+`alloc_oids` under "Fixed" in the CHANGELOG says how to move off it.
 
 ## Requirements at run time
 
@@ -166,11 +225,12 @@ cargo run --example kv -- tank objects
 | `Container::kv`, `Kv::put`, `get`, `get_into`, `remove`, `keys` | Key-value objects (`daos::kv`). |
 | `Container::array_create`, `array_open`, `Array::write_at`, `read_at`, `size`, `punch` | Arrays (`daos::array`). |
 | `Container::tx`, `transaction`, `snapshot_tx`, `Tx::commit` | Transactions (`daos::tx`). |
+| `Eq::read_at`, `write_at`, `array_read_at`, `array_write_at`, `kv_get`, `kv_put`, `kv_remove`, `fetch_single`, `update_single`; `Op`, `Timeout` | Asynchronous I/O (`daos::eq`, feature `eq`, see "Asynchronous I/O"). |
 | `close_all`, `shutdown`, `stats` | Close every handle, refuse new connects for good, read counters (see "Closing everything"). |
 | `generation`, `is_retired`, `retire` on `Dfs`, `Container`, `Pool`; `probe` on `Dfs`, `Container` | Find a handle the servers forgot and stop sharing it (see "When the servers forget a handle"). |
 
 Paths are absolute inside the container and are given as `&str` (UTF-8);
-names that are not UTF-8 can be listed but not addressed in v0.1. They are
+names that are not UTF-8 can be listed but not addressed. They are
 normalised: repeated slashes collapse, `.` is dropped, `..` resolves
 lexically and never climbs above `/`. See `daos::path::normalize`. File
 operations refuse a path that ends with `/`, `/.` or `/..`. `DirEntry::path`
@@ -229,12 +289,14 @@ Neither follows a symbolic link in the last component: a link is
 
 `Dfs::read_dir_plus` returns each entry with its `Metadata`
 (`dfs_readdirplus`), 128 per call: the lookups and size queries still happen
-inside libdfs, but in one call per batch. In one measurement on DAOS 2.8.1
-with three engines, 300 entries took 68 ms this way and 108 ms with one
-`metadata` call each. When libdfs fails inside a batch, it has already moved
-past it, so the iterator returns the error once and ends; list again to
-retry. A directory whose own object class is an erasure-code class is
-refused with `Unsupported` on a library older than DAOS 2.6.4.
+inside libdfs, but in one call per batch. How much that saves depends on the
+system: in one measurement on DAOS 2.8.1 with three engines, 300 entries took
+68 ms this way and 108 ms with one `metadata` call each; in another with
+20,000 entries both took about 0.3 ms per entry, `file_type_of` half of that,
+and the names alone 2 microseconds. When libdfs fails inside a batch, it has
+already moved past it, so the iterator returns the error once and ends; list
+again to retry. A directory whose own object class is an erasure-code class
+is refused with `Unsupported` on a library older than DAOS 2.6.4.
 
 ### Paths and symbolic links
 
@@ -399,7 +461,7 @@ would damage the tree:
 | Directory to an absent name or over an empty directory | moved; needs `Dtx`, else `Unsupported` |
 | File over a directory, directory over anything else | `EISDIR`, `ENOTDIR` |
 | Directory into itself (compared by object id after links) | `EINVAL` |
-| A symbolic link as source, or as the entry to replace | `Unsupported` |
+| A symbolic link as source, or as the entry that a file would replace | `Unsupported` |
 
 What to know:
 
@@ -659,6 +721,10 @@ Things to know:
 - `ObjectClass::from_name` and `name` use the library loaded by `init`;
   `Container::class_from_name` and `class_name` use the container's own
   library or in-memory backend.
+- `batch_size` sets how many keys and bytes one list call may return (128 keys
+  and 64 KiB by default). On an object of class `SX` with 100,000 keys, 512
+  keys and 256 KiB listed 1.6 times as many keys per second as the default;
+  1,024 keys and 1 MiB were no faster than that.
 - Key iterators of an erasure-code object can return a key more than once.
   A drop before the end makes up to 64 more list calls, and `finish` as many
   as it takes, so that libdaos frees the memory it keeps for the listing;
@@ -677,9 +743,11 @@ are strings without NUL. An absent key and an empty value both read as
 are used through the object API with `u64_key` and `daos::kv::KV_AKEY`.
 
 `daos::array::Array` works in cells. A request of zero cells makes no DAOS
-call. Byte arrays (`ArrayByte`) report exact read counters and zero-fill
+call. Byte arrays (`ArrayByte`) report how many cells were read and zero-fill
 holes; other arrays report no counters (`ArrayRead::counts()` is `None`) and
-leave holes untouched. `array_open_with_attr` needs the cell and chunk size
+leave holes untouched. Through a snapshot the counters of a byte array can
+follow its latest size, and a hole can be left untouched (see the
+documentation of `daos::array`). `array_open_with_attr` needs the cell and chunk size
 the array was always used with; other values corrupt the view of the data
 and cannot be detected.
 
@@ -687,11 +755,20 @@ and cannot be detected.
 
 `Container::transaction(mode, |tx| ...)` opens a transaction, runs the
 closure, commits, and restarts on `DER_TX_RESTART` (without a limit unless
-`transaction_with` sets one). Every data call takes `tx: Option<&Tx>`. A `Tx`
-is neither `Send` nor `Sync`: DAOS does not support the operations of one
-transaction from several threads. `Container::snapshot_tx(epoch)` reads a
-snapshot made with `create_snapshot`; named snapshots are not offered (the
-DAOS client returns `DER_NOSYS` for them).
+`transaction_with` sets one). The blocking object, key-value and array calls
+take `tx: Option<&Tx>`; DFS calls and operations of an event queue take no
+transaction. A `Tx` is neither `Send` nor `Sync`: DAOS does not support the
+operations of one transaction from several threads.
+`Container::snapshot_tx(epoch)` reads a snapshot made with `create_snapshot`;
+named snapshots are not offered (the DAOS client returns `DER_NOSYS` for
+them).
+
+A read in a transaction does not see what the same transaction wrote, and
+`Array::set_size` looks at the array in the same way. After a write in the
+same transaction it can return `Ok` and still leave cells of that write
+behind the new end, so that the array is larger than asked for after the
+commit, or put a zero over the new last cell. Set the size first and write
+after it, or commit the writes before.
 
 ## Asynchronous I/O (feature `eq`, experimental)
 
@@ -708,19 +785,56 @@ of its blocking call (`File::read_at`, `File::write_all_at`,
 `Kv::remove`, `Object::get_single` and `Object::put_single` with no
 transaction). An empty buffer given to `kv_get` or `fetch_single` asks for
 the size of the value, and a buffer that is too small comes back with
-`Error::BufferTooSmall`. A `kv_remove` has no buffer. A queue works with the in-memory
-backend and with a loaded DAOS library; file reads and writes through a
-queue were run against DAOS 2.8.1.
+`Error::BufferTooSmall`. A `kv_remove` has no buffer. A queue works with the
+in-memory backend and with a loaded DAOS library.
 
-```rust,ignore
-use daos::eq::{Eq, EqOptions, Waited};
-let eq = Eq::new_mock(mem.clone(), &EqOptions::new())?;
-let op = eq.read_at(&file, vec![0u8; 4096], 0).map_err(|r| r.error)?;
-if let Waited::Done(done) = op.wait(std::time::Duration::from_secs(5)) {
-    let n = done.result?; // the bytes read, as File::read_at
-    let buf = done.buf; // the buffer, handed back
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+
+use daos::eq::{Done, Eq, EqOptions, Op, Waited};
+use daos::mock::MemDfs;
+use daos::Dfs;
+
+/// Waits until the operation has ended. One `wait` can end before that; it
+/// gives the operation back then.
+fn ended<T, B>(mut op: Op<T, B>) -> Result<Done<T, B>, daos::Error> {
+    loop {
+        match op.wait(Duration::from_secs(5)) {
+            Waited::Done(done) => return Ok(done),
+            Waited::Pending(same) => op = same,
+            Waited::Lost(e) => return Err(e),
+        }
+    }
+}
+
+fn main() -> Result<(), daos::Error> {
+    // The in-memory backend. With DAOS: `daos::init`, `Dfs::connect`, `Eq::new`.
+    let mem = Arc::new(MemDfs::new());
+    let dfs = Dfs::connect_mock(mem.clone())?;
+    let file = dfs.create("/sample")?;
+    let eq = Eq::new_mock(mem, &EqOptions::new())?;
+
+    // Two writes at once; `.await` works as well as `wait`.
+    let first = eq.write_at(&file, vec![1u8; 4096], 0).map_err(|r| r.error)?;
+    let second = eq.write_at(&file, vec![2u8; 4096], 4096).map_err(|r| r.error)?;
+    // The read needs both of them, so it starts when they have succeeded.
+    ended(first)?.result?;
+    ended(second)?.result?;
+
+    let read = eq.read_at(&file, vec![0u8; 8192], 0).map_err(|r| r.error)?;
+    let done = ended(read)?;
+    assert_eq!(done.result?, 8192); // the bytes read, as File::read_at
+    assert_eq!(done.buf[4096], 2); // the buffer, handed back
+    eq.close(Duration::from_secs(5))
 }
 ```
+
+Operations of a queue run side by side and in no order: one that needs the
+result of another is submitted after that one has ended. Wait for every write
+whose outcome matters. An `Op` that is dropped goes on, but nobody is told
+its error, and `Eq::close` waits for the operations without returning their
+errors (`EqStats::failed` counts them).
 
 `Eq::new_mock(backend, &EqOptions::new())` makes a queue. `EqOptions` sets
 who reaps (`Reaper::Thread`, the default: one thread per queue, named
@@ -757,9 +871,10 @@ again, so it depends on progress.
 
 A timeout or a drop ends the wait, not the I/O: nothing can be cancelled.
 An operation keeps its buffer, its file and mount (or its object handle and
-container), and one slot of `max_in_flight` until the library completes it, also when its `Op` was
-dropped (`Op::abandon` says so in the code); `Eq::abandoned()`,
-`Eq::in_flight()` and `EqStats::oldest_in_flight` show such operations.
+container), and one slot of `max_in_flight` until the library completes it,
+also when its `Op` was dropped (`Op::abandon` says so in the code);
+`Eq::abandoned()`, `Eq::in_flight()` and `EqStats::oldest_in_flight` show such
+operations.
 
 Wakers run on the thread that reaps: the queue's thread, or in caller mode
 the caller of `Eq::poll`, `Op::wait` or `Eq::close`. A buffer is dropped by
@@ -819,6 +934,40 @@ network context of its own; when it cannot, it writes a warning to its log
 and uses the shared context, and no call of the Rust API reports which
 happened. The real-DAOS tests print which kind of context each queue got
 when the client log has warnings. One queue is enough for most programs.
+
+What a queue changes, measured with `examples/bench` and DAOS 2.8.1 on one
+virtual machine (18 cores for the client and three or five engines,
+`ofi+tcp`) with the file classes `S1`, `SX`, `RP_2GX` and `EC_2P1GX`; medians
+of five runs, with as many operations in flight from blocking threads as from
+one, two or four queues:
+
+- CPU time: a blocking call polls the network until its operation is done, a
+  queue's thread sleeps in between. From 4 operations in flight on, a queue
+  used 2 to 67 times less CPU time per operation, 8 times in the median: most
+  for writes to files without redundancy (20 to 30 times), least for reads of
+  replicated and erasure-code files (about 4 times).
+- Throughput: mostly the same within the spread of the runs. Of 168
+  comparisons with 4 to 256 operations in flight, none showed the queue slower
+  beyond the spread and 22 showed it faster, by 1.4 to 3.4 times, nearly all
+  of them with 64 or 256 in flight.
+- One operation at a time is no faster through a queue: the medians were
+  between 0.8 and 1.15 of the blocking rate.
+- One large `read_exact_at` or `write_all_at` is already spread over the
+  targets by the library. Splitting it at the chunk size through a queue
+  gained nothing beyond the spread of the runs, and for files of 256 MiB with
+  chunks of 1 MiB it was slower in about half of the cases.
+
+On DAOS 2.6.4 (five engines with their data in memory, `RP_2GX` and
+`EC_2P1GX`) the same comparison gave 1.4 to 13 times less CPU time, 3.6 times
+in the median; of 84 comparisons the queue was faster in 50, by 1.1 to 3.9
+times, and slower in one (0.7, 4 writes of 4 KiB in flight). One operation at
+a time reached 0.6 to 0.9 of the blocking rate.
+
+A `poll_slice` below one millisecond keeps a core busy: 98 % of one core at
+100 microseconds, against 2 % at the default of 1 ms. It lowered the median
+latency of a one-byte `kv_get` from 0.21 to 0.18 ms and left that of a 4 KiB
+file read as it was. These are comparisons on one small system; measure on
+yours.
 
 Statistics: `Eq::stats()` (`EqStats`, atomic reads) counts the operations
 of one queue; `stats().async_in_flight` and `stats().async_abandoned` count
@@ -917,13 +1066,14 @@ is false for it.
 and DER code stay only on `daos::Error`, so convert at the last moment.
 
 ```rust,no_run
-# fn f(dfs: &daos::Dfs) -> Result<(), daos::Error> {
-match dfs.metadata("/maybe") {
-    Ok(md) => println!("{} bytes", md.len()),
-    Err(e) if e.is_not_found() => println!("absent"),
-    Err(e) => return Err(e),
+fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
+    match dfs.metadata(path) {
+        Ok(md) => println!("{} bytes", md.len()),
+        Err(e) if e.is_not_found() => println!("absent"),
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
-# Ok(()) }
 ```
 
 ## Closing everything
@@ -1028,9 +1178,10 @@ key gets a fresh connection.
 
 `Dfs`, `File`, `Pool`, `Container`, `Object`, `Kv` and `Array` are
 `Send + Sync`; `Writer`, `ReadDir`, `KeyIter` and `KvKeys` are `Send`; `Tx`
-and everything that borrows one is neither. All calls are blocking (no DAOS
-event queues). From async code, call them inside
-`spawn_blocking` (or `block_in_place` when a borrowed buffer is involved).
+and everything that borrows one is neither. These calls block. From async
+code, call them inside `spawn_blocking` (or `block_in_place` when a borrowed
+buffer is involved), or use an event queue (feature `eq`), whose operations
+are futures; `Eq` is `Send + Sync`, an `Op` is `Send`.
 libdfs protects mount state with its own lock and runs blocking calls on
 per-thread events. Concurrent positional I/O on one `File` is fine;
 overlapping writes to the same range have no defined order.
@@ -1160,12 +1311,21 @@ have their own registry.
   `stats().enumerations_leaked`.
 - Listings of erasure-code objects were not run while a shard of the object
   was lost or being rebuilt.
-- Erasure-code classes other than `EC_2P1G1`, `EC_2P1G2` and `EC_4P1G1`,
-  and a rebuild after the loss of an engine, are untested.
-- Not offered: event queues and asynchronous calls, container attributes,
-  ACLs, pool properties, renaming containers (`set_label`), named snapshots,
-  extent maps (`daos_iom_t`), handle sharing between processes, management
-  calls (pool create and destroy).
+- Until DAOS has excluded a lost engine from the pool, calls and queued
+  operations that need it can wait, in the test above for up to two minutes.
+  `Op::timeout` ends the wait for a queued operation, not the operation; a
+  blocking call has no such limit. Only file writes through a queue were run
+  while an engine was being lost, not object, key-value, array or metadata
+  calls, and never the loss of a second engine.
+- Event queues (feature `eq`) are experimental: their API may change in a
+  minor release. Nothing that was submitted can be cancelled. An operation
+  takes no transaction and no condition, an array operation covers one range,
+  and a single-value operation one dkey and one akey. Listings, metadata
+  calls, transactions and connects have no asynchronous form.
+- Not offered: container attributes, ACLs, pool properties, renaming
+  containers (`set_label`), named snapshots, extent maps (`daos_iom_t`),
+  handle sharing between processes, management calls (pool create and
+  destroy).
 - The MR cache state reflects the environment before this crate's
   `daos_init`. When another component initialised libdaos earlier, or the
   servers supply `CRT_MRC_ENABLE`, the state, and the strict option that
@@ -1244,6 +1404,12 @@ transaction, and the size of an array changes at the commit. The size of
 an array ends with its last cell, as libdaos reads it, and `set_size`
 shrinks only the chunks a read lists.
 
+A commit of the backend stores each object the transaction wrote as a whole.
+What another thread or an event queue wrote into the same object after the
+first write of the transaction is lost then, also under other keys, which
+DAOS would keep. In tests, keep such writes in objects of their own or make
+them before or after the transaction.
+
 Controls of the backend for such tests, besides fault injection
 (`fail_next`, `fail_nth`) and pauses (`pause_next`):
 
@@ -1269,7 +1435,7 @@ Against a real DAOS system (each case in its own subprocess, working below
 
 ```sh
 CRT_MRC_ENABLE=0 DAOS_POOL=tank DAOS_CONT=posix \
-    cargo test --test real_daos
+    cargo test --features eq --test real_daos
 ```
 
 Optional: `DAOS_SYS`, `RUST_DAOS_EXPECT_DAOS` (also check the
@@ -1289,8 +1455,19 @@ unlabelled container is made. Cases that need a container made by the `daos`
 tool (`RUST_DAOS_TOOL`, default `daos`) are skipped where it cannot be run:
 
 ```sh
-CRT_MRC_ENABLE=0 DAOS_POOL=tank cargo test --test real_daos_obj
-cargo test --test real_daos_obj -- --ignored    # plus the multi-engine cases
+export CRT_MRC_ENABLE=0 DAOS_POOL=tank
+cargo test --features eq --test real_daos_obj
+cargo test --features eq --test real_daos_obj -- --ignored    # plus the multi-engine cases
+```
+
+Without `--features eq` the cases with event queues are not built.
+
+`examples/bench` measures calls, queues and listings against a DAOS system,
+and `tools/bench` makes the same blocking calls from C:
+
+```sh
+cargo run --release --features eq --example bench -- compare pool=tank
+tools/bench/run.sh tank results.jsonl
 ```
 
 Header checks against a DAOS checkout:
@@ -1302,17 +1479,17 @@ tools/abi-probe/run.sh ~/src/daos v2.6.4 v2.8.1      # sizes, offsets, constants
 
 ## Scope
 
-v0.1 covers DFS files and directories and the DAOS pool, container, object,
-key-value, array and transaction APIs, with blocking calls. Not covered:
-event queues and asynchronous I/O; unified namespace paths; ACLs,
-ownership, xattrs, symlink creation and moves of symbolic links in DFS;
-pool creation and other management calls; handle sharing between
-processes; non-Linux platforms at run time; the items under "Known
-limitations".
+The crate covers DFS files and directories and the DAOS pool, container,
+object, key-value, array and transaction APIs with blocking calls, and reads
+and writes of files, arrays, key-value pairs and single values on event
+queues (feature `eq`). Not covered: unified namespace paths; ACLs, ownership,
+xattrs, symlink creation and moves of symbolic links in DFS; pool creation
+and other management calls; handle sharing between processes; non-Linux
+platforms at run time; the items under "Known limitations".
 
-Roadmap: vectored I/O and directory handles; extent maps; container
-and pool attributes; symlinks and xattrs; unified namespace paths; an
-event-queue layer for asynchronous calls; fork support that reconnects in the
+Roadmap: vectored I/O and directory handles; extent maps; container and pool
+attributes; symlinks and xattrs; unified namespace paths; transactions and
+more kinds of calls on event queues; fork support that reconnects in the
 child; several systems per process.
 
 ## License

@@ -8,6 +8,13 @@ Versions before 1.0 may change the API in minor releases. MSRV bumps are a
 minor-version change and are listed here.
 
 ## [Unreleased]
+DFS gains renames, entry types without a size query, layouts, consistency
+modes, resizing and per-directory classes; erasure-code objects can be
+listed; errors are classified; every handle of the process can be closed in
+one call. The experimental feature `eq` adds asynchronous I/O on DAOS event
+queues. No signature of 0.1 changed; "Upgrading from 0.1" in the README
+lists what can behave differently in an existing program.
+
 ### Added
 - In-memory backend: `MemDfs::latency` (a delay for every call of one
   function), `MemDfs::capacity` (a limit on the bytes of file data, with
@@ -126,8 +133,9 @@ minor-version change and are listed here.
   directories. A move onto the same entry returns `Ok` without a call; a
   file over a directory is `EISDIR`, a directory over anything but an empty
   directory `ENOTDIR` or `ENOTEMPTY`, a directory into itself `EINVAL`
-  (compared by object id), a symbolic link `Unsupported`. A replace and
-  every directory move need `effective_consistency() == Dtx`.
+  (compared by object id); a symbolic link as the source, or as the entry a
+  file would replace, is `Unsupported`. A replace and every directory move
+  need `effective_consistency() == Dtx`.
 - `Dfs::layout(path)` and `File::layout()` return a `Layout` (object id,
   object class, chunk size, and for a directory its default classes for new
   entries) from `dfs_obj_get_info`. `Dfs::layout` follows symbolic links
@@ -159,8 +167,8 @@ minor-version change and are listed here.
 - Feature `eq` (experimental): `daos::eq::Eq`, `EqOptions` and `Reaper`, an
   event queue that is created, closed and destroyed; the native destroy runs
   on the helper thread. With the loaded library and with the in-memory
-  backend; file reads and writes through a queue were run against DAOS
-  2.8.1.
+  backend. Run against DAOS 2.6.4 and 2.8.1, also with replicated and
+  erasure-code classes and while an engine was lost.
 - Asynchronous file reads and writes (feature `eq`): `Eq::read_at`,
   `Eq::write_at`, `Eq::poll` and `Eq::stats`; `Op`, `Waited`, `Done`,
   `Rejected`, `Submit`, `OpId`, `IoBuf`, `IoBufMut` and `EqStats`.
@@ -260,7 +268,6 @@ minor-version change and are listed here.
   longer produces the warning about an enabled MR cache. A value that libdaos
   rejects, such as `0` followed by a space, now produces it. The warning texts
   are unchanged.
-
 - Dropping a `ReadDir` early on a directory of an erasure-code class
   continues the listing for at most 64 calls of `dfs_iterate`, starting none
   after 2 seconds, so that libdaos frees the memory it keeps for it. That
@@ -359,6 +366,14 @@ minor-version change and are listed here.
   longer be mounted. `Kv` objects and arrays in POSIX containers were not
   affected. In a new Python container the first `KvHashed` object could in
   the same way be the root dictionary of PyDAOS.
+  An id that a program has saved is still opened as it is. If a program saved
+  the id of such an object and its `lo` is 0, treat the object as the one of
+  DFS or PyDAOS: its keys do not tell, a listing can show the program's own
+  keys alone. Copy the program's data to a new object, remove only the
+  program's own keys from the old one, and never punch or destroy the old
+  one. This version does not repair a container whose superblock is gone.
+  DAOS has a command that writes a new one (`daos filesystem fix-sb`); it was
+  not tested here.
 - `Object::dkeys` and `Kv::keys` of an object spread over many groups (`SX`,
   for example) failed with `DER_IO` when 64 groups in a row held no key.
 - A key listing whose buffer was too small ended with `BufferTooSmall` when
@@ -381,8 +396,7 @@ minor-version change and are listed here.
   reads and writes, KV gets, puts and removes, and fetches and updates of
   one single value, and cannot be cancelled. An array operation covers one
   range, a single-value operation one dkey and one akey; object operations
-  take no transaction and no condition. File operations through a queue were run
-  on the default file class only.
+  take no transaction and no condition.
 - The checks of `rename` and `rename_dir` are not atomic with the move: the
   caller keeps other writers away from the entries and directories involved.
   Without DTX a failed file move can leave two names for one object; the
@@ -406,8 +420,9 @@ minor-version change and are listed here.
   `rename_dir`, `read_dir_plus` and `set_dir_defaults` resolve their paths
   in the crate and are not affected.
 - The defaults of the container root cannot be changed after the container
-  was created (`set_dir_defaults` returns `Unsupported`), and no directory
-  object is made with an erasure-code class.
+  was created (`set_dir_defaults` returns `Unsupported`), and
+  `create_dir_with` refuses an erasure-code class; with `UNKNOWN` the
+  directory inherits its class, as with `create_dir`.
 - `File::set_len` to a size that is one byte past the start of a chunk
   (`1`, `k * chunk_size + 1`), and `File::punch` of a non-empty range that
   starts at such an offset, return `Unsupported` on every library: libdaos
@@ -446,9 +461,21 @@ minor-version change and are listed here.
   its creation. `RUST_DAOS_NAMED_FIXTURES=1` keeps the suite to those
   containers in a pool that others use: nothing is removed by label prefix,
   and `container_lifecycle` makes no unlabelled container.
-- The seven `multi_engine_*` cases, `real_daos` and the other cases of
-  `real_daos_obj` passed on DAOS 2.6.4 and DAOS 2.8.1 systems with five
-  engines in three fault domains.
+- `multi_engine_eq_file_classes` writes and reads files of replicated and
+  erasure-code classes through a queue, and `multi_engine_eq_object_classes`
+  also runs `S1` and `SX` and more lengths. `RUST_DAOS_REQUIRE_CLASSES=1`
+  makes a class that the pool cannot hold a failure.
+- `eq_alloc` counts the allocations of a write over the in-memory backend,
+  with and without a queue, and has a limit for both.
+- The examples of the README are compiled as doc tests, and the one with an
+  event queue is run.
+- `examples/bench` (not in the package) measures calls, queues and listings
+  against a DAOS system; `tools/bench` makes the same blocking calls from C.
+- The real-DAOS job installs its Rust toolchain beside the build. Updating
+  the one inside the image could fail on OverlayFS.
+- All `multi_engine_*` and `eq_*` cases passed on DAOS 2.6.4 and 2.8.1
+  systems of five engines with two targets each; `tests/README.md` describes
+  them.
 
 ## [0.1.1] - 2026-11-20
 ### Fixed

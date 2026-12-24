@@ -2,16 +2,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Client for DAOS: the DAOS File System (DFS, POSIX containers) and the
-//! pool, container, object, key-value, array and transaction APIs.
+//! pool, container, object, key-value, array and transaction APIs, with
+//! blocking calls and, behind feature `eq`, asynchronous I/O on DAOS event
+//! queues.
 //!
 //! `daos` loads `libdfs.so` at run time with `dlopen` and reaches libdaos
 //! through it, so it has no build-time dependency on DAOS: it compiles on any
 //! Unix machine and reports a clear error when the libraries are absent. One
 //! binary works with the DAOS 2.6 and 2.8 client libraries: tested against
 //! DAOS 2.8.1 and 2.6.4 systems; the 2.6.0 client library loads (I/O not run
-//! before 2.6.4). Two- and three-way replicated classes and the erasure-code
-//! classes `EC_2P1G1`, `EC_2P1G2` and `EC_4P1G1` are tested on five engines;
-//! other erasure-code classes are offered and untested.
+//! before 2.6.4). Two- and three-way replicated classes and several
+//! erasure-code classes are tested on five engines; the README lists which
+//! calls were run with which class, and other erasure-code classes are offered
+//! and untested.
 //!
 //! # Quick start
 //!
@@ -60,9 +63,10 @@
 //!
 //! # Transactions
 //!
-//! Every data call takes `tx: Option<&Tx>`. A [`Tx`] is neither `Send` nor
-//! `Sync`; [`Container::transaction`] runs a closure and restarts it on
-//! `DER_TX_RESTART`.
+//! The blocking object, key-value and array calls take `tx: Option<&Tx>`; DFS
+//! calls and operations of an event queue take no transaction. A [`Tx`] is
+//! neither `Send` nor `Sync`; [`Container::transaction`] runs a closure and
+//! restarts it on `DER_TX_RESTART`.
 //!
 //! # Initialisation
 //!
@@ -95,10 +99,10 @@
 //!
 //! [`Dfs`], [`File`], [`Pool`], [`Container`], [`Object`], [`Kv`] and
 //! [`Array`] are `Send + Sync`; [`Writer`], [`ReadDir`] and the key
-//! iterators are `Send`; [`Tx`] and what borrows it are neither. All calls
-//! block (no event queues). From async code use `spawn_blocking`. libdfs and
-//! libdaos protect shared state with their own locks and run blocking calls
-//! on per-thread events.
+//! iterators are `Send`; [`Tx`] and what borrows it are neither. These calls
+//! block: from async code use `spawn_blocking`, or an event queue (feature
+//! `eq`), whose operations are futures. libdfs and libdaos protect shared
+//! state with their own locks and run blocking calls on per-thread events.
 //!
 //! # Processes
 //!
@@ -157,8 +161,10 @@
 //!
 //! # Event queues
 //!
-//! Feature `eq` adds the module `eq` (experimental): DAOS event queues, with
-//! the loaded library and with the in-memory backend.
+//! Feature `eq` adds the module `eq` (experimental): asynchronous reads and
+//! writes of files, arrays, key-value pairs and single values on DAOS event
+//! queues, with the loaded library and with the in-memory backend. An
+//! operation owns its buffer and is a future that needs no runtime.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]

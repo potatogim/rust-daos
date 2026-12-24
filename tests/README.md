@@ -510,7 +510,10 @@ whose default redundancy factor is 0.
 
 The ten `multi_engine_ec_*` cases were run, and passed, on systems of the same
 shape with two targets per engine, which `EC_2P1G2` needs, with
-`RUST_DAOS_REQUIRE_EC_LISTING=1`.
+`RUST_DAOS_REQUIRE_EC_LISTING=1`. For 0.2 all 20 `multi_engine_*` cases and the
+18 `eq_*` cases of both suites were run there on both versions, with
+`RUST_DAOS_REQUIRE_CLASSES=1` and `RUST_DAOS_REQUIRE_EQ=1` as well, and passed;
+none was skipped.
 
 ## Manual cases
 

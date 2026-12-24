@@ -95,7 +95,7 @@ impl daos_anchor_t {
     }
 }
 
-/// `daos_obj_id_t` (`daos_types.h`). Only passed as NULL in v0.1.
+/// `daos_obj_id_t` (`daos_types.h`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct daos_obj_id_t {
