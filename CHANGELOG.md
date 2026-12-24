@@ -8,6 +8,8 @@ Versions before 1.0 may change the API in minor releases. MSRV bumps are a
 minor-version change and are listed here.
 
 ## [Unreleased]
+
+## [0.1.2] - 2026-12-25
 ### Fixed
 - `Container::alloc_oids` and `OidAllocator` never return an object id whose
   `lo` half is 0. DAOS numbers the objects of a new container from 0, and in a
@@ -202,6 +204,7 @@ minor-version change and are listed here.
   enumeration memory allocated inside libdfs.
 - No `Container::set_label`, named snapshots, event queues.
 
-[Unreleased]: https://github.com/potatogim/rust-daos/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/potatogim/rust-daos/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/potatogim/rust-daos/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/potatogim/rust-daos/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/potatogim/rust-daos/releases/tag/v0.1.0
