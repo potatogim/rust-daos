@@ -23,7 +23,7 @@ crate is licensed MIT OR Apache-2.0. Other Rust DAOS bindings exist
 (`daos-rs`, `daoxide`); they wrap the object API with link-time bindings and
 are licensed GPL-3.0.
 
-Status: 0.1, early. The API may change in minor releases before 1.0.
+Status: 0.2, early. The API may change in minor releases before 1.0.
 
 Supported DAOS client libraries:
 
@@ -115,9 +115,9 @@ The CHANGELOG has the complete list.
 Object ids saved by a program of version 0.1.0 or 0.1.1 need a look when it
 made objects of type `MultiHashed` in POSIX containers, or `KvHashed` in
 Python containers. One with `lo` 0 can be the superblock of DFS or the root
-dictionary of PyDAOS. This version hands out no such id, but it opens a saved
-one like any other. Never punch or destroy such an object; the entry on
-`alloc_oids` under "Fixed" in the CHANGELOG says how to move off it.
+dictionary of PyDAOS. Versions from 0.1.2 on hand out no such id, but they
+open a saved one like any other. Never punch or destroy such an object; the
+entry of 0.1.2 in the CHANGELOG says how to move off it.
 
 ## Requirements at run time
 

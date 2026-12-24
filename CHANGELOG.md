@@ -8,6 +8,8 @@ Versions before 1.0 may change the API in minor releases. MSRV bumps are a
 minor-version change and are listed here.
 
 ## [Unreleased]
+
+## [0.2.0] - 2026-12-25
 DFS gains renames, entry types without a size query, layouts, consistency
 modes, resizing and per-directory classes; erasure-code objects can be
 listed; errors are classified; every handle of the process can be closed in
@@ -355,25 +357,6 @@ lists what can behave differently in an existing program.
   none.
 
 ### Fixed
-- `Container::alloc_oids` and `OidAllocator` never return an object id whose
-  `lo` half is 0. DAOS numbers the objects of a new container from 0, and in a
-  POSIX container DFS keeps its superblock in an object with that number.
-  With 0.1.0 and 0.1.1, the first object made with `oid_allocator` in a new
-  POSIX container, before anything mounted it for writing, could be that
-  superblock: with the type `MultiHashed` and the class `UNKNOWN`, or the
-  class of the superblock (`S1` or `RP_2G1`, for example). Its listing then
-  showed two keys of DFS, and after `Object::punch` the container could no
-  longer be mounted. `Kv` objects and arrays in POSIX containers were not
-  affected. In a new Python container the first `KvHashed` object could in
-  the same way be the root dictionary of PyDAOS.
-  An id that a program has saved is still opened as it is. If a program saved
-  the id of such an object and its `lo` is 0, treat the object as the one of
-  DFS or PyDAOS: its keys do not tell, a listing can show the program's own
-  keys alone. Copy the program's data to a new object, remove only the
-  program's own keys from the old one, and never punch or destroy the old
-  one. This version does not repair a container whose superblock is gone.
-  DAOS has a command that writes a new one (`daos filesystem fix-sb`); it was
-  not tested here.
 - `Object::dkeys` and `Kv::keys` of an object spread over many groups (`SX`,
   for example) failed with `DER_IO` when 64 groups in a row held no key.
 - A key listing whose buffer was too small ended with `BufferTooSmall` when
@@ -476,6 +459,28 @@ lists what can behave differently in an existing program.
 - All `multi_engine_*` and `eq_*` cases passed on DAOS 2.6.4 and 2.8.1
   systems of five engines with two targets each; `tests/README.md` describes
   them.
+
+## [0.1.2] - 2026-12-25
+### Fixed
+- `Container::alloc_oids` and `OidAllocator` never return an object id whose
+  `lo` half is 0. DAOS numbers the objects of a new container from 0, and in a
+  POSIX container DFS keeps its superblock in an object with that number.
+  With 0.1.0 and 0.1.1, the first object made with `oid_allocator` in a new
+  POSIX container, before anything mounted it for writing, could be that
+  superblock: with the type `MultiHashed` and the class `UNKNOWN`, or the
+  class of the superblock (`S1` or `RP_2G1`, for example). Its listing then
+  showed two keys of DFS, and after `Object::punch` the container could no
+  longer be mounted. `Kv` objects and arrays in POSIX containers were not
+  affected. In a new Python container the first `KvHashed` object could in
+  the same way be the root dictionary of PyDAOS.
+  An id that a program has saved is still opened as it is. If a program saved
+  the id of such an object and its `lo` is 0, treat the object as the one of
+  DFS or PyDAOS: its keys do not tell, a listing can show the program's own
+  keys alone. Copy the program's data to a new object, remove only the
+  program's own keys from the old one, and never punch or destroy the old
+  one. This version does not repair a container whose superblock is gone.
+  DAOS has a command that writes a new one (`daos filesystem fix-sb`); it was
+  not tested here.
 
 ## [0.1.1] - 2026-11-20
 ### Fixed
@@ -650,6 +655,8 @@ lists what can behave differently in an existing program.
   enumeration memory allocated inside libdfs.
 - No `Container::set_label`, named snapshots, event queues.
 
-[Unreleased]: https://github.com/potatogim/rust-daos/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/potatogim/rust-daos/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/potatogim/rust-daos/compare/v0.1.2...v0.2.0
+[0.1.2]: https://github.com/potatogim/rust-daos/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/potatogim/rust-daos/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/potatogim/rust-daos/releases/tag/v0.1.0
