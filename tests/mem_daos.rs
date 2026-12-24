@@ -2064,6 +2064,71 @@ fn array_size_follows_the_transaction() {
     assert_eq!(huge.size(None).unwrap(), 0);
 }
 
+/// A byte array that became shorter after the snapshot. A request whose last
+/// cell holds data in the snapshot is complete; any other is compared with
+/// the size of the array now.
+#[test]
+fn snapshot_read_of_a_byte_array_counts_as_the_library() {
+    let mem = backend();
+    let c = cont(&mem, "snap-counts");
+    let a = c
+        .array_open_with_attr(
+            oid(&c, ObjectType::ArrayByte),
+            OpenMode::ReadWrite,
+            1,
+            1 << 20,
+        )
+        .unwrap();
+    a.write_at(None, 0, b"abcd").unwrap();
+    let s = c.create_snapshot().unwrap();
+    a.set_size(None, 2).unwrap();
+    let tx = c.snapshot_tx(s.epoch).unwrap();
+    for (len, read, short) in [(4usize, 4u64, 0u64), (3, 3, 0), (6, 2, 4)] {
+        let mut buf = [0xEEu8; 6];
+        let n = a.read_at(Some(&tx), 0, &mut buf[..len]).unwrap();
+        let n = n.counts().unwrap();
+        assert_eq!((n.cells_read, n.short_read_cells), (read, short), "{len}");
+        assert_eq!(buf[..len.min(4)], b"abcd"[..len.min(4)]);
+    }
+    drop(tx);
+    let mut buf = [0u8; 4];
+    let n = a.read_at(None, 0, &mut buf).unwrap().counts().unwrap();
+    assert_eq!((n.cells_read, n.short_read_cells), (2, 2));
+
+    // Several ranges, chunks of 4 cells, no data in cell 5. Ranges that
+    // follow each other in one chunk are one fetch, and its last cell
+    // counts; a range of another chunk between them makes two fetches, and
+    // the first of them ends in the hole.
+    let b = c
+        .array_open_with_attr(oid(&c, ObjectType::ArrayByte), OpenMode::ReadWrite, 1, 4)
+        .unwrap();
+    b.write_at(None, 0, b"ab").unwrap();
+    b.write_at(None, 4, b"e").unwrap();
+    b.write_at(None, 6, b"gh").unwrap();
+    let s = c.create_snapshot().unwrap();
+    b.set_size(None, 2).unwrap();
+    let tx = c.snapshot_tx(s.epoch).unwrap();
+    let r = ArrayRange::new;
+    for (ranges, read, short) in [
+        (vec![r(4, 2), r(6, 2)], 4, 0),
+        (vec![r(4, 2), r(0, 2), r(6, 2)], 2, 4),
+        (vec![r(0, 2), r(4, 4)], 6, 0),
+        (vec![r(4, 4), r(0, 4)], 8, 0),
+        // The second range is as long as the chunk from the start of the
+        // first one, so it is a fetch of its own.
+        (vec![r(6, 2), r(4, 2)], 0, 4),
+    ] {
+        let mut buf = vec![0u8; ranges.iter().map(|r| r.len as usize).sum()];
+        let n = b.read_ranges(Some(&tx), &ranges, &mut buf).unwrap();
+        let n = n.counts().unwrap();
+        assert_eq!(
+            (n.cells_read, n.short_read_cells),
+            (read, short),
+            "{ranges:?}"
+        );
+    }
+}
+
 #[test]
 fn snapshot_transaction_reads_old_value() {
     let mem = backend();

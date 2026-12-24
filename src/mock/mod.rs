@@ -24,6 +24,12 @@
 //! seen here are not what a real system returns for extents written next to
 //! each other one by one.
 //!
+//! A transaction keeps a copy of every object it writes, made at its first
+//! write to the object, and its commit stores the copy as a whole. What was
+//! written into the object in between without the transaction, by another
+//! thread or an event queue, is lost then, also under other keys; DAOS keeps
+//! both.
+//!
 //! Pool `"missing"` and containers whose name starts with `"missing"` do not
 //! exist (`-DER_NONEXIST`); containers whose name starts with `"plain"` exist
 //! but are not POSIX containers (`dfs_mount` fails with `EINVAL`). Any other

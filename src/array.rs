@@ -17,14 +17,19 @@
 //!
 //! | | [`ObjectType::ArrayByte`] | [`ObjectType::Array`], [`ObjectType::ArrayAttr`] |
 //! |---|---|---|
-//! | Counters ([`ArrayRead::counts`]) | `Some`: exact, libdaos compares with the array size itself | `None`: libdaos does not fill them |
+//! | Counters ([`ArrayRead::counts`]) | `Some`: libdaos compares with the array size itself | `None`: libdaos does not fill them |
 //! | Holes below the array size | Zero-filled by libdaos | Buffer bytes keep their previous content |
 //! | Buffer past the end of the array | Left as it was (DAOS 2.6.4 and 2.8.1) | Left as it was |
 //! | End of data | `short_read_cells > 0` | Compare with [`Array::size`] |
 //!
-//! For byte arrays libdaos runs its internal size check without the
-//! transaction, so inside a transaction or a snapshot the counters describe
-//! the latest size of the array, not the size the transaction sees.
+//! For byte arrays libdaos counts all cells as read when the last cell of the
+//! request holds data. (Of several ranges it looks at those in the highest
+//! chunk: at the last cell of each group that it fetches in one call.)
+//! Otherwise it compares the request with the size of the array, and asks for
+//! that size without the transaction: through a snapshot the counters then
+//! follow the latest size of the array, not the size in the snapshot. A hole
+//! in a snapshot can be filled with zeros or left as it was, so hand in a
+//! zeroed buffer there.
 
 use std::fmt;
 use std::sync::Arc;
@@ -508,6 +513,13 @@ impl Array {
     /// refuses these sizes on every library, as
     /// [`File::set_len`](crate::dfs::File::set_len) does. Size 0 and every
     /// other size are offered.
+    ///
+    /// In a transaction libdaos sees committed cells only, not those that the
+    /// same transaction wrote before this call. The call can return `Ok` and
+    /// still leave such cells behind the new end, so that the size after the
+    /// commit is larger than `cells`, or write its zeros over the new last
+    /// cell. Set the size first and write after it, or commit the writes
+    /// before.
     pub fn set_size(&self, tx: Option<&Tx<'_>>, cells: u64) -> Result<()> {
         let (th, _pass) = self.begin(tx, true)?;
         if one_past_chunk_start(cells, self.chunk_size) {

@@ -284,6 +284,35 @@ fn kv_round_trip_through_a_queue() {
     }
 }
 
+/// The commit of the backend stores the object as the transaction has it: a
+/// put of another key that a queue made in between is gone (DAOS keeps it).
+#[test]
+fn commit_of_the_backend_replaces_the_whole_object() {
+    use daos::cont::{Container, ContainerOptions};
+    use daos::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
+    use daos::tx::TxMode;
+
+    let mem = Arc::new(MemDfs::new());
+    let c = Container::open_mock(mem.clone(), &ContainerOptions::new("p", "c")).unwrap();
+    let oid = c
+        .oid_allocator()
+        .next(ObjectType::KvHashed, ObjectClass::S1, ClassHints::default())
+        .unwrap();
+    let kv = c.kv(oid, OpenMode::ReadWrite).unwrap();
+    let eq = queue(&mem, Reaper::Thread);
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    kv.put(Some(&tx), "a", b"1").unwrap();
+    done(eq.kv_put(&kv, "b", b"2".to_vec()).unwrap())
+        .result
+        .unwrap();
+    assert_eq!(kv.get(None, "b").unwrap().as_deref(), Some(&b"2"[..]));
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(kv.get(None, "a").unwrap().as_deref(), Some(&b"1"[..]));
+    assert_eq!(kv.get(None, "b").unwrap(), None);
+    eq.close(T5).unwrap();
+}
+
 #[test]
 fn single_value_round_trip_through_a_queue() {
     use daos::cont::{Container, ContainerOptions};

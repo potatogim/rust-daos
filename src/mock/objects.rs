@@ -6,7 +6,8 @@
 //!
 //! Model: per container a map from object id to dkeys, akeys and values
 //! (single values, or records by index). Transactions write to a copy of
-//! the objects they touch and publish them at commit (last writer wins; a
+//! the objects they touch and publish them at commit (the whole object, the
+//! last writer wins, also over writes to other keys that ended meanwhile; a
 //! conflict is simulated with fault injection on `daos_tx_commit`). A
 //! snapshot is a copy of the container's objects. Arrays keep cells by index;
 //! byte arrays zero holes and fill the read counters, other arrays leave
@@ -53,6 +54,44 @@ pub(super) struct ObjData {
     /// them was punched.
     pub(super) chunks: BTreeSet<u64>,
     pub(super) epoch: u64,
+}
+
+impl ObjData {
+    /// Whether libdaos takes this read of a byte array as complete without a
+    /// look at the size: the highest cell of every fetch from the highest
+    /// chunk holds data. A fetch is what follows each other in the list and
+    /// lies in one chunk; a range as long as the rest of the chunk, counted
+    /// from the start of the range before it, begins a new one.
+    fn complete(&self, rgs: &[sys::daos_range_t], chunk: u64) -> bool {
+        // The chunk of each fetch and its highest cell.
+        let mut fetches: Vec<(u64, u64)> = Vec::new();
+        // The chunk of the piece before, and the cells from its start on.
+        let mut before = None;
+        for r in rgs {
+            let (mut idx, mut len) = (r.rg_idx, r.rg_len);
+            while len > 0 {
+                let (c, rest) = (idx / chunk, chunk - idx % chunk);
+                let n = len.min(rest);
+                let last = idx + (n - 1);
+                let joins =
+                    idx == r.rg_idx && before.is_some_and(|(b, cells)| b == c && cells != r.rg_len);
+                match fetches.last_mut() {
+                    Some(f) if joins => f.1 = f.1.max(last),
+                    _ => fetches.push((c, last)),
+                }
+                before = Some((c, rest));
+                len -= n;
+                idx = idx.saturating_add(n);
+            }
+        }
+        let top = fetches.iter().map(|f| f.0).max();
+        top.is_some_and(|top| {
+            fetches
+                .iter()
+                .filter(|f| f.0 == top)
+                .all(|f| self.cells.contains_key(&f.1))
+        })
+    }
 }
 
 pub(super) type Store = HashMap<(u64, u64), ObjData>;
@@ -1183,8 +1222,15 @@ impl DaosInner {
             usize::try_from(bytes).unwrap_or(usize::MAX)
         });
         let o = self.read_view(th, cont, oid).cloned().unwrap_or_default();
-        // Byte arrays: the size check runs without the transaction.
-        let size = if byte {
+        // Byte arrays: a read that is not complete is compared with the size,
+        // which libdaos asks for without the transaction.
+        let chunk = match self.obj_handle(oh) {
+            Ok(h) => h.chunk.max(1),
+            Err(rc) => return rc,
+        };
+        let size = if byte && o.complete(&rgs, chunk) {
+            u64::MAX
+        } else if byte {
             self.objs
                 .conts
                 .get(&cont)

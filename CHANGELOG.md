@@ -317,6 +317,11 @@ minor-version change and are listed here.
   does not make a chunk listed: libdaos lists a chunk whose only change
   was a punch, so a later `set_size` there also drops cells that a
   transaction wrote into it, which the backend keeps.
+- In the in-memory backend a read of a byte array through a snapshot counts
+  all cells as read, as libdaos does, when the highest cell of every fetch
+  from the highest requested chunk holds data, and fills every hole with
+  zeros then. Otherwise it counts by the latest size of the array and fills
+  the holes below that size; libdaos can fill more of them.
 - `Object::punch_dkeys` with several keys makes one call of the library per
   key, after it checked every key. libdaos punches one dkey per call, so the
   call failed with `DER_INVAL` on a real library before. It is not atomic
