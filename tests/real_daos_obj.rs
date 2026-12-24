@@ -4191,8 +4191,128 @@ fn eq_mixed_kinds_stress() {
     end(&st);
 }
 
-/// Array, key-value and single-value round trips through a queue on `S2`,
-/// `S6`, `RP_2G1`, `RP_2GX`, `RP_3G1`, `EC_2P1G1`, `EC_2P1GX` and
+/// Lengths of the reads and writes through a queue on every class.
+#[cfg(feature = "eq")]
+const EQ_SIZES: [usize; 7] = [
+    0,
+    1,
+    4096,
+    (1 << 20) - 1,
+    1 << 20,
+    (1 << 20) + 1,
+    (16 << 20) + 1,
+];
+
+/// Whether the pool has the `need` engines or targets of a class. Without
+/// them the class is left out with a printed line, or the case fails under
+/// `RUST_DAOS_REQUIRE_CLASSES=1`.
+#[cfg(feature = "eq")]
+fn wide_enough(name: &str, what: &str, need: u32, have: u32) -> bool {
+    if have < need {
+        println!("{name}: skipped, it needs {need} {what}, the pool has {have}");
+        let required = std::env::var("RUST_DAOS_REQUIRE_CLASSES").is_ok_and(|v| v == "1");
+        assert!(
+            !required,
+            "RUST_DAOS_REQUIRE_CLASSES=1, and {name} cannot run"
+        );
+    }
+    have >= need
+}
+
+/// Files of `RP_2G1`, `RP_2GX`, `RP_3G1`, `EC_2P1G1`, `EC_2P1GX` and
+/// `EC_4P1G1` written and read through a queue, in a container with `rd_fac`
+/// 1 at rank level. Each length of `EQ_SIZES` is written 16 times at depth
+/// 16 (the largest once), read back through the queue and by the blocking
+/// read. The file must have the class asked for; for a `GX` class, whose
+/// group count the library fills in, the same redundancy and shards per
+/// group.
+#[cfg(feature = "eq")]
+fn multi_engine_eq_file_classes() {
+    use daos::eq::EqOptions;
+    use daos::OpenOptions;
+    use eq_checks::{end, end_queue, queue, start};
+
+    let (_e, pool, st) = start();
+    let engines = pool.query().unwrap().nodes;
+    let classes: Vec<_> = [
+        ("RP_2G1", 2),
+        ("RP_2GX", 2),
+        ("RP_3G1", 3),
+        ("EC_2P1G1", 3),
+        ("EC_2P1GX", 3),
+        ("EC_4P1G1", 5),
+    ]
+    .into_iter()
+    .filter(|&(name, need)| wide_enough(name, "engines", need, engines))
+    .collect();
+    if classes.is_empty() {
+        skip("the pool is too narrow for every class of the case");
+    }
+    let tc = TestCont::create(
+        &pool,
+        "-files",
+        ContainerCreate::new()
+            .layout(Layout::Posix)
+            .redundancy_factor(1)
+            .redundancy_level(RedundancyLevel::Rank),
+    );
+    let c = tc.open();
+    let dfs = c.mount_dfs().unwrap();
+    for (name, _) in classes {
+        let class = ObjectClass::from_name(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let q = queue(name, &EqOptions::new());
+        let mut submitted = 0u64;
+        for len in EQ_SIZES {
+            let path = format!("/{name}-{len}");
+            let mut o = OpenOptions::new();
+            o.read(true).write(true).create_new(true);
+            let f = dfs.open_with(&path, o.object_class(class.id())).unwrap();
+            let id = f.layout().unwrap().object_id;
+            let geo = id.geometry().unwrap();
+            println!("{name}: {len} bytes: found {:?}, {geo:?}", id.class());
+            if name.ends_with("GX") {
+                assert_eq!(id.class().redundancy(), class.redundancy(), "{name}");
+                assert!(geo.groups >= 1, "{name}: {geo:?}");
+            } else {
+                assert_eq!(id.class(), class, "{name}");
+            }
+            let n = if len > 2 << 20 { 1u64 } else { 16 };
+            // Ranges side by side: most of them begin inside a cell.
+            let at = |i: u64| i * len as u64;
+            let writes: Vec<_> = (0..n)
+                .map(|i| q.write_at(&f, pattern(len, i as u8), at(i)).unwrap())
+                .collect();
+            for op in writes {
+                eq_done(op)
+                    .result
+                    .unwrap_or_else(|e| panic!("{name}: write of {len}: {e}"));
+            }
+            let reads: Vec<_> = (0..n)
+                .map(|i| q.read_at(&f, vec![0u8; len], at(i)).unwrap())
+                .collect();
+            submitted += if len > 0 { 2 * n } else { 0 };
+            for (i, op) in reads.into_iter().enumerate() {
+                let d = eq_done(op);
+                let want = pattern(len, i as u8);
+                assert_eq!(d.result.unwrap(), len, "{name}: read of {len}");
+                assert!(d.buf == want, "{name}: read of {len}");
+                let mut twin = vec![0u8; len];
+                assert_eq!(f.read_at(&mut twin, at(i as u64)).unwrap(), len);
+                assert!(twin == want, "{name}: blocking read of {len}");
+            }
+            assert_eq!(f.size().unwrap(), n * len as u64, "{name}: size");
+            f.close().unwrap();
+            dfs.remove_file(&path).unwrap();
+        }
+        end_queue(name, &q, submitted, 0);
+    }
+    dfs.close(T).unwrap();
+    c.close(T).unwrap();
+    end(&st);
+}
+
+/// Array, key-value and single-value round trips through a queue on `S1`,
+/// `SX`, `S2`, `S6`, `RP_2G1`, `RP_2GX`, `RP_3G1`, `EC_2P1G1`, `EC_2P1GX` and
 /// `EC_4P1G1`. A class is skipped with its reason when the pool has too
 /// few targets (`S*`) or engines (the others); the case is skipped when
 /// none can run, and prints the classes that ran. The redundant classes are in a
@@ -4214,7 +4334,9 @@ fn multi_engine_eq_object_classes() {
     // Name, what is counted, how many are needed, data cells of a stripe
     // for an EC class.
     let classes = [
-        ("S2", "targets", 2u32, 0usize),
+        ("S1", "targets", 1u32, 0usize),
+        ("SX", "targets", 1, 0),
+        ("S2", "targets", 2, 0),
         ("S6", "targets", 6, 0),
         ("RP_2G1", "engines", 2, 0),
         ("RP_2GX", "engines", 2, 0),
@@ -4227,10 +4349,7 @@ fn multi_engine_eq_object_classes() {
         .into_iter()
         .filter(|&(name, what, need, _)| {
             let have = if what == "targets" { targets } else { engines };
-            if have < need {
-                println!("{name}: skipped, it needs {need} {what}, the pool has {have}");
-            }
-            have >= need
+            wide_enough(name, what, need, have)
         })
         .collect();
     // Before any container is made: a skip ends the process.
@@ -4262,8 +4381,9 @@ fn multi_engine_eq_object_classes() {
         let c = c.as_ref().unwrap();
         let q = queue(name, &EqOptions::new());
         let mut submitted = 0u64;
-        // Array: a round trip of 1 MiB, and for an EC class the three
-        // lengths around a cell and a stripe.
+        // Array: the lengths around 1 MiB and small ones, and for an EC class
+        // the three lengths around a cell and a stripe. A length of zero
+        // completes without an event.
         let a = c
             .array_open_with_attr(
                 oid(c, ObjectType::ArrayByte, class),
@@ -4273,7 +4393,7 @@ fn multi_engine_eq_object_classes() {
             )
             .unwrap();
         println!("{name} -> {:?}", a.id().class());
-        let mut lens = vec![1usize << 20];
+        let mut lens = EQ_SIZES.to_vec();
         if data > 0 {
             lens.extend([CELL - 1, CELL, data * CELL + 1]);
         }
@@ -4284,7 +4404,7 @@ fn multi_engine_eq_object_classes() {
             d.result
                 .unwrap_or_else(|e| panic!("{name}: write of {len}: {e}"));
             let d = eq_done(q.array_read_at(&a, at, vec![0u8; len]).unwrap());
-            submitted += 2;
+            submitted += if len > 0 { 2 } else { 0 };
             let got = d.result.unwrap();
             let mut twin = vec![0u8; len];
             let blocking = a.read_at(None, at, &mut twin).unwrap();
@@ -4299,32 +4419,39 @@ fn multi_engine_eq_object_classes() {
         let kv = c
             .kv(oid(c, ObjectType::KvHashed, class), OpenMode::ReadWrite)
             .unwrap();
-        let v = pattern(4096, 3);
-        eq_done(q.kv_put(&kv, "k", v.clone()).unwrap())
-            .result
-            .unwrap();
-        let d = eq_done(q.kv_get(&kv, "k", vec![0u8; 4096]).unwrap());
-        submitted += 2;
-        assert_eq!(d.result.unwrap(), Some(4096), "{name}: kv get");
-        assert!(d.buf == v, "{name}: kv get");
-        assert!(kv.get(None, "k").unwrap().unwrap() == v, "{name}: kv");
+        for len in [1usize, 4096, 1 << 20] {
+            let v = pattern(len, 3);
+            let key = format!("k{len}");
+            eq_done(q.kv_put(&kv, &key, v.clone()).unwrap())
+                .result
+                .unwrap();
+            let d = eq_done(q.kv_get(&kv, &key, vec![0u8; len]).unwrap());
+            submitted += 2;
+            assert_eq!(d.result.unwrap(), Some(len), "{name}: kv get");
+            assert!(d.buf == v, "{name}: kv get");
+            assert!(kv.get(None, &key).unwrap().unwrap() == v, "{name}: kv");
+        }
         kv.close().unwrap();
         // Single value.
         let o = c
             .object(oid(c, ObjectType::MultiHashed, class), OpenMode::ReadWrite)
             .unwrap();
-        let v = pattern(1 << 20, 4);
-        eq_done(q.update_single(&o, b"d", b"a", v.clone()).unwrap())
-            .result
-            .unwrap();
-        let d = eq_done(q.fetch_single(&o, b"d", b"a", vec![0u8; 1 << 20]).unwrap());
-        submitted += 2;
-        assert_eq!(d.result.unwrap(), Some(1 << 20), "{name}: fetch");
-        assert!(d.buf == v, "{name}: fetch");
-        assert!(
-            o.get_single_vec(None, b"d", b"a").unwrap().unwrap() == v,
-            "{name}: single"
-        );
+        for len in [1usize, 4096, 1 << 20] {
+            let v = pattern(len, 4);
+            let akey = format!("a{len}");
+            let akey = akey.as_bytes();
+            eq_done(q.update_single(&o, b"d", akey, v.clone()).unwrap())
+                .result
+                .unwrap();
+            let d = eq_done(q.fetch_single(&o, b"d", akey, vec![0u8; len]).unwrap());
+            submitted += 2;
+            assert_eq!(d.result.unwrap(), Some(len), "{name}: fetch");
+            assert!(d.buf == v, "{name}: fetch");
+            assert!(
+                o.get_single_vec(None, b"d", akey).unwrap().unwrap() == v,
+                "{name}: single"
+            );
+        }
         o.close().unwrap();
         end_queue(name, &q, submitted, 0);
         ran.push(name);
@@ -4475,6 +4602,10 @@ fn main() {
         cases.push(case(
             "multi_engine_eq_object_classes",
             multi_engine_eq_object_classes,
+        ));
+        cases.push(case(
+            "multi_engine_eq_file_classes",
+            multi_engine_eq_file_classes,
         ));
         cases
     };

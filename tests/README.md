@@ -430,24 +430,27 @@ no page and have no raw system call for the process id.
 ## Cases that run only with `--ignored`
 
 `real_daos_obj` cases named `multi_engine_*` need a DAOS system with more
-engines than the single-engine CI system has; only `S2` and `S6` of
-`multi_engine_eq_object_classes` need targets instead (2 and 6 in use),
-which one engine can have. They are skipped unless the binary gets
+engines than the single-engine CI system has; only `S1`, `SX`, `S2` and `S6`
+of `multi_engine_eq_object_classes` need targets instead (1, 1, 2 and 6 in
+use), which one engine can have. They are skipped unless the binary gets
 `--ignored` (or `--include-ignored`):
 
 ```sh
 DAOS_POOL=<pool> cargo test --features eq --test real_daos_obj -- --ignored
 ```
 
-Without feature `eq`, `multi_engine_eq_object_classes` is not built.
+Without feature `eq`, `multi_engine_eq_object_classes` and
+`multi_engine_eq_file_classes` are not built. Both leave out a class that the
+pool is too narrow for, with a printed line; `RUST_DAOS_REQUIRE_CLASSES=1`
+makes that a failure.
 
 Containers of these cases use `rd_fac` 1 at rank level (the default level,
 node, has a single fault domain on one host). Each case reads the engine
 count of the pool (`PoolInfo::nodes`) and is skipped, with the reason, when
-the pool spans fewer engines than its class needs. `S2` and `S6` are the
-exception: they need 2 and 6 targets in use (`targets - disabled_targets`),
-also on one engine, and run in a container with the default redundancy
-factor. The runner lists skips by reason at the end, so a skipped width is
+the pool spans fewer engines than its class needs. `S1`, `SX`, `S2` and `S6`
+are the exception: they need 1, 1, 2 and 6 targets in use (`targets -
+disabled_targets`), also on one engine, and run in a container with the
+default redundancy factor. The runner lists skips by reason at the end, so a skipped width is
 not counted as a pass.
 
 | Case | Needs |
@@ -464,10 +467,14 @@ not counted as a pass.
 | `multi_engine_ec_listing_exact_fit` | 3 engines |
 | `multi_engine_ec_listing_in_transaction` | 3 engines |
 | `multi_engine_ec_directory_listing` | 3 engines, a C compiler and the DAOS headers |
+| `multi_engine_largest_dkey_of_one_replicated_group` | 3 engines (`RP_3G1`) |
+| `multi_engine_record_extent_on_erasure_code` | 3 engines (`EC_2P1G1`) |
+| `multi_engine_key_query_merge_of_the_library` | 3 engines (`EC_2P1G1`) |
 | `multi_engine_directory_ec_defaults` | 3 engines (`EC_2P1G1` as the default of a directory on DAOS 2.8; refused on 2.6) |
 | `multi_engine_container_redundancy_rank` | 2 engines, `rd_fac` 1 at rank level |
 | `multi_engine_container_redundancy_node` | `rd_fac` 2 at node level: 3 engines on 3 nodes; runs only with `RUST_DAOS_TEST_NODES=3` (or more) |
-| `multi_engine_eq_object_classes` (feature `eq`) | Array, KV and single-value round trips through a queue on `S2` and `S6` (2 and 6 targets, in a container with the default redundancy factor), `RP_2G1`, `RP_2GX` (2 engines), `RP_3G1`, `EC_2P1G1`, `EC_2P1GX` (3 engines) and `EC_4P1G1` (5 engines), each skipped with its reason when the pool is too narrow; each of the two containers is made only when one of its classes can run; the case is skipped when no class can run and prints the classes that ran. For each EC class, array writes of one cell minus 1, one cell and one stripe plus 1 (cells of 64 KiB) |
+| `multi_engine_eq_object_classes` (feature `eq`) | Array, KV and single-value round trips through a queue on `S1`, `SX`, `S2` and `S6` (1, 1, 2 and 6 targets, in a container with the default redundancy factor), `RP_2G1`, `RP_2GX` (2 engines), `RP_3G1`, `EC_2P1G1`, `EC_2P1GX` (3 engines) and `EC_4P1G1` (5 engines); prints the classes that ran. Arrays of 0 bytes to 16 MiB plus 1, and for each EC class of one cell minus 1, one cell and one stripe plus 1 (cells of 64 KiB); KV and single values of 1 byte, 4 KiB and 1 MiB |
+| `multi_engine_eq_file_classes` (feature `eq`) | Files of `RP_2G1`, `RP_2GX` (2 engines), `RP_3G1`, `EC_2P1G1`, `EC_2P1GX` (3 engines) and `EC_4P1G1` (5 engines) written and read through a queue at depth 16, 0 bytes to 1 MiB plus 1 per operation, and once 16 MiB plus 1; the class of each file is compared with the one asked for |
 
 The `multi_engine_ec_listing_*` cases and `multi_engine_ec_directory_listing`
 list erasure-code objects and look at `Stats::enumerations_leaked`: every key
@@ -489,13 +496,15 @@ that cannot be built. The two `multi_engine_ec_objects_*` cases fail with the
 variable too when a listing is refused; without it their object and KV must
 both be listed or both be refused. The single-engine CI system skips them all.
 
-The seven cases that are neither among these nor
-`multi_engine_eq_object_classes` were run, and passed, on a DAOS 2.6.4 and a DAOS 2.8.1 system of
-five engines with one target each, in three fault domains (two, two and one
-engine), with a pool that spans all five and `RUST_DAOS_TEST_NODES=3`. The
-30 cases of `real_daos` and the 20 other cases of `real_daos_obj` passed on
-the same systems. The 2.8.1 system kept its metadata on a file bdev
-(MD-on-SSD), the 2.6.4 system in memory only. The pool had the property
+`multi_engine_rp2_objects`, `multi_engine_rp3_objects`, the two
+`multi_engine_ec_objects_*`, `multi_engine_directory_ec_defaults` and the two
+`multi_engine_container_redundancy_*` were run, and passed, on a DAOS 2.6.4
+and a DAOS 2.8.1 system of five engines with one target each, in three fault
+domains (two, two and one engine), with a pool that spans all five and
+`RUST_DAOS_TEST_NODES=3`. The 30 cases of `real_daos` and the 20 of
+`real_daos_obj` for one engine, as they were then, passed on the same
+systems. The 2.8.1 system kept its metadata on a file bdev (MD-on-SSD), the
+2.6.4 system in memory only. The pool had the property
 `rd_fac:0`: the cases that name a class without redundancy need containers
 whose default redundancy factor is 0.
 
