@@ -8,6 +8,26 @@ Versions before 1.0 may change the API in minor releases. MSRV bumps are a
 minor-version change and are listed here.
 
 ## [Unreleased]
+### Fixed
+- `Container::alloc_oids` and `OidAllocator` never return an object id whose
+  `lo` half is 0. DAOS numbers the objects of a new container from 0, and in a
+  POSIX container DFS keeps its superblock in an object with that number.
+  With 0.1.0 and 0.1.1, the first object made with `oid_allocator` in a new
+  POSIX container, before anything mounted it for writing, could be that
+  superblock: with the type `MultiHashed` and the class `UNKNOWN`, or the
+  class of the superblock (`S1` or `RP_2G1`, for example). Its listing then
+  showed two keys of DFS, and after `Object::punch` the container could no
+  longer be mounted. `Kv` objects and arrays in POSIX containers were not
+  affected. In a new Python container the first `KvHashed` object could in
+  the same way be the root dictionary of PyDAOS.
+  An id that a program has saved is still opened as it is. If a program saved
+  the id of such an object and its `lo` is 0, treat the object as the one of
+  DFS or PyDAOS: its keys do not tell, a listing can show the program's own
+  keys alone. Copy the program's data to a new object, remove only the
+  program's own keys from the old one, and never punch or destroy the old
+  one. This version does not repair a container whose superblock is gone.
+  DAOS has a command that writes a new one (`daos filesystem fix-sb`); it was
+  not tested here.
 
 ## [0.1.1] - 2026-11-20
 ### Fixed

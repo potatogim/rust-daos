@@ -1006,7 +1006,8 @@ impl DaosInner {
             Err(rc) => return rc,
         };
         let s = self.objs.conts.entry(cont).or_default();
-        let first = s.next_oid.max(1);
+        // From 0, as DAOS does.
+        let first = s.next_oid;
         s.next_oid = first + num;
         // SAFETY: out-pointer from the caller.
         unsafe { *out = first };

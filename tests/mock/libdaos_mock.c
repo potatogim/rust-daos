@@ -1145,7 +1145,7 @@ static struct rec     recs[MAX_RECS];
 static struct objh    objs[MAX_OBJS];
 static struct arrmeta arrays[MAX_OBJS];
 static struct txh     txs[MAX_TXS];
-static uint64_t       next_oid_lo = 1;
+static uint64_t       next_oid_lo; /* from 0, as in a new container */
 static uint64_t       epoch_now   = 1;
 static long           cross_thread;
 static int            key2big_times;
