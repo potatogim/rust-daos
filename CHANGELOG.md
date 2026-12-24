@@ -343,6 +343,17 @@ minor-version change and are listed here.
   none.
 
 ### Fixed
+- `Container::alloc_oids` and `OidAllocator` never return an object id whose
+  `lo` half is 0. DAOS numbers the objects of a new container from 0, and in a
+  POSIX container DFS keeps its superblock in an object with that number.
+  With 0.1.0 and 0.1.1, the first object made with `oid_allocator` in a new
+  POSIX container, before anything mounted it for writing, could be that
+  superblock: with the type `MultiHashed` and the class `UNKNOWN`, or the
+  class of the superblock (`S1` or `RP_2G1`, for example). Its listing then
+  showed two keys of DFS, and after `Object::punch` the container could no
+  longer be mounted. `Kv` objects and arrays in POSIX containers were not
+  affected. In a new Python container the first `KvHashed` object could in
+  the same way be the root dictionary of PyDAOS.
 - `Object::dkeys` and `Kv::keys` of an object spread over many groups (`SX`,
   for example) failed with `DER_IO` when 64 groups in a row held no key.
 - A key listing whose buffer was too small ended with `BufferTooSmall` when

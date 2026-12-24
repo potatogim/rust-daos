@@ -1439,7 +1439,7 @@ marks_compact(void)
 	nmarks = k;
 }
 
-static uint64_t       next_oid_lo = 1;
+static uint64_t       next_oid_lo; /* from 0, as in a new container */
 static uint64_t       epoch_now   = 1;
 static long           cross_thread;
 static int            key2big_times;

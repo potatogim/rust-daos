@@ -1467,12 +1467,34 @@ fn ec_keys_are_listed_from_a_tiny_buffer() {
 }
 
 #[test]
+fn allocated_object_ids_leave_out_zero() {
+    for batch in [1, 2, 1024] {
+        let mem = backend();
+        let c = cont(&mem, "objs");
+        let a = c.oid_allocator().batch_size(batch);
+        for _ in 0..3 {
+            let id = a
+                .next(
+                    ObjectType::MultiHashed,
+                    ObjectClass::UNKNOWN,
+                    ClassHints::default(),
+                )
+                .unwrap();
+            assert_ne!(id.lo, 0, "batch {batch}");
+        }
+    }
+}
+
+#[test]
 fn oid_generation_and_allocation() {
     let mem = backend();
     let c = cont(&mem, "objs");
+    // The container counts from 0. The range with 0, which DFS uses in a
+    // POSIX container, is not handed out.
     let first = c.alloc_oids(10).unwrap();
+    assert_eq!((first, mem.calls("daos_cont_alloc_oids")), (10, 2));
     let second = c.alloc_oids(1).unwrap();
-    assert!(second >= first + 10);
+    assert_eq!((second, mem.calls("daos_cont_alloc_oids")), (20, 3));
     let a = c.oid_allocator().batch_size(2);
     let ids: Vec<ObjectId> = (0..5)
         .map(|_| {

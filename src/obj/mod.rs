@@ -1049,11 +1049,24 @@ impl Container {
     /// Reserve `count` object ids unique in this container
     /// (`daos_cont_alloc_oids`); returns the first. The values are for the
     /// `lo` half of an [`ObjectId`].
+    ///
+    /// 0 is never among them. DAOS numbers the objects of a new container
+    /// from 0, but in a POSIX container DFS has its superblock and its root
+    /// directory in objects with `lo` 0. A range that begins at 0 is given up
+    /// and another one of the same size reserved.
     pub fn alloc_oids(&self, count: u64) -> Result<u64> {
         require(self.backend(), Group::Object)?;
         if count == 0 {
             return Err(Error::InvalidArgument("count must not be 0"));
         }
+        match self.reserve_oids(count)? {
+            0 => self.reserve_oids(count),
+            first => Ok(first),
+        }
+    }
+
+    /// One call of `daos_cont_alloc_oids`.
+    fn reserve_oids(&self, count: u64) -> Result<u64> {
         let _pass = self.conn.enter()?;
         let mut first = 0u64;
         // SAFETY: live container handle; out-pointer to a local; ev NULL.
@@ -1076,6 +1089,11 @@ impl Container {
     /// upper 32 bits. With [`ObjectClass::UNKNOWN`] the class is chosen from
     /// the container's redundancy factor and the hints (the result differs
     /// between DAOS 2.6 and 2.8 defaults).
+    ///
+    /// Leave out `lo` 0. In a POSIX container it can be the superblock
+    /// (`hi32` 0) or the root directory (`hi32` 1) of DFS, in a Python
+    /// container the root dictionary of PyDAOS; writing to them or punching
+    /// them damages the container.
     pub fn generate_oid(
         &self,
         lo: u64,

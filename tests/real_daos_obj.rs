@@ -322,6 +322,33 @@ fn pool_query() {
     let _ = e;
 }
 
+/// The first objects of a new POSIX container are not those of DFS: they
+/// begin without a key, and the container mounts after they were punched.
+fn first_objects_of_a_posix_container() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new().layout(Layout::Posix));
+    let c = tc.open();
+    let ids = c.oid_allocator();
+    for class in [ObjectClass::UNKNOWN, ObjectClass::S1] {
+        let id = ids
+            .next(ObjectType::MultiHashed, class, ClassHints::default())
+            .unwrap();
+        println!("{class:?}: {id}");
+        assert_ne!(id.lo, 0);
+        let o = c.object(id, OpenMode::ReadWrite).unwrap();
+        let keys: Vec<_> = o.dkeys().unwrap().map(Result::unwrap).collect();
+        assert!(keys.is_empty(), "a new object has the keys {keys:?}");
+        o.put_single(None, b"d", b"a", b"v").unwrap();
+        o.punch(None).unwrap();
+        o.close().unwrap();
+    }
+    let dfs = c.mount_dfs().unwrap();
+    dfs.write("/f", b"x").unwrap();
+    assert_eq!(dfs.read("/f").unwrap(), b"x");
+    dfs.close(T).unwrap();
+    c.close(T).unwrap();
+}
+
 fn container_lifecycle() {
     let (_e, pool) = setup();
     let generic = TestCont::create(
@@ -4467,6 +4494,10 @@ fn main() {
         case("symbols", symbols),
         case("pool_query", pool_query),
         case("container_lifecycle", container_lifecycle),
+        case(
+            "first_objects_of_a_posix_container",
+            first_objects_of_a_posix_container,
+        ),
         Case {
             name: "balanced_container_mounts",
             run: balanced_container_mounts,
