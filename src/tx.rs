@@ -14,6 +14,43 @@
 //! libdaos copies the data of an update during the call, which is what makes
 //! borrowed buffers sound.
 //!
+//! # Which calls belong to a transaction
+//!
+//! Only those that are given it, also inside the closure of
+//! [`Container::transaction`](crate::Container::transaction):
+//!
+//! - calls with an argument `tx: Option<&Tx>`, such as
+//!   [`Kv::put`](crate::Kv::put) and
+//!   [`Object::write_records`](crate::Object::write_records), with `Some(tx)`;
+//! - an update or fetch built with [`Object::update`](crate::Object::update) or
+//!   [`Object::fetch`](crate::Object::fetch), with `.tx(tx)` before `.execute()`;
+//! - listings made with [`Object::dkeys_in`](crate::Object::dkeys_in),
+//!   [`Object::akeys_in`](crate::Object::akeys_in) and
+//!   [`Kv::keys_in`](crate::Kv::keys_in).
+//!
+//! Any other call is an operation of its own, and an abort does not undo it. (In
+//! the in-memory backend a commit replaces each object the transaction wrote,
+//! which can overwrite such a write to another key of the object.) DFS calls and
+//! the operations of an event queue cannot join a transaction.
+//!
+//! # What a transaction reads
+//!
+//! A read in a transaction does not see what the same transaction wrote,
+//! only what was committed before (or, in a snapshot transaction, the
+//! snapshot). This holds for fetches, listings, KV gets, array reads and
+//! sizes and key queries, and for the condition of a punch. Keep a value
+//! that is needed again in the program.
+//!
+//! [`Array::set_size`](crate::Array::set_size) looks at the array in the same
+//! way. After a write in the same transaction it can return `Ok` and still
+//! leave cells of that write behind the new end, or put a zero over the new
+//! last cell. Set the size first and write after it, or commit the writes
+//! before.
+//!
+//! # Threads
+//!
+//! Neither a move of a `Tx` to another thread nor its use from one compiles:
+//!
 //! ```compile_fail,E0277
 //! fn send<T: Send>(_: T) {}
 //! fn f(c: &daos::Container) {
@@ -100,9 +137,13 @@ pub(crate) enum TxState {
 
 /// An open transaction on a container. See the [module docs](self).
 ///
-/// Every data call of the object, key-value and array API takes
-/// `tx: Option<&Tx>`; `None` is `DAOS_TX_NONE` (an independent operation).
+/// A call belongs to it only when it is given the transaction (see the
+/// [module docs](self)); `None` is `DAOS_TX_NONE` (an independent operation).
 /// Dropping an open transaction that was not committed aborts it.
+///
+/// [`Tx::commit`] and [`Tx::abort`] leave the handle open: close or drop the
+/// value before the container is closed, which is
+/// [`Busy`](crate::Error::Busy) while a `Tx` exists.
 pub struct Tx<'c> {
     pub(crate) cont: Arc<ContConn>,
     th: daos_handle_t,

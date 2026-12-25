@@ -45,17 +45,26 @@ With a DAOS system:
 
 ```sh
 CRT_MRC_ENABLE=0 DAOS_POOL=<pool> DAOS_CONT=<posix container> \
-    RUST_DAOS_REQUIRE_REAL=1 cargo test --test real_daos
+    RUST_DAOS_REQUIRE_REAL=1 cargo test --features eq --test real_daos
 # creates and destroys rust-daos-test-* containers in <pool>
 CRT_MRC_ENABLE=0 DAOS_POOL=<pool> RUST_DAOS_REQUIRE_REAL=1 \
-    cargo test --test real_daos_obj
+    cargo test --features eq --test real_daos_obj
 ```
+
+Without `--features eq` the cases with event queues are not built.
 
 CI runs both suites against DAOS 2.6.4 and 2.8.1 in a container (job
 `real-daos`); [tests/README.md](tests/README.md#real-daos-tests-on-ci) says
 how it works and how to start the same container locally.
 
 The C mock (`tests/mock`) needs a C compiler (`cc`, or `CC`).
+
+Header checks against a DAOS checkout:
+
+```sh
+tools/check-headers.sh ~/src/daos v2.6.4 v2.8.1      # prototype and macro snapshot
+tools/abi-probe/run.sh ~/src/daos v2.6.4 v2.8.1      # sizes, offsets, constants, DER codes
+```
 
 ## Changes to the FFI declarations
 

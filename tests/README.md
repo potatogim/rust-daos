@@ -11,6 +11,100 @@
 | `real_daos` | `DAOS_POOL`, `DAOS_CONT` (POSIX); a C compiler for one case | DFS against a real DAOS system; with feature `eq`, file reads and writes through event queues |
 | `real_daos_obj` | `DAOS_POOL` | libdaos layer against a real DAOS system; creates and destroys `rust-daos-test-*` containers |
 
+## What was run
+
+| Line | DFS | Pool, container, object, KV, array, transaction |
+|---|---|---|
+| 2.8.x | Tested: full integration suite against a DAOS 2.8.1 system. | Tested on DAOS 2.8.1 (five engines in three fault domains) with non-redundant, replicated (`RP_2*`, `RP_3*`) and erasure-code (`EC_2P1G1`, `EC_2P1G2`, `EC_4P1G1`) classes, with redundancy factor 1 at rank level and 2 at node level. |
+| 2.6.4 | Tested: full integration suite against a DAOS 2.6.4 system (2.6.4 client and server). | Tested on DAOS 2.6.4 (five engines in three fault domains) with the same classes and redundancy factors. |
+| 2.6.0 to 2.6.3 | Loading verified with the 2.6.0 client (all symbols resolve, `daos_init` reached; no `daos_reinit` before 2.6.4); layout verified by the ABI probe against the 2.6.0 headers; I/O not run. | Declarations and prototypes verified by the ABI probe and the header check against the 2.6.0 headers; not run. |
+
+The crate tells the lines apart by two functions it looks for at load
+(`daos_reinit`, from 2.6.4, and `dfs_connect_snap`, from 2.8); two releases of
+one line cannot be told apart. The calls added after 0.1:
+
+| Calls | 2.8 | 2.6.4 and 2.6.5 | 2.6.0 to 2.6.3 |
+|---|---|---|---|
+| Consistency modes, `rename`, `rename_dir`, `file_type`, `read_dir_plus`, `layout`, `attributes`, `write_with` | Run against DAOS 2.8.1 (three and five engines). | Run against DAOS 2.6.4 (five engines). | Offered; not run. |
+| `create_dir_with`, `set_dir_defaults`, `ContainerCreate::hints` | Run against DAOS 2.8.1; an erasure-code class is accepted as the default of a directory. | Run against DAOS 2.6.4; an erasure-code default is refused. | Refused with `Unsupported`. |
+| `File::set_len`, `File::punch` | Run against DAOS 2.8.1. Sizes one byte past the start of a chunk are refused on every line. | Run against DAOS 2.6.4, with the same refusal. | Refused with `Unsupported`. |
+| Key listings of erasure-code objects (`Object::dkeys`, `akeys`, `Kv::keys`) | Run against DAOS 2.8.1 (five engines): `dkeys` with `EC_2P1G1`, `EC_2P1G2` and `EC_4P1G1`, `akeys` with `EC_2P1G1`, `Kv::keys` with `EC_2P1G1` and `EC_4P1G1`. | Run against DAOS 2.6.4 (five engines) with the same classes for each; not run on 2.6.5. | Refused with `Unsupported`. |
+| `read_dir_plus` of erasure-code directories | Run against DAOS 2.8.1 (five engines) with `EC_2P1G1`. | Run against DAOS 2.6.4 (five engines) with `EC_2P1G1`; not run on 2.6.5. | Refused with `Unsupported`. |
+| Event queues (feature `eq`): file, array, key-value and single-value operations | Run against DAOS 2.8.1 (three and five engines). | Run against DAOS 2.6.4 (five engines); not run on 2.6.5. | Offered; not run. |
+
+The object calls were run with replication (`RP_2*`, `RP_3*`), the
+erasure-code classes `EC_2P1G1`, `EC_2P1G2` and `EC_4P1G1`, and redundancy at
+rank and at node level, on DAOS 2.6.4 and 2.8.1 systems with five engines in
+three fault domains. I/O through event queues was run there on files and
+objects of `RP_2G1`, `RP_2GX`, `RP_3G1`, `EC_2P1G1`, `EC_2P1GX` and
+`EC_4P1G1`.
+One of the five engines was also killed while queues wrote to files. On
+`RP_2G1` and `EC_2P1G1` no write failed and all data read back correctly; the
+slowest of the writes in flight at that moment took 60 to 120 seconds. On
+`SX` writes failed, the first of them with `EIO`; every submitted write
+ended, `Eq::close` succeeded and `daos::shutdown` found nothing left open.
+
+Other erasure-code classes are untested. The cases that need several engines
+run only with `--ignored` (see below); the CI system has one engine and does
+not run them.
+
+Differences seen between the 2.6.4 and 2.8.1 runs, none of which needed a
+change in the crate: `LibraryInfo::has_connect_snap` is false on 2.6;
+with `CRT_MRC_ENABLE` unset, 2.6.4 sets `FI_MR_CACHE_MAX_COUNT=0` during
+`daos_init` (client MR cache off for `ofi+tcp`) while 2.8.1 leaves it unset
+(cache on), so `InitReport` warns only on 2.8 (2.6.5 has the default of 2.8
+in its source; it was not tested); and libdfs maps
+`DER_INPROGRESS` to `EIO` in 2.6 (`EINPROGRESS` in 2.8) and
+`DER_NOTSUPPORTED` to `EIO` in 2.6.0 (`ENOTSUP` from 2.6.4), so callers
+should not tell those cases apart by errno (from `daos_der2errno` in the
+headers; not triggered by the suite).
+
+## Running the suites against DAOS
+
+Each case runs in its own subprocess. Give `real_daos` a POSIX container made
+for the run: it works below `/daos-crate-test`, removes that directory with
+everything in it, and makes a few entries beside it for a while:
+
+```sh
+CRT_MRC_ENABLE=0 DAOS_POOL=tank DAOS_CONT=posix \
+    cargo test --features eq --test real_daos
+```
+
+`real_daos_obj` creates containers labelled `rust-daos-test-<pid>-<case>` in
+`DAOS_POOL` and destroys each by the UUID its creation returned, also when a
+case fails; its first case removes leftovers with that prefix (see "A pool
+shared with others"). Cases that need the `daos` tool are skipped where it
+cannot be run, or fail with `RUST_DAOS_REQUIRE_REAL=1`:
+
+```sh
+export CRT_MRC_ENABLE=0 DAOS_POOL=tank
+cargo test --features eq --test real_daos_obj
+cargo test --features eq --test real_daos_obj -- --ignored    # plus the multi-engine cases
+```
+
+Without `--features eq` the cases with event queues are not built.
+
+| Variable | Meaning |
+|---|---|
+| `DAOS_SYS` | DAOS system name |
+| `RUST_DAOS_EXPECT_DAOS` | Also check the behaviour of a version: `2.6` or `2.8` for the capabilities, the exact release such as `2.6.4` or `2.8.1` also for the MR cache variables, which differ between 2.6.4 and 2.6.5 |
+| `RUST_DAOS_SERVER_CLIENT_ENV` | The servers' `client_env_vars` as space-separated `NAME=VALUE` items, empty for none; needed with 2.6.0 to 2.6.4 |
+| `RUST_DAOS_REQUIRE_REAL=1` | Fail when `DAOS_POOL` or, for `real_daos`, `DAOS_CONT` is missing, or when the `daos` tool cannot be run |
+| `RUST_DAOS_NAMED_FIXTURES=1` | `real_daos_obj` only: remove nothing by label prefix and make no unlabelled container |
+| `RUST_DAOS_TOOL` | The `daos` tool, default `daos` |
+| `RUST_DAOS_SHOW_OUTPUT=1` | Print the output of every case |
+
+`RUST_DAOS_REQUIRE_MOCK=1` makes the `dlopen_mock` cases fail instead of being
+skipped when there is no C compiler.
+
+`examples/bench` measures calls, queues and listings against a DAOS system,
+and `tools/bench` makes the same blocking calls from C:
+
+```sh
+cargo run --release --features eq --example bench -- compare pool=tank
+tools/bench/run.sh tank results.jsonl
+```
+
 ## Error classes and the init state against real DAOS
 
 `real_daos` and `real_daos_obj` check, next to the older predicates, the
@@ -343,6 +437,17 @@ loaded or bound, or when no round answered, the case prints
 `overlap: undetermined (<reason>)` and is skipped. The probe is loaded by
 that one helper process only.
 
+## Longer runs
+
+The `enumeration` case of `real_daos_obj` inserts 2,000 keys per class on 8
+threads sharing one object and times each listing pass;
+`RUST_DAOS_ENUM_KEYS=20000` gives the long variant. The cases on the
+memory-registration cache read into large buffers that are freed after each
+read. `RUST_DAOS_MR_STRESS_ITERS` sets the rounds per thread: 12 by default in
+`real_daos`, one file read each, and 8 in `real_daos_obj`, one read of an object
+and one of an array each. `RUST_DAOS_MR_STRESS_THREADS` sets the threads in
+`real_daos` (8).
+
 ## Containers made by the tool, and the ledger
 
 `real_daos_obj` makes two containers with the `daos` tool. The tool's
@@ -404,7 +509,7 @@ container of the suite is destroyed by the UUID its creation returned.
 The unit tests in `src/fork.rs` and the `process` and `dlopen_mock` cases
 check how a child is told apart from its parent. Children are made with
 `fork` and, on Linux x86_64 and aarch64, with a raw `clone` system call (no
-atfork handler runs there). New cases:
+atfork handler runs there). Among them:
 
 - `process`: `raw_clone_child_is_refused_on_every_call`,
   `fork_child_iterator_refuses_buffered_names` (more than one batch of
@@ -550,7 +655,3 @@ query and reads the file written before the eviction; children first, the
 first explicit `Container::close` and `Pool::close` on the kept views
 succeed; one pool was counted as retired and nothing is counted as open at
 the end. The probe counters and the open counts in between are printed.
-
-The `enumeration` case inserts 2,000 keys per class on 8 threads sharing one
-object and times each listing pass; `RUST_DAOS_ENUM_KEYS=20000` gives the
-long variant.

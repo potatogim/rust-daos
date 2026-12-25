@@ -63,7 +63,8 @@ impl ContainerOptions {
 
 /// A container connection (`daos_cont_open`). Cheap to clone; all clones, a
 /// [`Dfs`] mount of the same container and access mode, and every object,
-/// key-value and array handle opened through it share one container handle.
+/// key-value and array handle opened through it share one container handle. A
+/// container given once by its label and once by its UUID counts as two.
 ///
 /// A connection is bound to the container that was opened, not to its label:
 /// if another process renames the container, or destroys it and creates a
@@ -344,12 +345,15 @@ impl Container {
         Ok(())
     }
 
-    /// Mount DFS on this container (a POSIX container) with default options.
-    /// Returns the shared mount when one exists for this container and
-    /// access mode.
+    /// Mount DFS on this container (a POSIX container) with default options,
+    /// so with [`Consistency::Auto`](crate::Consistency::Auto).
     ///
-    /// The live mount of the connection is returned if there is one. Else,
-    /// on a connection that is kept open for good (see
+    /// The live mount of the connection for the same consistency request is
+    /// returned if there is one. A request for another mode, made with
+    /// [`Container::mount_dfs_with`], is a mount of its own on the same
+    /// container handle.
+    ///
+    /// Without a live mount, on a connection that is kept open for good (see
     /// [`Container::close`]), the error that keeps it open is returned and
     /// no mount is made. That check is made once, before `dfs_mount`; its
     /// retries on `ENOENT` are part of the same attempt. A live mount that
@@ -398,7 +402,9 @@ impl Container {
     /// the result is [`Health::Ok`] and the mark that a failed call left on
     /// this connection is cleared (a mark made while the query ran stays);
     /// when the pool connection is marked too, `daos_pool_query` runs as
-    /// well. When it returns `DER_NO_HDL`, `daos_pool_query` runs: a pool
+    /// well. Such a mark is left by a libdaos call that returned
+    /// `DER_NO_HDL`; a DFS call leaves none. When the container query returns
+    /// `DER_NO_HDL`, `daos_pool_query` runs: a pool
     /// handle that the servers forgot gives [`Health::PoolHandleGone`] and
     /// retires the pool connection (see [`Pool::retire`]); otherwise the
     /// result is [`Health::ContainerHandleGone`] and this container
@@ -416,8 +422,10 @@ impl Container {
         ContConn::probe(&self.conn)
     }
 
-    /// Mount DFS with options. The options apply only when a new mount is
-    /// made.
+    /// Mount DFS with options. A live mount with the same
+    /// [`MountOptions::consistency`] is returned as it is; the other options
+    /// apply only when a new mount is made. Check
+    /// [`Dfs::effective_consistency`] before relying on a mode.
     pub fn mount_dfs_with(&self, options: &MountOptions) -> Result<Dfs> {
         self.conn.stamp.check()?;
         // Before the pool lease is read: after a shutdown it is gone, and

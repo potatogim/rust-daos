@@ -24,6 +24,16 @@
 //! seen here are not what a real system returns for extents written next to
 //! each other one by one.
 //!
+//! As in DAOS, a read in a transaction sees committed data (or the snapshot of
+//! a snapshot transaction): a fetch, a listing, a KV get, an array read or size
+//! and a key query miss the changes staged in the same transaction, and the
+//! size of an array changes at the commit. That size ends with the last cell of
+//! the array, as libdaos reads it, and `set_size` shrinks only the chunks a read
+//! lists. A chunk is listed from its first write until a smaller size punches it
+//! as a whole; the first chunk and the chunk of the new end stay listed also when
+//! they lose cells. When the zero cell of the new end cannot be allocated,
+//! `set_size` fails with `DER_NOMEM` and changes nothing.
+//!
 //! A transaction keeps a copy of every object it writes, made at its first
 //! write to the object, and its commit stores the copy as a whole. What was
 //! written into the object in between without the transaction, by another
@@ -40,8 +50,14 @@
 //!
 //! [`MemDaos`] is the same type under the name used for the object API.
 //!
-//! It is selected only through [`Dfs::connect_mock`](crate::Dfs::connect_mock),
-//! never by configuration, so production code cannot pick it by accident.
+//! Put a backend into an `Arc` and give clones of it to
+//! [`Dfs::connect_mock`](crate::Dfs::connect_mock),
+//! [`Dfs::connect_mock_with`](crate::Dfs::connect_mock_with),
+//! [`Pool::connect_mock`](crate::Pool::connect_mock),
+//! [`Container::open_mock`](crate::Container::open_mock) and, with feature
+//! `eq`, `Eq::new_mock`. None of them needs [`init`](crate::init). No setting
+//! selects the backend for the ordinary constructors, so production code cannot
+//! pick it by accident.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -49,8 +65,8 @@
 //! let dfs = daos::Dfs::connect_mock(mem.clone()).unwrap();
 //! dfs.write("/a/b.txt", b"hi").unwrap();
 //! assert_eq!(dfs.read("/a/b.txt").unwrap(), b"hi");
-//! mem.fail_next("dfs_open", libc::EIO);
-//! assert_eq!(dfs.open("/a/b.txt").unwrap_err().raw_os_error(), Some(libc::EIO));
+//! mem.fail_next("dfs_open", 5); // EIO
+//! assert_eq!(dfs.open("/a/b.txt").unwrap_err().raw_os_error(), Some(5));
 //! ```
 
 use std::collections::{BTreeMap, HashMap};

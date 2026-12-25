@@ -519,6 +519,56 @@ impl Eq {
 
     /// A queue of an in-memory backend (feature `mock`). Needs no
     /// [`init`](crate::init).
+    ///
+    /// The backend decides when an operation completes: at the next poll of
+    /// its queue by default, in the order set with
+    /// [`MemDfs::complete_order`](crate::mock::MemDfs::complete_order), inside
+    /// the submit with
+    /// [`MemDfs::complete_inline`](crate::mock::MemDfs::complete_inline), or
+    /// when a
+    /// [`MemDfs::hold_completions`](crate::mock::MemDfs::hold_completions)
+    /// lets it go.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use std::time::Duration;
+    ///
+    /// use daos::eq::{Done, Eq, EqOptions, Op, Waited};
+    /// use daos::mock::MemDfs;
+    /// use daos::Dfs;
+    ///
+    /// /// Waits until the operation has ended. One `wait` can end before that;
+    /// /// it gives the operation back then.
+    /// fn ended<T, B>(mut op: Op<T, B>) -> Result<Done<T, B>, daos::Error> {
+    ///     loop {
+    ///         match op.wait(Duration::from_secs(5)) {
+    ///             Waited::Done(done) => return Ok(done),
+    ///             Waited::Pending(same) => op = same,
+    ///             Waited::Lost(e) => return Err(e),
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// # fn main() -> Result<(), daos::Error> {
+    /// let mem = Arc::new(MemDfs::new());
+    /// let dfs = Dfs::connect_mock(mem.clone())?;
+    /// let file = dfs.create("/sample")?;
+    /// let eq = Eq::new_mock(mem, &EqOptions::new())?;
+    ///
+    /// // Two writes at once.
+    /// let first = eq.write_at(&file, vec![1u8; 4096], 0).map_err(|r| r.error)?;
+    /// let second = eq.write_at(&file, vec![2u8; 4096], 4096).map_err(|r| r.error)?;
+    /// // The read needs both of them, so it starts when they have succeeded.
+    /// ended(first)?.result?;
+    /// ended(second)?.result?;
+    ///
+    /// let read = eq.read_at(&file, vec![0u8; 8192], 0).map_err(|r| r.error)?;
+    /// let done = ended(read)?;
+    /// assert_eq!(done.result?, 8192); // the bytes read, as File::read_at
+    /// assert_eq!(done.buf[4096], 2); // the buffer, handed back
+    /// eq.close(Duration::from_secs(5))
+    /// # }
+    /// ```
     #[cfg(feature = "mock")]
     pub fn new_mock(backend: Arc<crate::mock::MemDfs>, options: &EqOptions) -> Result<Eq> {
         backend.stamp().check_cold()?;

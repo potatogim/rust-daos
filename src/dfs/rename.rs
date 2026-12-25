@@ -72,7 +72,11 @@ impl Dfs {
     ///   exists and reads normally (the replace removed the name and
     ///   entered it again in one transaction, and the conditional removal
     ///   that libdfs uses without DTX does not see it). Such a move leaves
-    ///   both names. Remove the entry through the mount with DTX.
+    ///   both names. A removal of a file leaves the name, but its content is
+    ///   gone: libdfs empties the object before it removes the name. Remove
+    ///   the entry through the mount with DTX. A recursive removal of a
+    ///   directory above such a name can fail in the same way. Clients that
+    ///   mount relaxed, such as a default dfuse mount, are affected too.
     /// - `from` and `to` name the same entry (the same name in the same
     ///   directory, also when the two paths reach it through different
     ///   links): `Ok`, and nothing is sent to libdfs.
@@ -101,6 +105,43 @@ impl Dfs {
     /// Symbolic links in the directories of both paths are followed by this
     /// crate, one component at a time, so links with absolute values work
     /// in any directory.
+    ///
+    /// # Publishing a file
+    ///
+    /// To put a file under its final name in one step, write it under a
+    /// staging name in the same container that no other writer uses, close
+    /// it, and move it over the final name on a mount that runs with DTX.
+    /// Lookups of the final name then see the old file or the new one.
+    ///
+    /// ```no_run
+    /// use daos::{ConnectOptions, Consistency, Dfs, EffectiveConsistency, Error, OpenOptions};
+    ///
+    /// fn publish(staging: &str, data: &[u8]) -> daos::Result<()> {
+    ///     let options = ConnectOptions::new("tank", "data").consistency(Consistency::Balanced);
+    ///     let dfs = Dfs::connect_with(&options)?;
+    ///     // The request alone is not enough: DFS_USE_DTX=0 overrides it on a
+    ///     // container created relaxed.
+    ///     if dfs.effective_consistency() != EffectiveConsistency::Dtx {
+    ///         return Err(Error::InvalidArgument("this mount does not run with DTX"));
+    ///     }
+    ///     dfs.create_dir_all("/checkpoints")?;
+    ///     let file = dfs.open_with(staging, OpenOptions::new().write(true).create_new(true))?;
+    ///     file.write_all_at(data, 0)?;
+    ///     file.close()?;
+    ///     dfs.rename(staging, "/checkpoints/latest")
+    /// }
+    /// ```
+    ///
+    /// A reader that opened the final name before the move keeps the old
+    /// object, which the move empties: its later `read_at` calls return no
+    /// data and no error, and `read_exact_at` returns
+    /// [`Error::ShortRead`]. [`Dfs::read`] can return an empty `Vec` when the
+    /// move falls between its open and its size query. A reader that can take
+    /// the new content drops what it has read, opens the name again and reads
+    /// from the start; it should be able to tell from the content that a file
+    /// is complete. Readers that must finish with the old content need an
+    /// agreement with the writer, or files under names of their own that stay
+    /// until those readers are done.
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
         move_entry(self, from, to, Moved::File)
     }

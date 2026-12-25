@@ -120,8 +120,23 @@ pub struct Remaining {
 /// work for it. When it cannot be started, the result is `Ok` with
 /// [`CloseReport::first_error`] set and nothing closed.
 ///
+/// `Ok` means that the report was made, not that everything is closed. Event
+/// queues are not closed (see [`Remaining::queues`]).
+///
 /// Not for signal handlers. Nothing is forced: no handle is closed under a
 /// running call.
+///
+/// ```no_run
+/// # fn main() -> daos::Result<()> {
+/// let report = daos::close_all(std::time::Duration::from_secs(30))?;
+/// if let Some(e) = &report.first_error {
+///     eprintln!("daos: {e}");
+/// }
+/// if report.timed_out || report.remaining != daos::Remaining::default() {
+///     eprintln!("daos: not everything is closed: {report:?}");
+/// }
+/// # Ok(()) }
+/// ```
 ///
 /// # Errors
 ///

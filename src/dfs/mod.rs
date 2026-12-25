@@ -103,12 +103,27 @@ pub struct ConnectOptions {
     pub read_only: bool,
     /// Number of cached directory handles; default 1024, 0 disables the cache.
     ///
-    /// Cached handles are checked with one `dfs_ostat` before creates and
-    /// listings, so a directory removed and recreated elsewhere is noticed. A
+    /// With the cache, operations on `/a/b/c/f` do not resolve `/a/b/c`
+    /// every time. A handle refers to a directory object, not to its path.
+    /// When another mount or process removes that directory, and perhaps
+    /// makes a new one with the same name, libdfs still accepts creates
+    /// through the old handle, and the new entries cannot be reached. The
+    /// crate therefore checks a cached handle with one `dfs_ostat`, which
+    /// compares the object id of the entry, before every create and before
+    /// [`Dfs::read_dir`], and when another call through it reports `ENOENT`
+    /// or `ESTALE`. A stale handle is dropped and looked up again. A
     /// directory move through any mount of this process
-    /// ([`Dfs::rename_dir`]) empties the caches of all of them. A move of an
-    /// ancestor by another process is not noticed; use 0 when other
-    /// processes move directories this process uses.
+    /// ([`Dfs::rename_dir`]) empties the caches of all of them.
+    ///
+    /// A move of an ancestor by another process is not noticed: paths below
+    /// the old name keep resolving to the new place of the directory until
+    /// the handle leaves the cache. Use 0 when other processes move
+    /// directories this process uses.
+    ///
+    /// Measured with files at depth 5 on single-engine systems of DAOS 2.6.4
+    /// and 2.8.1, the cache made stats 3 to 3.6 times and whole-file reads
+    /// 2.5 to 2.9 times as fast, and creates between 1.1 times (metadata on
+    /// SSD) and twice as fast.
     pub dir_cache_capacity: usize,
     /// Consistency mode asked of libdfs; default [`Consistency::Auto`].
     pub consistency: Consistency,
@@ -1605,20 +1620,24 @@ fn new_mount(
 /// A connected DFS mount. Cheap to clone; all clones share one `dfs_t`.
 ///
 /// `Dfs` is `Send + Sync`; all calls are blocking. From async code, call it
-/// inside `spawn_blocking`.
+/// inside `spawn_blocking`, or read and write files through an event queue
+/// (feature `eq`).
 ///
 /// ```no_run
 /// # fn main() -> Result<(), daos::Error> {
 /// unsafe { daos::init(&daos::InitOptions::default())? };
 /// let dfs = daos::Dfs::connect("tank", "data")?;
-/// dfs.write("/dir/hello.txt", b"hello")?;
+/// dfs.create_dir("/daos-example")?; // fails when the name is taken
+/// dfs.write("/daos-example/hello.txt", b"hello")?;
 /// let mut buf = [0u8; 5];
-/// let file = dfs.open("/dir/hello.txt")?;
+/// let file = dfs.open("/daos-example/hello.txt")?;
 /// file.read_exact_at(&mut buf, 0)?;
-/// for entry in dfs.read_dir("/dir")? {
+/// file.close()?;
+/// for entry in dfs.read_dir("/daos-example")? {
 ///     println!("{}", entry?.path());
 /// }
-/// dfs.remove_all("/dir")?;
+/// dfs.remove_file("/daos-example/hello.txt")?;
+/// dfs.remove_dir("/daos-example")?;
 /// dfs.close(std::time::Duration::from_secs(10))?;
 /// # Ok(()) }
 /// ```
@@ -1746,8 +1765,9 @@ impl Dfs {
     /// [`EffectiveConsistency::Dtx`]. On a container created relaxed,
     /// `DFS_USE_DTX` overrides the request when it is set: a value that the
     /// C function `strtoll` reads completely as the number 0 (`0`, `+0`,
-    /// `00`, with leading white space) turns DTX off, any other value turns
-    /// it on. So a [`Consistency::Balanced`] request can give
+    /// `00`, with leading white space) turns DTX off, any other value, also
+    /// an empty one, `false` or `0` followed by a space, turns it on. So a
+    /// [`Consistency::Balanced`] request can give
     /// [`EffectiveConsistency::NoDtx`], and code that needs atomic changes
     /// checks this value, not the request.
     pub fn effective_consistency(&self) -> EffectiveConsistency {
@@ -1814,8 +1834,11 @@ impl Dfs {
 
     // -- whole-object helpers ------------------------------------------------
 
-    /// Read a whole file. A file that shrinks during the read gives
-    /// [`Error::ShortRead`].
+    /// Read a whole file: open it, ask for its size, read that many bytes. A
+    /// file that shrinks after its size was asked gives [`Error::ShortRead`].
+    /// One that is truncated, or replaced by a [`rename`](Dfs::rename), between
+    /// the open and that moment is read as the shorter file it is then, which
+    /// can be an empty `Vec`.
     pub fn read(&self, path: &str) -> Result<Vec<u8>> {
         let f = self.open(path)?;
         let size = f.size()?;
@@ -2035,7 +2058,9 @@ impl Dfs {
         }
     }
 
-    /// Iterate over the names in a directory.
+    /// Iterate over the names in a directory. DFS does not store the type
+    /// next to the name: [`ReadDir::file_type_of`] and [`Dfs::file_type`] ask
+    /// for it, and [`Dfs::read_dir_plus`] lists with all metadata.
     ///
     /// On a directory of an erasure-code class libdaos can return a name
     /// more than once. If the names do not change meanwhile and the listing
@@ -2055,7 +2080,12 @@ impl Dfs {
     /// Iterate over the entries of a directory with the metadata of each
     /// (`dfs_readdirplus`): one call to libdfs per 128 entries instead of
     /// one [`metadata`](Dfs::metadata) call per entry. Inside libdfs each
-    /// entry still costs a lookup, and a file one size query.
+    /// entry still costs a lookup, and a file one size query. How much this
+    /// saves depends on the system: in one measurement on DAOS 2.8.1 with
+    /// three engines, 300 entries took 0.6 times as long as with one
+    /// `metadata` call each. In another with 20,000 entries both took the
+    /// same time, [`ReadDir::file_type_of`] half of it, and the names alone
+    /// less than a hundredth.
     ///
     /// Symbolic links in `path` are followed by the crate, also in the last
     /// component and with absolute values in any directory. When the last

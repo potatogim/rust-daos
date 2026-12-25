@@ -5,7 +5,44 @@
 //!
 //! DFS paths are absolute, `/`-separated byte strings inside one container.
 //! [`normalize`] turns user input into the canonical form that every API of
-//! this crate passes to libdfs.
+//! this crate passes to libdfs. Paths are given as `&str`: an entry whose name
+//! is not UTF-8 can be listed ([`DirEntry::file_name`](crate::DirEntry::file_name)
+//! has the exact bytes) but not addressed. File operations refuse a path that
+//! ends with `/`, `/.` or `/..`.
+//!
+//! # Symbolic links
+//!
+//! The crate creates no symbolic links, but a container may hold some.
+//!
+//! Most calls hand their path to libdfs: `dfs_lookup` resolves the directory
+//! of the path (for calls on a directory, the whole path) and follows links
+//! there, with two exceptions:
+//!
+//! - A link with an absolute value works in the root directory only. When one
+//!   that is located in a subdirectory is used as a directory inside a path, or
+//!   ends a `read_dir` path, the call fails with `EINVAL`.
+//! - A link whose value is `..` or ends in `/..` cannot be followed: libdfs
+//!   looks the value up as a path of its own, and that lookup cannot end on
+//!   `..`. The call fails with `ENOTSUP`. So with `/a/b/up` holding the value
+//!   `..`, `read_dir("/a/b/up")` fails, and so does every call that uses the
+//!   link as a directory inside its path, such as `read_dir("/a/b/up/b")` or
+//!   `metadata("/a/b/up/b/f")`. In DAOS 2.6.4 and 2.8.1 libdfs also returns
+//!   without closing the directory object it had opened, a small leak inside
+//!   libdfs per call (the container can still be closed afterwards on DAOS
+//!   2.8.1).
+//!
+//! `metadata`, `open` and the remove calls give the last component to a libdfs
+//! function that does not follow it, so a link there is seen as a link:
+//! `metadata(link)` is [`FileType::Symlink`](crate::FileType::Symlink), also for
+//! a dangling one.
+//!
+//! [`Dfs::layout`](crate::Dfs::layout), [`rename`](crate::Dfs::rename),
+//! [`rename_dir`](crate::Dfs::rename_dir),
+//! [`read_dir_plus`](crate::Dfs::read_dir_plus) and
+//! [`set_dir_defaults`](crate::Dfs::set_dir_defaults) resolve their paths in the
+//! crate, one component at a time, and follow links of both kinds in any
+//! directory, also links to a directory above. All but the two moves follow the
+//! last component as well.
 
 use crate::error::{Error, Result};
 

@@ -12,9 +12,9 @@
 //! binary works with the DAOS 2.6 and 2.8 client libraries: tested against
 //! DAOS 2.8.1 and 2.6.4 systems; the 2.6.0 client library loads (I/O not run
 //! before 2.6.4). Two- and three-way replicated classes and several
-//! erasure-code classes are tested on five engines; the README lists which
-//! calls were run with which class, and other erasure-code classes are offered
-//! and untested.
+//! erasure-code classes are tested on five engines; `tests/README.md` of the
+//! repository lists which calls were run with which class. Other erasure-code
+//! classes are offered and untested.
 //!
 //! # Quick start
 //!
@@ -26,20 +26,26 @@
 //!         eprintln!("daos: {w}");
 //!     }
 //!     let dfs = daos::Dfs::connect("tank", "data")?;
-//!     dfs.write("/train/sample.bin", &[1, 2, 3])?;
-//!     let file = dfs.open("/train/sample.bin")?;
+//!     dfs.create_dir("/daos-example")?; // fails when the name is taken
+//!     dfs.write("/daos-example/sample.bin", &[1, 2, 3])?;
+//!     let file = dfs.open("/daos-example/sample.bin")?;
 //!     let mut buf = vec![0u8; file.size()? as usize];
 //!     file.read_exact_at(&mut buf, 0)?; // straight into buf, no copy
-//!     for entry in dfs.read_dir("/train")? {
+//!     file.close()?;
+//!     for entry in dfs.read_dir("/daos-example")? {
 //!         println!("{}", entry?.path());
 //!     }
-//!     dfs.remove_all("/train")?;
+//!     dfs.remove_file("/daos-example/sample.bin")?;
+//!     dfs.remove_dir("/daos-example")?;
 //!     dfs.close(std::time::Duration::from_secs(30))?;
 //!     Ok(())
 //! }
 //! ```
 //!
 //! # Object API
+//!
+//! Every `ids.next` gives a new object id. Save the id of an object
+//! ([`Kv::id`], [`Object::id`], [`Array::id`]) to open the same one later.
 //!
 //! ```no_run
 //! # fn main() -> Result<(), daos::Error> {
@@ -63,10 +69,11 @@
 //!
 //! # Transactions
 //!
-//! The blocking object, key-value and array calls take `tx: Option<&Tx>`; DFS
-//! calls and operations of an event queue take no transaction. A [`Tx`] is
-//! neither `Send` nor `Sync`; [`Container::transaction`] runs a closure and
-//! restarts it on `DER_TX_RESTART`.
+//! [`Container::transaction`] runs a closure in a transaction, commits it, and
+//! restarts it on `DER_TX_RESTART`. A call belongs to the transaction only when
+//! it is given the [`Tx`], also inside the closure; [`tx`] tells how, and what a
+//! read in a transaction sees. DFS calls and operations of an event queue take
+//! no transaction. A [`Tx`] is neither `Send` nor `Sync`.
 //!
 //! # Initialisation
 //!
@@ -74,8 +81,10 @@
 //! (server-provided client variables, provider settings). Call it before other
 //! threads start. [`Dfs::connect`], [`Pool::connect`] and [`Container::open`]
 //! never initialise; without [`init`] they return [`Error::NotInitialized`].
-//! The crate never finalises DAOS: the runtime stays until the process exits,
-//! and closing a mount, container or pool only returns its handles.
+//! The crate never finalises DAOS, because a library that is initialised again
+//! would let other threads use events of the old one: the runtime stays until
+//! the process exits, and closing a mount, container or pool only returns its
+//! handles.
 //! [`init_state`] tells where the process stands (not initialised, inside
 //! [`init`], ready, failed for good, or a refused fork child) without
 //! blocking, loading anything or changing state.
@@ -84,7 +93,8 @@
 //!
 //! [`Error::Dfs`] carries the errno libdfs returned, [`Error::Daos`] the DER
 //! code of a libdaos call. [`Error::raw_os_error`] and [`Error::kind`] work on
-//! both; `From<Error> for std::io::Error` keeps the errno for those two.
+//! both; `From<Error> for std::io::Error` keeps the errno for those two, but
+//! not the operation, the path and the DER code, so convert at the last moment.
 //!
 //! [`Error::class`] says what kind of failure an error is ([`ErrorClass`]),
 //! the same way on DAOS 2.6 and 2.8, and [`Error::is_transient`] whether the
@@ -106,45 +116,124 @@
 //!
 //! # Processes
 //!
-//! libdaos and DFS mount state do not survive `fork`. A fork child is
-//! refused when the parent had stored the result of [`init`], or when a
-//! thread of the parent was inside [`init`] or inside the library load of
-//! [`library_info`] at the moment of the fork. In a refused child [`init`],
-//! connects and operations that call DAOS on inherited handles return
-//! [`Error::Forked`] before they take a lock of the crate, so the child does
-//! not wait for a lock a parent thread held, and dropping inherited handles
-//! calls nothing in DAOS. [`init_state`] returns [`InitState::Forked`] in a
-//! refused child; [`library_info`], [`is_available`] and [`init_report`]
-//! answer there from the parent's report when the parent had stored it. The
-//! Processes part of the README lists the answers of these observers, what
-//! is not covered and how a child is recognised. Start workers with spawn
-//! (or fork then exec) and call [`init`] and connect in each process.
-//! Forking before [`init`] is fine, also after a [`library_info`] probe in
-//! the parent.
+//! libdaos and DFS mount state do not survive `fork`: a read-write mount
+//! keeps its object id allocator in process memory, so a parent and a child
+//! would hand out the same ids. Start workers with spawn (or fork then exec)
+//! and call [`init`] and connect in each process. Forking before [`init`] is
+//! fine, also after a [`library_info`] probe in the parent.
+//!
+//! A fork child is refused when the parent had stored the result of [`init`]
+//! (a report or a `dfs_init` failure), or when a thread of the parent was
+//! inside [`init`] or inside the library load of [`library_info`] at the
+//! moment of the fork. In a refused child these return [`Error::Forked`]
+//! before they take a lock of the crate or call DAOS, so the child does not
+//! wait for a lock a parent thread held:
+//!
+//! - [`init`], and the connect of a pool, container or mount, also to an
+//!   in-memory backend that was made before the fork;
+//! - every operation that calls DAOS on an inherited pool, container, mount,
+//!   file, object, key-value object, array or event queue;
+//! - `next` of a [`ReadDir`], also when names were buffered (an iterator that
+//!   had already ended with an error before the fork returns `None`).
+//!
+//! Dropping inherited handles calls nothing in DAOS and takes no lock of the
+//! crate.
+//!
+//! Not covered: a call that fails on its arguments or on a missing library
+//! symbol may report that instead. Key listings of objects and key-value
+//! objects may still hand out keys they had buffered before the fork; the next
+//! request to DAOS returns [`Error::Forked`]. An in-memory backend made in the
+//! child is one of its own and works there. A child that shares its parent's
+//! memory (`vfork`, `clone` with `CLONE_VM`, which `posix_spawn` uses) must not
+//! use the crate before `exec`.
+//!
+//! ## Answers in a refused child
+//!
+//! [`init_state`], [`init_report`], [`library_info`] and [`is_available`] do
+//! not call DAOS:
+//!
+//! | In a refused child | Parent's `init` had stored its report | Parent's `init` failed for good |
+//! |---|---|---|
+//! | [`init_state`] | [`InitState::Forked`] | [`InitState::Forked`] |
+//! | [`init_report`] | `Some` (the parent's report) | `None` |
+//! | [`library_info`] | `Ok` (the parent's library) | `Err(Error::Forked)` |
+//! | [`is_available`] | `true` | `false` |
+//! | [`init`], connect of a pool, container or mount | `Err(Error::Forked)` | `Err(Error::Forked)` |
+//!
+//! A child refused because a thread of the parent was inside [`init`] or the
+//! library load answers as in the last column only when the parent had not
+//! stored its report yet at the fork. A parent whose [`init`] had stored its
+//! report but had not returned yet gives the answers of the middle column,
+//! [`init_state`] being `Forked` all the same. The parent's stored `dfs_init`
+//! error is not reported in the child. When they answer from the report,
+//! [`library_info`] and [`is_available`] copy that data: in a child made with
+//! a raw `clone` of a multithreaded process the copy may wait on an allocator
+//! lock that another thread of the parent held. [`init_state`] and
+//! [`init_report`] only borrow the report, and the refusal without a report
+//! copies nothing.
+//!
+//! ## How a child is recognised
+//!
+//! Handles and the process state record the process that made them. The crate
+//! keeps a token in a private page and asks the kernel to clear that page in
+//! every child (`MADV_WIPEONFORK`, Linux 4.14 and newer). Where this works, any
+//! other process with its own copy of the address space is recognised on each
+//! call that checks the process (those listed above), however it was created
+//! (`fork`, `clone`, `clone3`) and whatever its process id.
+//!
+//! Where the page cannot be set up, the crate compares the kernel's process id
+//! with the recorded one on those calls and installs a `pthread_atfork`
+//! handler. A descendant with another process id is then still recognised on
+//! each of them. A descendant with the recorded process id (possible with PID
+//! namespaces) is recognised only if it or one of its ancestors since the
+//! record was made came from the C library's `fork` after the handler was
+//! installed. In this mode a process whose `getpid` system call is denied gets
+//! [`Error::Forked`], and the first use of the crate in a child made with a raw
+//! `clone` from a multithreaded process may wait on a lock of the C library.
 //!
 //! # One system per process
 //!
-//! The crate opens pool and container handles itself and shares them through
-//! a registry keyed by the pool and container strings and the access mode.
+//! The crate opens pool and container handles itself (`daos_pool_connect`,
+//! `daos_cont_open`, then `dfs_mount`), without the handle caches of libdfs, and
+//! shares them through a registry keyed by the pool and container strings and
+//! the access mode.
 //! The first successful connect fixes the DAOS system for the life of the
-//! process; a request for another system returns [`Error::Conflict`].
+//! process (no name and `daos_server`, the DAOS default, are the same system);
+//! a request for another system returns [`Error::Conflict`].
 //! Read-only and read-write connections to the same pool or container are
-//! separate handles.
+//! separate handles, and so are those of a pool or container given once by its
+//! label and once by its UUID. Two copies of this crate in one process (two
+//! versions in one dependency graph) each have a registry of their own.
 //!
 //! # Known issue: MR cache in multi-threaded processes
 //!
-//! Multi-threaded processes without MPI have crashed in the fabric provider's
-//! memory-registration cache (`ofi_mr_cache_search`) when freeing buffers used
-//! for reads. Set `CRT_MRC_ENABLE=0` in the launcher (shell, `mpirun -x`,
-//! systemd unit, container spec) before the process starts. The crate never
-//! writes the environment; [`InitReport`] shows what it found and warns.
+//! Multi-threaded processes that do not load MPI have hung or crashed inside
+//! the fabric provider's memory-registration cache (`ofi_mr_cache_search`,
+//! `ofi_insert_rebalance`) after freeing large buffers used for reads. This was
+//! seen with the verbs provider and a server configuration that pushed
+//! `CRT_MRC_ENABLE=1` to clients. The object and array read paths register
+//! their buffers the same way as file reads.
+//!
+//! Setting `CRT_MRC_ENABLE=0` avoids it, at the cost of a memory registration
+//! per I/O. It is recommended for multi-threaded processes on verbs and
+//! wherever the servers push `CRT_MRC_ENABLE=1`. The variable must be in the
+//! environment before `daos_init`, so set it in the launcher (shell,
+//! `mpirun -x`, systemd unit, container spec, or the parent that spawns the
+//! worker). A value the launcher sets wins over one pushed by the servers. The
+//! crate never writes the environment; [`InitReport`] shows what it found and
+//! warns.
+//!
 //! [`InitReport::mr_cache`] is the request this process observed before its
-//! own `daos_init`, read with the number rule of libdaos
-//! ([`MrCacheState`]); [`InitOptions::require_mr_cache_disabled`] makes
-//! [`init`] refuse unless that request is `RequestedDisabled`. What libdaos
-//! does with the request depends on the release: DAOS 2.6.5 and 2.8 differ
-//! from 2.6.4 in the default and in `UCX_RCACHE_ENABLE` (see
-//! [`MrCacheState`]).
+//! own `daos_init`, read with the number rule of libdaos;
+//! [`InitOptions::require_mr_cache_disabled`] makes [`init`] refuse unless that
+//! request is `RequestedDisabled`. [`MrCacheState`] tells what libdaos does with
+//! the request, which depends on the release.
+//!
+//! The stress test of the crate did not reproduce the problem with DAOS 2.8.1
+//! (client and single-engine server on one machine, provider `ofi+tcp`, no
+//! variables pushed by the servers): 16 threads each read a 64 MiB file 40
+//! times into a new buffer that was freed after the read, once with
+//! `CRT_MRC_ENABLE=0` and once with the variable unset.
 //!
 //! # Testing without DAOS
 //!

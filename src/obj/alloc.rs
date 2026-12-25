@@ -20,8 +20,8 @@ use crate::error::{Error, Result};
 /// one range. Where the kernel cannot clear the crate's token page in
 /// children, a descendant with the parent's process id (possible with PID
 /// namespaces) is recognised only when a `fork` of the C library lies
-/// between, after the crate's atfork handler was installed; see the README
-/// section Processes. Ids drawn and not used are lost.
+/// between, after the crate's atfork handler was installed; see
+/// [Processes](crate#processes). Ids drawn and not used are lost.
 pub struct OidAllocator {
     cont: Container,
     /// (next, end) of the current range.

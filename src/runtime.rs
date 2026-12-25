@@ -110,7 +110,10 @@ impl InitOptions {
 ///   used the environment of that moment.
 /// - `Unknown` is neither on nor off.
 ///
-/// See the crate-level text on the MR cache.
+/// Numbers are read as libdaos reads them: `0`, `00` and `+0` are 0, a negative
+/// number in range is a number, and `0x0`, `-0` or `0` followed by a space are
+/// rejected. The crate docs tell
+/// [what the setting is for](crate#known-issue-mr-cache-in-multi-threaded-processes).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MrCacheState {
@@ -338,7 +341,11 @@ pub(crate) fn runtime() -> Result<&'static Runtime> {
 /// `daos_init` modifies the process environment (it applies server-provided
 /// client variables and provider settings). The caller must guarantee that no
 /// other thread reads or writes the process environment while this call runs.
-/// The simplest way is to call it before any other thread is started.
+/// The simplest way is to call it before any other thread is started. In a
+/// Python extension, the import of the module does not ensure that: the
+/// interpreter or another extension may have started threads. Where other
+/// threads cannot be ruled out, do DAOS I/O in a process of its own, started
+/// with spawn, that calls `init` first.
 ///
 /// # Errors
 ///
@@ -487,7 +494,7 @@ pub enum InitState {
     /// had failed for good, or was inside [`init`] or the library load at the
     /// moment of the fork. [`init`], `connect` of a pool, container or
     /// mount, and operations that call DAOS on an inherited handle return
-    /// [`Error::Forked`] (the Processes part of the README lists what is
+    /// [`Error::Forked`] ([Processes](crate#processes) lists what is
     /// not covered). [`init_report`] and [`library_info`] still answer from the
     /// parent's report when the parent's [`init`] had stored it.
     ///

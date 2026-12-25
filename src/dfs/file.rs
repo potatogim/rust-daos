@@ -391,7 +391,8 @@ impl File {
     /// the rest of that chunk and writes a zero over the byte that was to
     /// stay. The crate cannot tell whether the loaded library has the
     /// correction, so it refuses these sizes on every library; size 0 and
-    /// every other size are offered.
+    /// every other size are offered. With chunks of 1 MiB, the default, the
+    /// refused sizes are 1, 1048577, 2097153 and so on.
     ///
     /// Other errors: `EPERM` from libdfs for a file opened read-only or a
     /// read-only mount; [`Error::Unsupported`] with a libdfs older than

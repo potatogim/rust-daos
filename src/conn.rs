@@ -305,6 +305,15 @@ impl Native {
 // Probes
 
 /// What a probe found (see [`Container::probe`](crate::Container::probe)).
+///
+/// The servers can forget a pool or container handle that this process still
+/// holds, for example after `dmg pool evict` or a long network partition.
+/// Calls with it then fail with `DER_NO_HDL`, and DFS calls with `EINVAL`,
+/// which has other causes too
+/// ([`Error::may_be_stale_handle`](crate::Error::may_be_stale_handle)). The
+/// crate never reopens a handle behind the caller's back: a probe retires what
+/// is gone, and the next connect or open of the same key makes a new
+/// connection.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {

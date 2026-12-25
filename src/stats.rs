@@ -34,7 +34,8 @@ pub struct Stats {
     /// once, also when two threads conclude the same; one that the caller
     /// retired before the probe is not counted.
     pub probes_gone: u64,
-    /// Read and write calls of files and arrays.
+    /// Read and write calls of files and arrays, blocking ones and those of
+    /// event queues. Each native call counts once.
     pub io: IoStats,
     /// How long the job that the helper thread runs has run; `None` when it
     /// runs none, when there is no helper thread, and in a fork child.

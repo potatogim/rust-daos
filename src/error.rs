@@ -223,8 +223,9 @@ pub enum Error {
         needed: u64,
     },
     /// The operation exists in DAOS but this crate version does not offer it
-    /// for this object or library (for example key enumeration on objects of
-    /// an erasure-coded class).
+    /// for this object or library, for example a listing of lexical keys of an
+    /// erasure-code object, or of any keys of one with a library older than
+    /// DAOS 2.6.4.
     #[non_exhaustive]
     Unsupported {
         /// What is not offered.
@@ -232,7 +233,7 @@ pub enum Error {
     },
     /// DAOS state used in a fork child, or in a process that cannot be shown
     /// to own it: where the crate falls back to comparing process ids (see
-    /// the Processes part of the README), a process whose process id cannot
+    /// [Processes](crate#processes)), a process whose process id cannot
     /// be read is refused as well, also when it never forked.
     #[non_exhaustive]
     Forked {

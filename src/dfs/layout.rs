@@ -178,6 +178,18 @@ impl Dfs {
     /// (`ENOTDIR`), more than 40 links (`ELOOP`). [`Error::MissingSymbol`]
     /// when the library lacks `dfs_obj_get_info`, `dfs_lookup_rel`,
     /// `dfs_obj2id` or `dfs_get_symlink_value`.
+    ///
+    /// ```no_run
+    /// # fn f(dfs: &daos::Dfs) -> daos::Result<()> {
+    /// let layout = dfs.layout("/data/model.bin")?;
+    /// if let Some(g) = layout.object_id.geometry() {
+    ///     println!(
+    ///         "{:?}: {} groups of {} shards, chunks of {} bytes",
+    ///         g.redundancy, g.groups, g.shards_per_group, layout.chunk_size
+    ///     );
+    /// }
+    /// # Ok(()) }
+    /// ```
     pub fn layout(&self, path: &str) -> Result<Layout> {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;
@@ -261,6 +273,17 @@ impl Dfs {
     /// looks whether the file exists. A class that cannot be used in the
     /// pool (for example more replicas than fault domains) therefore fails
     /// the call also for an existing file, which then keeps its content.
+    ///
+    /// ```no_run
+    /// # fn f(dfs: &daos::Dfs, data: &[u8]) -> daos::Result<()> {
+    /// dfs.create_dir("/daos-example")?; // fails when the name is taken
+    /// let mut layout = daos::CreateLayout::default();
+    /// layout.object_class = Some(daos::ObjectClass::RP_2G1);
+    /// layout.chunk_size = Some(4 << 20);
+    /// dfs.write_with("/daos-example/index.bin", data, &layout)?;
+    /// assert_eq!(dfs.layout("/daos-example/index.bin")?.chunk_size, 4 << 20);
+    /// # Ok(()) }
+    /// ```
     pub fn write_with(&self, path: &str, data: &[u8], layout: &CreateLayout) -> Result<()> {
         let mut options = super::OpenOptions::new();
         options

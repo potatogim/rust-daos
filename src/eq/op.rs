@@ -131,8 +131,9 @@ pub(crate) enum OpState<T, B> {
 
 /// An operation submitted to an event queue.
 ///
-/// As a [`Future`] it resolves to [`Done`] with the result and the buffer;
-/// it needs no runtime. [`Op::wait`] waits without an executor. Dropping it
+/// As a [`Future`] it resolves to `Ok` of a [`Done`] with the buffer and, in
+/// [`Done::result`], the outcome of the operation; `Err` is what
+/// [`Waited::Lost`] tells. It needs no runtime. [`Op::wait`] waits without an executor. Dropping it
 /// (or [`Op::abandon`]) ends no I/O: the operation keeps its buffer, its
 /// file and its slot of `max_in_flight` until the library completes it, and
 /// its buffer is then dropped by the thread that reaps.
