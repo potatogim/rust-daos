@@ -148,8 +148,7 @@ DFS:
 - The default mount (`Consistency::Auto`) calls `dfs_mount` once more with
   `DFS_BALANCED` when the first call returns `EPERM`, so a container created
   in the balanced mode mounts. A read-write request that libdfs refuses with
-  `EPERM` for another reason gets the result of that second call. After a
-  mount the crate calls `dfs_query` once, where the library has it.
+  `EPERM` for another reason gets the result of that second call.
 - A request for another consistency mode on one container is a second mount on
   the same container handle. `Container::close` unmounts all of them. With
   more than one mount in use, a close that returns `Busy`, or `Forked` from

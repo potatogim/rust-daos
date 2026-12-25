@@ -362,12 +362,17 @@ mod tests {
         let mem = Arc::new(MemDfs::new());
         let options = ConnectOptions::new("mock", "mock");
         let nodtx = Dfs::connect_mock_with(mem.clone(), &options).unwrap();
-        let balanced = options.clone().consistency(Consistency::Balanced);
-        let dtx = Dfs::connect_mock_with(mem.clone(), &balanced).unwrap();
-        mem.set_absent("dfs_query", true);
+        // The variable turns DTX on for a relaxed request and off for a
+        // balanced one; for the latter the query is needed, and absent.
+        mem.set_variable("DFS_USE_DTX", Some(b"1"));
         let relaxed = options.clone().consistency(Consistency::Relaxed);
-        let unknown = Dfs::connect_mock_with(mem.clone(), &relaxed).unwrap();
+        let dtx = Dfs::connect_mock_with(mem.clone(), &relaxed).unwrap();
+        mem.set_variable("DFS_USE_DTX", Some(b"0"));
+        mem.set_absent("dfs_query", true);
+        let balanced = options.clone().consistency(Consistency::Balanced);
+        let unknown = Dfs::connect_mock_with(mem.clone(), &balanced).unwrap();
         mem.set_absent("dfs_query", false);
+        mem.set_variable("DFS_USE_DTX", None);
         let ro = Dfs::connect_mock_with(mem.clone(), &options.clone().read_only(true)).unwrap();
         assert_eq!(nodtx.effective_consistency(), EffectiveConsistency::NoDtx);
         assert_eq!(dtx.effective_consistency(), EffectiveConsistency::Dtx);

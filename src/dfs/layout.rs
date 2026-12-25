@@ -1100,9 +1100,11 @@ mod tests {
             Err(Error::MissingSymbol { name, .. }) => assert_eq!(name, "dfs_query"),
             other => panic!("{other:?}"),
         }
-        // At a mount it only leaves the mode unknown.
+        // At a mount that needs it, it only leaves the mode unknown.
+        mem.set_variable("DFS_USE_DTX", Some(b"0"));
         let balanced = MountOptions::new().consistency(Consistency::Balanced);
         let second = cont.mount_dfs_with(&balanced).unwrap();
+        mem.set_variable("DFS_USE_DTX", None);
         assert_eq!(
             second.effective_consistency(),
             EffectiveConsistency::Unknown

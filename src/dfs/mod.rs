@@ -83,8 +83,9 @@ pub enum EffectiveConsistency {
     /// Such changes are separate updates; a failure between them leaves the
     /// earlier ones in place.
     NoDtx,
-    /// The library could not be asked (`dfs_query` is absent or failed).
-    /// Calls that need [`EffectiveConsistency::Dtx`] treat this as
+    /// The library could not be asked (`dfs_query` is absent or failed) where
+    /// the answer depends on it, see [`Dfs::effective_consistency`]. Calls
+    /// that need [`EffectiveConsistency::Dtx`] treat this as
     /// [`EffectiveConsistency::NoDtx`].
     Unknown,
 }
@@ -1339,17 +1340,27 @@ fn effective_mode(created: u32, flags: i32, variable: Option<&[u8]>) -> Effectiv
     }
 }
 
-/// Ask a fresh mount how its container was created and derive the mode it
-/// runs in. `Unknown` when `dfs_query` is absent or fails; the mount is
-/// usable either way.
+/// The mode a fresh mount runs in. libdfs is asked only when the answer
+/// depends on how the container was created, that is with the balanced flag
+/// while `DFS_USE_DTX` turns DTX off: `dfs_query` of DAOS 2.8 can end the
+/// process while the pool misses targets. `Unknown` when that query is absent
+/// or fails; the mount is usable either way.
 fn query_effective(backend: &dyn Raw, raw: *mut dfs_t, flags: i32) -> EffectiveConsistency {
     // Read first: libdfs read the variable inside `dfs_mount`.
     let variable = dtx_variable(backend);
+    let variable = variable.as_deref();
+    // Without the balanced flag libdfs mounts only a container created
+    // relaxed. With the flag both kinds run with DTX, unless the variable
+    // turns it off, which counts for a container created relaxed.
+    let asked = flags & sys::DFS_BALANCED != 0;
+    if !asked || apply_bool_variable(true, variable) {
+        return effective_mode(0, flags, variable);
+    }
     let mut attr = sys::dfs_attr_t::zeroed();
     // SAFETY: a mount that `dfs_mount` just returned and nothing else uses
     // yet; out-pointer to a local of the layout libdfs writes.
     match unsafe { crate::sys::api::opt::dfs_query(backend, raw, &mut attr) } {
-        Ok(0) => effective_mode(attr.da_mode, flags, variable.as_deref()),
+        Ok(0) => effective_mode(attr.da_mode, flags, variable),
         Ok(_) | Err(_) => EffectiveConsistency::Unknown,
     }
 }
@@ -1757,12 +1768,14 @@ impl Dfs {
 
     /// Whether libdfs runs the namespace changes of this mount in a
     /// distributed transaction. Derived once, right after `dfs_mount`, from
-    /// the mode the container was created with (`dfs_query`), the flags of
-    /// the mount and the environment variable `DFS_USE_DTX` as libdfs reads
-    /// it; it never changes afterwards. Works on a closed mount.
+    /// the mode the container was created with, the flags of the mount and
+    /// the environment variable `DFS_USE_DTX` as libdfs reads it; it never
+    /// changes afterwards. Works on a closed mount.
     ///
-    /// [`EffectiveConsistency::Unknown`] when the library has no `dfs_query`
-    /// or the call failed. Otherwise a container created balanced always gives
+    /// [`EffectiveConsistency::Unknown`] only when the mount was made with
+    /// the balanced flag, the variable turns DTX off and `dfs_query`, which
+    /// then has to tell how the container was created, is absent or failed.
+    /// Otherwise a container created balanced always gives
     /// [`EffectiveConsistency::Dtx`]. On a container created relaxed,
     /// `DFS_USE_DTX` overrides the request when it is set: a value that the C
     /// function `strtoll` reads completely as the number 0 (`0`, `+0`, `00`,
@@ -3178,19 +3191,61 @@ mod mount_tests {
         assert_eq!(errno(&r), libc::ENOENT);
         assert_eq!(seen, [rw, bal]);
 
-        // Without an answer from dfs_query the mount works and its mode is
-        // not known.
-        let (r, _) = mount_once(false, Balanced, None, |m| m.set_absent("dfs_query", true));
+        // Without an answer from dfs_query, where it is needed, the mount
+        // works and its mode is not known.
+        let off = Some("0");
+        let (r, _) = mount_once(false, Balanced, off, |m| m.set_absent("dfs_query", true));
         let dfs = r.unwrap();
         assert_eq!(dfs.effective_consistency(), EffectiveConsistency::Unknown);
         dfs.write("/f", b"x").unwrap();
-        let (r, _) = mount_once(true, Auto, None, |m| m.fail_next("dfs_query", libc::EIO));
+        let (r, _) = mount_once(true, Auto, off, |m| m.fail_next("dfs_query", libc::EIO));
         let dfs = r.unwrap();
         assert_eq!(dfs.effective_consistency(), EffectiveConsistency::Unknown);
         assert_eq!(
             dfs.read("/f").unwrap_err().raw_os_error(),
             Some(libc::ENOENT)
         );
+    }
+
+    /// `dfs_query` of DAOS 2.8 can end the process while the pool misses
+    /// targets: a mount calls it only when its mode depends on the answer.
+    #[test]
+    fn mount_queries_only_when_the_mode_depends_on_it() {
+        use Consistency::{Auto, Balanced, Relaxed};
+        for created in [false, true] {
+            for request in [Auto, Relaxed, Balanced] {
+                if created && request == Relaxed {
+                    continue; // libdfs refuses this mount
+                }
+                for variable in [None, Some("1"), Some("yes"), Some("0")] {
+                    let mem = Arc::new(MemDfs::new());
+                    if created {
+                        mem.add_balanced_container("c");
+                    }
+                    mem.set_variable("DFS_USE_DTX", variable.map(str::as_bytes));
+                    let options = ContainerOptions::new("p", "c");
+                    let cont = Container::open_mock(mem.clone(), &options).unwrap();
+                    let dfs = cont
+                        .mount_dfs_with(&MountOptions::new().consistency(request))
+                        .unwrap();
+                    let flag = created || request == Balanced;
+                    let needed = flag && variable == Some("0");
+                    let case = format!("{created} {request:?} {variable:?}");
+                    assert_eq!(mem.calls("dfs_query"), u64::from(needed), "{case}");
+                    // The answer is the one a query gives.
+                    let mode = match dfs.attributes().unwrap().consistency {
+                        Balanced => sys::DFS_BALANCED as u32,
+                        _ => 0,
+                    };
+                    let flags = *mem.mount_flags().last().unwrap();
+                    assert_eq!(
+                        dfs.effective_consistency(),
+                        effective_mode(mode, flags, variable.map(str::as_bytes)),
+                        "{case}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

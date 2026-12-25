@@ -721,9 +721,9 @@ fn optional_functions_are_resolved_one_by_one() {
         .map(|e| e.unwrap().path())
         .collect();
     assert_eq!(names, ["/d/f"]);
-    // The mount could not be asked how its container was created.
+    // The mode of this mount is known without dfs_query, which is absent.
     assert_eq!(dfs.requested_consistency(), Consistency::Auto);
-    assert_eq!(dfs.effective_consistency(), EffectiveConsistency::Unknown);
+    assert_eq!(dfs.effective_consistency(), EffectiveConsistency::NoDtx);
     // A function that is present works next to the absent ones.
     assert_eq!(dfs.file_type("/d/f").unwrap(), daos::FileType::File);
     assert_eq!(dfs.file_type("/d").unwrap(), daos::FileType::Dir);
@@ -746,8 +746,7 @@ fn optional_functions_are_resolved_one_by_one() {
     // The layout calls need neither of the two.
     assert_eq!(dfs.layout("/d/f").unwrap().chunk_size, 1 << 20);
     // A move to a new name reaches the lookup of dfs_move, which is absent;
-    // nothing moves. (A replace ends earlier: this mount does not know
-    // whether it runs with DTX.)
+    // nothing moves. (A replace ends earlier: this mount runs without DTX.)
     match dfs.rename("/d/f", "/d/g") {
         Err(Error::MissingSymbol { name, library, .. }) => {
             assert_eq!(name, "dfs_move");
@@ -811,7 +810,8 @@ fn read_dir_plus_ends_after_a_failed_batch() {
     assert_eq!(ctl.live_objects(), 0);
 }
 
-/// With `dfs_query` the mount reports the mode it runs in.
+/// The mount reports the mode it runs in, and calls `dfs_query` only when
+/// the mode depends on how the container was created.
 fn mount_modes_through_the_library() {
     init_mock(MockVariant::Full);
     let ctl = MockCtl::open(MockVariant::Full);
@@ -821,21 +821,30 @@ fn mount_modes_through_the_library() {
     let balanced = Dfs::connect_with(&options).unwrap();
     assert_eq!(balanced.effective_consistency(), EffectiveConsistency::Dtx);
     assert_eq!(ctl.calls("dfs_mount"), 2);
-    assert_eq!(ctl.calls("dfs_query"), 2);
+    assert_eq!(ctl.calls("dfs_query"), 0);
     assert_eq!(ctl.calls("daos_cont_open"), 1);
+    balanced.close(T).unwrap();
+    // With the variable at 0 the container has to be asked.
+    std::env::set_var("DFS_USE_DTX", "0");
+    let balanced = Dfs::connect_with(&options).unwrap();
+    assert_eq!(ctl.calls("dfs_query"), 1);
+    assert_eq!(
+        balanced.effective_consistency(),
+        EffectiveConsistency::NoDtx
+    );
+    balanced.close(T).unwrap();
     // A failing query leaves the mount usable.
     ctl.set_fail("dfs_query", libc::EIO, 0, 1);
-    let options = ConnectOptions::new("pool", "cont").consistency(Consistency::Relaxed);
-    let relaxed = Dfs::connect_with(&options).unwrap();
+    let unknown = Dfs::connect_with(&options).unwrap();
     assert_eq!(
-        relaxed.effective_consistency(),
+        unknown.effective_consistency(),
         EffectiveConsistency::Unknown
     );
-    relaxed.write("/q", b"1").unwrap();
-    for d in [auto, balanced, relaxed] {
+    unknown.write("/q", b"1").unwrap();
+    for d in [auto, unknown] {
         d.close(T).unwrap();
     }
-    assert_eq!(ctl.calls("dfs_umount"), 3);
+    assert_eq!(ctl.calls("dfs_umount"), 4);
     assert_eq!(ctl.live_conts(), 0);
 }
 
@@ -4498,10 +4507,11 @@ fn main() {
         ),
         case("mount_enoent_retry", mount_enoent_retry),
         case("plain_names_variant", plain_names_variant),
-        case(
-            "optional_functions_are_resolved_one_by_one",
-            optional_functions_are_resolved_one_by_one,
-        ),
+        Case {
+            name: "optional_functions_are_resolved_one_by_one",
+            run: optional_functions_are_resolved_one_by_one,
+            env: &[("DFS_USE_DTX", None)],
+        },
         Case {
             name: "mount_modes_through_the_library",
             run: mount_modes_through_the_library,
