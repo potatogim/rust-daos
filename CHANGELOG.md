@@ -97,9 +97,9 @@ Closing and handles:
 
 - `daos::close_all` and `daos::shutdown` close the pool and container handles
   of the process that can be closed within a timeout, on a helper thread, and
-  report what is left in a `CloseReport`. They do not close event queues.
-  Connects, opens and mounts return `Error::ShuttingDown` while a call runs,
-  and for good after `shutdown`.
+  report what is left in a `CloseReport`. They do not close event queues. Pool
+  connects, container opens and mounts return `Error::ShuttingDown` while a
+  call runs, and for good after `shutdown`.
 - `Container::probe` and `Dfs::probe` ask the servers whether they still know
   the handles and return a `Health`; a handle found gone is retired. A libdaos
   call that returns `DER_NO_HDL` marks its connection, and the crate probes a
@@ -148,8 +148,8 @@ DFS:
 - The default mount (`Consistency::Auto`) calls `dfs_mount` once more with
   `DFS_BALANCED` when the first call returns `EPERM`, so a container created
   in the balanced mode mounts. A read-write request that libdfs refuses with
-  `EPERM` for another reason gets the result of that second call. Every mount
-  is followed by one `dfs_query`.
+  `EPERM` for another reason gets the result of that second call. After a
+  mount the crate calls `dfs_query` once, where the library has it.
 - A request for another consistency mode on one container is a second mount on
   the same container handle. `Container::close` unmounts all of them. With
   more than one mount in use, a close that returns `Busy`, or `Forked` from

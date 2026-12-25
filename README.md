@@ -129,7 +129,7 @@ One binary works with the client libraries of DAOS 2.6 and 2.8.
 |---|---|
 | 2.8 | Tested on 2.8.1, with one engine and with five in three fault domains. |
 | 2.6.4 and 2.6.5 | Tested on 2.6.4 in the same way. 2.6.5 was not run. |
-| 2.6.0 to 2.6.3 | The library loads, and layouts and declarations were checked against the headers of 2.6.0. I/O was not run. Resizing files, directory classes and defaults, container hints, key listings of erasure-code objects and `read_dir_plus` of erasure-code directories return `Error::Unsupported`. |
+| 2.6.0 to 2.6.3 | The library loads, and layouts and declarations were checked against the headers of 2.6.0. I/O was not run. Resizing and punching files, directory classes and defaults, container hints, key listings of erasure-code objects and `read_dir_plus` of erasure-code directories return `Error::Unsupported`. |
 
 The tests with five engines cover replicated classes (`RP_2*`, `RP_3*`) and
 the erasure-code classes `EC_2P1G1`, `EC_2P1G2`, `EC_2P1GX` and `EC_4P1G1`.
@@ -288,6 +288,9 @@ fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
   listing. Without it the call takes effect on its own, and an abort does not
   undo it. (In the in-memory backend a commit can overwrite such a write to
   the same object, see [`daos::mock`][mock].)
+- `Container::transaction` runs its closure again when the transaction has to
+  restart. Keep out of it what must not happen twice. An error with `op`
+  `"daos_tx_close"` comes after a successful commit: the changes are stored.
 - A read in a transaction does not see what the same transaction wrote.
 - A fetch of records leaves the buffer untouched where nothing is stored, and
   so can a read of an array ([`daos::array`][array] says when). Zero the
@@ -295,6 +298,10 @@ fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
 - An array opened with `array_open_with_attr` needs the cell and chunk size it
   was always used with. Other values corrupt the view of the data and cannot
   be detected.
+- `Dfs::write` empties an existing file first, and a failed write can leave a
+  part of the data. To keep the old content until the new one is complete,
+  publish the file with `rename`.
+- `OpenMode::Exclusive` does not keep other writers out.
 - Objects made through `Container` in a POSIX container are invisible to DFS,
   and a DFS consistency check may report or remove them. Use a container of
   their own.
@@ -335,7 +342,9 @@ fn main() -> Result<(), daos::Error> {
 
 In async code, `op.await?` gives a `Done`: the buffer in `buf` and the outcome
 of the I/O in `result`, which is a `Result` of its own.
-`op.timeout(duration).await` gives a `Waited` as above:
+`op.timeout(duration).await` gives a `Waited` as above. Both need a queue that
+reaps by itself, which is the default; with `Reaper::Caller` something else
+has to call `Eq::poll` meanwhile:
 
 ```rust,no_run
 use daos::eq::Eq;
@@ -388,7 +397,8 @@ DFS:
 - A move of a directory by another process is not noticed by cached directory
   handles: paths below the old name keep working for a while. Set
   [`dir_cache_capacity`][dircache] to 0 when other processes move directories
-  that this one uses.
+  that this one uses. It counts when the mount is made: a connect that shares
+  a live mount gets the cache of that one.
 - The defaults of the container root cannot be changed after the container was
   created.
 
@@ -497,8 +507,9 @@ fn main() -> Result<(), daos::Error> {
 ```
 
 The tests of the crate itself run with `cargo test --all-features`, also
-without DAOS. [tests/README.md](tests/README.md) describes them and the suites
-that run against a DAOS system.
+without DAOS. Unset `DAOS_POOL` and `DAOS_CONT` before: where they are set,
+the suites for a DAOS system run as well, and these remove containers and
+directories. [tests/README.md](tests/README.md) describes all of them.
 
 ## Scope
 

@@ -94,8 +94,9 @@ pub enum ErrorClass {
 
 /// Which layer the failing call belongs to.
 ///
-/// The layer of the call that failed, taken from the name of the C function.
-/// It is where the error was reported, nothing more.
+/// The layer of the call that failed, taken from the name in the error. It is
+/// where the error was reported, nothing more, and does not show that the
+/// library was called.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorScope {

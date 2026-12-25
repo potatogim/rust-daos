@@ -32,6 +32,10 @@ repository; CI rejects pull requests with unsigned commits.
 
 ## Checks to run locally
 
+Unset `DAOS_POOL`, `DAOS_CONT` and `RUST_DAOS_REQUIRE_REAL` first.
+`cargo test` includes the suites for a DAOS system, and these run where the
+variables are set.
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
@@ -41,7 +45,10 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cargo +1.77 check --all-features --all-targets     # MSRV
 ```
 
-With a DAOS system:
+With a DAOS system, a pool for tests and a POSIX container made for the run in
+the relaxed mode
+([tests/README.md](tests/README.md#running-the-suites-against-daos) tells what
+the suites need and what they remove):
 
 ```sh
 CRT_MRC_ENABLE=0 DAOS_POOL=<pool> DAOS_CONT=<posix container> \
@@ -59,11 +66,14 @@ how it works and how to start the same container locally.
 
 The C mock (`tests/mock`) needs a C compiler (`cc`, or `CC`).
 
-Header checks against a DAOS checkout:
+Header checks against a DAOS checkout (the second one needs a C compiler and the
+UUID development headers):
 
 ```sh
 tools/check-headers.sh ~/src/daos v2.6.4 v2.8.1      # prototype and macro snapshot
-tools/abi-probe/run.sh ~/src/daos v2.6.4 v2.8.1      # sizes, offsets, constants, DER codes
+tools/abi-probe/run.sh ~/src/daos v2.6.4 v2.8.1      # writes abi/layout-<tag>.txt
+cargo test --lib abi_layout_matches_probe_files      # compares those files with the crate
+git diff -- abi/
 ```
 
 ## Changes to the FFI declarations
@@ -74,7 +84,10 @@ in the same pull request:
 
 - `abi/prototypes.txt` (`tools/check-headers.sh --print --dir <include> <tag>`),
 - the ABI probe and its outputs (`tools/abi-probe/run.sh`, `abi/layout-*.txt`),
-- `abi/symbols.txt` when a symbol is added to the `raw_api!` list,
+- `abi/symbols.txt` when a symbol is added to the `raw_api!` list, and with it
+  `abi/symbols-installed-2.6.4.txt` and `abi/symbols-installed-2.8.1-4.txt`: the
+  case `symbols` of `real_daos_obj` writes such a list to the file named by
+  `RUST_DAOS_SYMBOLS_OUT`, and CI compares it with the recorded one,
 - the C mock (`tests/mock/libdfs_mock.c`, `tests/mock/libdaos_mock.c`),
 - `src/der_table.rs` and `abi/der2errno-*.txt` when error codes change
   (`tools/gen-der-table.sh`), then the class of each new code (see below).

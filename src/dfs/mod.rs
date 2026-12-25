@@ -1761,12 +1761,13 @@ impl Dfs {
     /// the mount and the environment variable `DFS_USE_DTX` as libdfs reads
     /// it; it never changes afterwards. Works on a closed mount.
     ///
-    /// A container created balanced always gives
+    /// [`EffectiveConsistency::Unknown`] when the library has no `dfs_query`
+    /// or the call failed. Otherwise a container created balanced always gives
     /// [`EffectiveConsistency::Dtx`]. On a container created relaxed,
-    /// `DFS_USE_DTX` overrides the request when it is set: a value that the
-    /// C function `strtoll` reads completely as the number 0 (`0`, `+0`,
-    /// `00`, with leading white space) turns DTX off, any other value, also
-    /// an empty one, `false` or `0` followed by a space, turns it on. So a
+    /// `DFS_USE_DTX` overrides the request when it is set: a value that the C
+    /// function `strtoll` reads completely as the number 0 (`0`, `+0`, `00`,
+    /// with leading white space) turns DTX off, any other value, also an empty
+    /// one, `false` or `0` followed by a space, turns it on. So a
     /// [`Consistency::Balanced`] request can give
     /// [`EffectiveConsistency::NoDtx`], and code that needs atomic changes
     /// checks this value, not the request.
@@ -1861,6 +1862,11 @@ impl Dfs {
     /// Create or truncate `path` (parents created) and write `data`. A new
     /// file gets the object class and chunk size its directory or the
     /// container gives it; [`Dfs::write_with`] chooses them.
+    ///
+    /// An existing file is truncated before the write: after an error it can
+    /// be empty or hold a part of `data`. To keep the old content until the
+    /// new one is complete, publish the file with a
+    /// [`rename`](Dfs::rename).
     pub fn write(&self, path: &str, data: &[u8]) -> Result<()> {
         let f = self.open_with(
             path,
@@ -2217,10 +2223,12 @@ impl Dfs {
     /// returns `Ok` when the mount is closed already, or when its unmount was
     /// started elsewhere by the time this call takes the mount gate.
     ///
-    /// Affects every clone of this `Dfs`. Later operations on old handles
-    /// return [`Error::Closed`] (a [`ReadDir`] may first return names it had
-    /// already read); a later [`Dfs::connect`] creates a new mount. DAOS
-    /// itself stays initialised.
+    /// Affects every clone of this `Dfs`. Later operations that need the
+    /// closed handles return [`Error::Closed`] (a [`ReadDir`] or
+    /// [`ReadDirPlus`] may first return entries it had already read, and
+    /// [`File::read_at`] and [`File::write_all_at`] with an empty buffer
+    /// return `Ok`); a later [`Dfs::connect`] creates a new mount. DAOS itself
+    /// stays initialised.
     ///
     /// [`Error::Busy`] when operations still run after `timeout`, or when
     /// another close of the mount (also a container close) still holds the

@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
 # Record the answers of the six error predicates of a released version in
-# abi/predicates-<ref>.txt. The predicates of a release never change their
-# answers; src/error.rs compares the current code with this file.
+# abi/predicates-<ref>.txt, for the error variants that 0.1 has. The
+# predicates of a release never change their answers; a test in src/error.rs
+# compares the current code with abi/predicates-v0.1.0.txt, and holds the
+# answers for later variants itself (VARIANTS_ADDED_AFTER_0_1).
 #
 # Usage: tools/gen-predicate-fixture.sh <ref> [<output>]
 #   <ref>     tag or commit, for example v0.1.0

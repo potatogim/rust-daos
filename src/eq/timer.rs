@@ -15,11 +15,12 @@ use crate::fork::Stamp;
 
 /// An [`Op`] awaited with a deadline: made by [`Op::timeout`].
 ///
-/// As a [`Future`] it resolves to [`Waited::Done`] when the operation
-/// completes first, and to [`Waited::Pending`] with the same operation when
-/// the deadline passes first. A deadline that passes ends the wait only:
-/// the operation keeps its buffer, its file and its slot of
-/// `max_in_flight` until the library completes it.
+/// As a [`Future`] it resolves to [`Waited::Done`] when the result is there at
+/// the time it is polled, also after the deadline; to [`Waited::Pending`] with
+/// the same operation when the deadline has passed and the result is not
+/// there; and to [`Waited::Lost`] when the operation can give nothing back. A
+/// deadline that passes ends the wait only: the operation keeps its buffer,
+/// its file and its slot of `max_in_flight` until the library completes it.
 ///
 /// In thread mode the reaper sees an expiry within one `poll_slice`. In
 /// caller mode an expiry is seen when someone polls the queue (a zero wait

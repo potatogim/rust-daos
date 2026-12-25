@@ -338,9 +338,11 @@ pub struct FetchOutput {
 }
 
 impl FetchOutput {
-    /// `iod_size` per akey, in the order added: the size of the single
-    /// value (0 when absent), or the record size (0 when no record of the
-    /// requested extents exists).
+    /// `iod_size` per akey, in the order added: the size of the single value
+    /// (0 when absent), or the record size as DAOS reports it. A record size
+    /// above 0 does not show that the requested records exist: it can come
+    /// from others of the akey, and holes leave their bytes of the buffer
+    /// unchanged.
     pub fn sizes(&self) -> &[u64] {
         &self.sizes
     }
@@ -348,11 +350,12 @@ impl FetchOutput {
 
 /// Builder of one `daos_obj_fetch`. See the [module docs](crate::obj).
 ///
-/// Single values: a buffer at least as large as the value receives it and
-/// the reported size says how many bytes; a smaller one gives
-/// [`Error::BufferTooSmall`]. If every akey of the fetch has an empty buffer,
-/// the call is a size probe (no data is transferred). Empty and non-empty
-/// buffers cannot be mixed in one fetch.
+/// Single values: a buffer at least as large as the value receives it and the
+/// reported size says how many bytes; a smaller one gives
+/// [`Error::BufferTooSmall`]. A fetch of single values only, all with empty
+/// buffers, is a size probe (no data is transferred). Empty and non-empty
+/// buffers cannot be mixed in one fetch, and records always need a buffer of
+/// the requested size.
 #[must_use = "a builder does nothing until execute"]
 pub struct Fetch<'a> {
     obj: &'a Object,

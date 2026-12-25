@@ -50,10 +50,13 @@
 //! # }
 //! ```
 //!
-//! In async code, `op.await?` gives a [`Done`]: the buffer in [`Done::buf`] and
-//! the outcome of the I/O in [`Done::result`], which is a `Result` of its own.
-//! The outer error means that the operation can give nothing back, as
-//! [`Waited::Lost`]. `op.timeout(duration).await` gives a [`Waited`] as above:
+//! In async code, `op.await?` gives a [`Done`]: the buffer in [`Done::buf`]
+//! and the outcome of the I/O in [`Done::result`], which is a `Result` of its
+//! own. The outer error means that the operation can give nothing back, as
+//! [`Waited::Lost`]. `op.timeout(duration).await` gives a [`Waited`] as above.
+//! This needs a queue that reaps by itself ([`Reaper::Thread`], the default);
+//! with [`Reaper::Caller`] another task or thread has to call [`Eq::poll`]
+//! meanwhile, or both futures can wait without an end:
 //!
 //! ```no_run
 //! use daos::eq::Eq;

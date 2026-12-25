@@ -6,12 +6,14 @@
 //!
 //! Units are cells: an array has a fixed cell size (bytes per cell) and a
 //! chunk size (cells per dkey). A buffer always holds exactly
-//! `sum(len) * cell_size` bytes. A request of zero cells (an empty range
-//! list, ranges whose lengths are all zero, or an empty buffer) makes no
-//! DAOS call and succeeds, like `std::io::Read::read(&mut [])`. It is still
-//! checked like any other call first: in a fork child it returns
-//! [`Error::Forked`], after [`Container::close`] [`Error::Closed`], and with a
-//! transaction that is not open an error.
+//! `sum(len) * cell_size` bytes. A list of ranges has at most 16,384 entries,
+//! those of length zero included; a longer one is [`Error::InvalidArgument`].
+//! A request of zero cells (an empty range list, ranges whose lengths are all
+//! zero, or an empty buffer) makes no DAOS call and succeeds, like
+//! `std::io::Read::read(&mut [])`. It is still checked like any other call
+//! first: in a fork child it returns [`Error::Forked`], after
+//! [`Container::close`] [`Error::Closed`], and with a transaction that is not
+//! open an error.
 //!
 //! What a read returns depends on the array type:
 //!
@@ -468,6 +470,11 @@ impl Array {
 
     /// File-like read of a byte array ([`ObjectType::ArrayByte`] only):
     /// returns the cells read, fewer than requested at the end of the array.
+    ///
+    /// Not for a snapshot transaction: the count can follow the latest size of
+    /// the array there (see the [module docs](self)). To read a snapshot to
+    /// its end, ask for its [`size`](Array::size) with the transaction, read
+    /// no further than that, and hand in a zeroed buffer.
     pub fn read_at_to_end(&self, tx: Option<&Tx<'_>>, index: u64, buf: &mut [u8]) -> Result<u64> {
         if !self.is_byte_array() {
             return Err(Error::InvalidArgument(

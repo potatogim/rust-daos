@@ -324,7 +324,9 @@ impl File {
         Ok(())
     }
 
-    /// Write all of `buf` at `offset`. DFS writes all bytes or fails.
+    /// Write all of `buf` at `offset`. `Ok` means that all bytes were written.
+    /// After an error a part of them can have been stored; the call cannot
+    /// tell how many.
     pub fn write_all_at(&self, buf: &[u8], offset: u64) -> Result<()> {
         self.mount.stamp.check()?;
         if buf.is_empty() {

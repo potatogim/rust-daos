@@ -133,10 +133,12 @@ pub(crate) enum OpState<T, B> {
 ///
 /// As a [`Future`] it resolves to `Ok` of a [`Done`] with the buffer and, in
 /// [`Done::result`], the outcome of the operation; `Err` is what
-/// [`Waited::Lost`] tells. It needs no runtime. [`Op::wait`] waits without an executor. Dropping it
-/// (or [`Op::abandon`]) ends no I/O: the operation keeps its buffer, its
-/// file and its slot of `max_in_flight` until the library completes it, and
-/// its buffer is then dropped by the thread that reaps.
+/// [`Waited::Lost`] tells. It needs no runtime, but in caller mode
+/// ([`Reaper::Caller`](super::Reaper::Caller)) somebody has to reap the queue
+/// meanwhile: awaiting does not. [`Op::wait`] waits without an executor.
+/// Dropping it (or [`Op::abandon`]) ends no I/O: the operation keeps its
+/// buffer, its file and its slot of `max_in_flight` until the library
+/// completes it, and its buffer is then dropped by the thread that reaps.
 ///
 /// An `Op` can be sent to another thread; it is not `Sync`:
 ///
@@ -285,10 +287,11 @@ impl<T, B> Op<T, B> {
         }
     }
 
-    /// Wait for the operation with a deadline `after` from now, fixed by
-    /// this call: the [`Timeout`] resolves to [`Waited::Done`], or to
-    /// [`Waited::Pending`] with this operation once the deadline passed.
-    /// A deadline too far to represent never passes.
+    /// Wait for the operation with a deadline `after` from now, fixed by this
+    /// call: the [`Timeout`] resolves to [`Waited::Done`], or to
+    /// [`Waited::Pending`] with this operation once the deadline passed (see
+    /// [`Timeout`] for which of the two when both are true). A deadline too
+    /// far to represent never passes.
     pub fn timeout(self, after: Duration) -> Timeout<T, B> {
         Timeout::new(self, after)
     }

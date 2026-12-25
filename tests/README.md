@@ -64,33 +64,47 @@ headers; not triggered by the suite).
 
 ## Running the suites against DAOS
 
-Each case runs in its own subprocess. Give `real_daos` a POSIX container made
-for the run: it works below `/daos-crate-test`, removes that directory with
-everything in it, and makes a few entries beside it for a while:
+The suites are part of `cargo test` and run where `DAOS_POOL` (for `real_daos`
+also `DAOS_CONT`) is set. They need:
+
+- DAOS 2.6.4 or newer, with `libdfs.so` on the loader path under that name,
+  and the default system name `daos_server`;
+- a pool for tests, with rank 0 in it, whose containers get redundancy factor
+  0 by default. The first case of `real_daos_obj` destroys every container
+  whose label starts with `rust-daos-test-`, also those of another run. In a
+  pool shared with others set `RUST_DAOS_NAMED_FIXTURES=1` (see "A pool shared
+  with others");
+- for `real_daos` a POSIX container made for the run in the relaxed mode, the
+  default (`daos container create tank posix --type POSIX`). The suite removes
+  `/daos-crate-test` with everything in it, and makes a few entries beside it
+  for a while.
+
+`real_daos_obj` looks for `DAOS_CONT`, where it is set, in the list of the
+pool: give the label, not the UUID. Each case runs in its own subprocess:
 
 ```sh
 CRT_MRC_ENABLE=0 DAOS_POOL=tank DAOS_CONT=posix \
     cargo test --features eq --test real_daos
+CRT_MRC_ENABLE=0 DAOS_POOL=tank \
+    cargo test --features eq --test real_daos_obj
 ```
 
-`real_daos_obj` creates containers labelled `rust-daos-test-<pid>-<case>` in
-`DAOS_POOL` and destroys each by the UUID its creation returned, also when a
-case fails; its first case removes leftovers with that prefix (see "A pool
-shared with others"). Cases that need the `daos` tool are skipped where it
-cannot be run, or fail with `RUST_DAOS_REQUIRE_REAL=1`:
+`real_daos_obj` creates containers labelled `rust-daos-test-<pid>-<case>` and
+destroys each by the UUID its creation returned, also when a case fails, if
+the system still answers. Cases that need the `daos` tool are skipped where it
+cannot be run, or fail with `RUST_DAOS_REQUIRE_REAL=1`.
 
-```sh
-export CRT_MRC_ENABLE=0 DAOS_POOL=tank
-cargo test --features eq --test real_daos_obj
-cargo test --features eq --test real_daos_obj -- --ignored    # plus the multi-engine cases
-```
+`CRT_MRC_ENABLE=0` is what the cases are started with. Three of them remove it
+on purpose: `mr_stress_default_env`, `eq_mr_stress_default_env` and
+`mr_stress_objects_default_env`. Where the memory-registration cache makes
+trouble (see the README), leave them out by naming the cases to run.
 
 Without `--features eq` the cases with event queues are not built.
 
 | Variable | Meaning |
 |---|---|
-| `DAOS_SYS` | DAOS system name |
-| `RUST_DAOS_EXPECT_DAOS` | Also check the behaviour of a version: `2.6` or `2.8` for the capabilities, the exact release such as `2.6.4` or `2.8.1` also for the MR cache variables, which differ between 2.6.4 and 2.6.5 |
+| `DAOS_SYS` | DAOS system name, for the cases that pass one; the full suites need the default system |
+| `RUST_DAOS_EXPECT_DAOS` | Also check the behaviour of a version: `2.6` or `2.8`. On 2.6 give the exact release, such as `2.6.4`, for the MR cache variables, which differ between 2.6.4 and 2.6.5, and an exact release on both lines for `array_set_size_one_past_chunk_start` |
 | `RUST_DAOS_SERVER_CLIENT_ENV` | The servers' `client_env_vars` as space-separated `NAME=VALUE` items, empty for none; needed with 2.6.0 to 2.6.4 |
 | `RUST_DAOS_REQUIRE_REAL=1` | Fail when `DAOS_POOL` or, for `real_daos`, `DAOS_CONT` is missing, or when the `daos` tool cannot be run |
 | `RUST_DAOS_NAMED_FIXTURES=1` | `real_daos_obj` only: remove nothing by label prefix and make no unlabelled container |
@@ -101,7 +115,10 @@ Without `--features eq` the cases with event queues are not built.
 skipped when there is no C compiler.
 
 `examples/bench` measures calls, queues and listings against a DAOS system,
-and `tools/bench` makes the same blocking calls from C:
+and `tools/bench` makes the same blocking calls from C. Before its write parts
+the program waits up to 300 seconds until every target has half its space
+free, and fails when that does not come. The output file of the script must
+not exist:
 
 ```sh
 cargo run --release --features eq --example bench -- compare pool=tank
@@ -110,22 +127,22 @@ tools/bench/run.sh tank results.jsonl
 
 ## Error classes and the init state against real DAOS
 
-`real_daos` and `real_daos_obj` check, next to the older predicates, the
-class and scope of the errors a real system returns: an existing and a
-missing entry (`Entry`), an unknown pool (`Pool`) and container
-(`Container`), the system conflict (`Local`, `Runtime`), a write and a
-`create_dir` on a read-only mount (`PermissionDenied`, `Entry`), conditional
-object updates and fetches (`Object`) and the restarts of concurrent
-transactions (`TxRestart`, not transient). `init_state_and_mr_cache` walks
-the init state around a real `init` and checks the MR cache request launched
-with `CRT_MRC_ENABLE=0`: `FI_MR_CACHE_MAX_COUNT` is `0` afterwards, and
-`UCX_RCACHE_ENABLE` is `n` on DAOS 2.6.5 and 2.8 (also over a launcher value
-`y`). DAOS 2.6.4 does not write it: the launcher value `y` stays, and an
-unset variable stays unset unless the servers' client variables fill it.
-That check needs the exact release in `RUST_DAOS_EXPECT_DAOS` (`2.6` alone
-does not tell 2.6.4 and 2.6.5 apart, and the check is skipped) and, for
-2.6.4, `RUST_DAOS_SERVER_CLIENT_ENV` with the servers' `client_env_vars`
-(empty for none).
+`real_daos` and `real_daos_obj` check, next to the older predicates, the class
+and scope of the errors a real system returns: an existing and a missing entry
+(`Entry`), an unknown pool (`Pool`) and container (`Container`), the system
+conflict (`Local`, `Runtime`), a write and a `create_dir` on a read-only mount
+(`PermissionDenied`, `Entry`), conditional object updates and fetches
+(`Object`) and the restarts of concurrent transactions (`TxRestart`, not
+transient). `init_state_and_mr_cache` walks the init state around a real
+`init` and checks the MR cache request launched with `CRT_MRC_ENABLE=0`:
+`FI_MR_CACHE_MAX_COUNT` is `0` afterwards, and `UCX_RCACHE_ENABLE` is `n` on
+DAOS 2.6.5 and 2.8 (also over a launcher value `y`). DAOS 2.6.4 does not write
+it: the launcher value `y` stays, and an unset variable stays unset unless the
+servers' client variables fill it. The check of `UCX_RCACHE_ENABLE` needs
+`RUST_DAOS_EXPECT_DAOS`: `2.8`, or the exact release on 2.6 (`2.6` alone does
+not tell 2.6.4 and 2.6.5 apart, and the check is skipped), and for 2.6.4
+`RUST_DAOS_SERVER_CLIENT_ENV` with the servers' `client_env_vars` (empty for
+none).
 
 `stale_handle` verifies the DER value that libdaos returns for a closed
 object cookie (`-1002`) with a raw C call; no `daos::Error` exists there.
@@ -141,45 +158,47 @@ through `release.yml`, before a release). Each matrix entry starts a
 single-engine DAOS system in a Rocky Linux 9 container on the runner:
 
 - `ci/daos/Dockerfile`: DAOS server, agent, `dmg` and client packages from
-  packages.daos.io (`gpgcheck=1` with the key published there, which must be
-  a single key with a pinned fingerprint; the repo file is written in the
+  packages.daos.io (`gpgcheck=1` with the key published there, which must be a
+  single key with a pinned fingerprint; the repo file is written in the
   Dockerfile, not downloaded) and a stable Rust toolchain; the base image is
   pinned by digest.
 - `ci/daos/up.sh <image>`: on the host, checks for 1536 free 2 MiB hugepages
   and transparent hugepages `never` (DAOS 2.8 refuses to start otherwise) and
   stops with a message when either is missing, unless `DAOS_CT_HOST_PREP=1`
-  lets it change them (CI sets it); then it starts the container (`--privileged --network host`) and runs
-  `ci/daos/start.sh` in it. `start.sh` writes the configuration (one engine,
-  2 targets, provider `ofi+tcp`, MD-on-SSD with a 4 GiB RAM tier and a 6 GB
-  file bdev, insecure transport, VMD off), formats, waits for the rank to
-  join, starts the agent and creates pool `tank` (400 MB metadata, 3 GB data)
-  and POSIX container `posix`. Settings a runner needs:
-  `DAOS_TARGET_OVERSUBSCRIBE=1` (the runner shows 2 cores), `DAOS_MD_CAP=256`
-  (the default 1 GiB pool service blob does not fit the file bdev), 1536
-  hugepages (DAOS 2.8 fails to allocate its DMA buffers with 1024), the agent
-  pinned to the engine's interface (it offered `docker0` otherwise) and
-  `bdev_exclude` for the host's NVMe controllers (the runner's root disk is
-  NVMe).
+  lets it change them (CI sets it); then it starts the container
+  (`--privileged --network host`) and runs `ci/daos/start.sh` in it.
+  `start.sh` writes the configuration (one engine, 2 targets, provider
+  `ofi+tcp`, MD-on-SSD with a 4 GiB RAM tier and a 6 GiB file bdev, insecure
+  transport, VMD off), formats, waits for the rank to join, starts the agent
+  and creates pool `tank` (400 MB metadata, 3 GB data) and POSIX container
+  `posix`. Settings a runner needs: `DAOS_TARGET_OVERSUBSCRIBE=1` (the runner
+  shows 2 cores), `DAOS_MD_CAP=256` (the default 1 GiB pool service blob does
+  not fit the file bdev), 1536 hugepages (DAOS 2.8 fails to allocate its DMA
+  buffers with 1024), the agent pinned to the engine's interface (it offered
+  `docker0` otherwise) and `bdev_exclude` for the host's NVMe controllers (the
+  runner's root disk is NVMe).
 - `ci/daos/test.sh build|fork|real_daos|real_daos_obj`: builds and runs the
   suites with feature `eq` in the container with `RUST_DAOS_REQUIRE_REAL=1`,
   `RUST_DAOS_REQUIRE_EQ=1`, `RUST_DAOS_REQUIRE_OVERLAP=1`,
-  `RUST_DAOS_EQ_LOG_DIR=/build/eq-logs`,
-  `RUST_DAOS_EXPECT_DAOS` set to the DAOS release and
-  `RUST_DAOS_SERVER_CLIENT_ENV` empty (`start.sh` gives the servers no
-  client variables). `build` installs `gcc` in the container when it has no
-  C compiler, for the probe library of `real_daos`. `fork` runs the fork detection unit tests
-  (`cargo test --lib fork::tests::`) with `RUST_DAOS_REQUIRE_WIPE=1`.
-  The output of every case is printed (`RUST_DAOS_SHOW_OUTPUT=1`), and
-  after `real_daos_obj` the symbols the library exports are compared with
-  `abi/symbols-installed-<release>.txt`.
-- `ci/daos/down.sh`: stops DAOS, removes the container and puts back the
-  host settings `up.sh` changed (see below). On failure the job uploads the
-  server, engine, agent and client logs as `daos-logs-<version>`.
+  `RUST_DAOS_EQ_LOG_DIR=/build/eq-logs`, `RUST_DAOS_EXPECT_DAOS` set to the
+  DAOS release and `RUST_DAOS_SERVER_CLIENT_ENV` empty (`start.sh` gives the
+  servers no client variables). `build` installs `gcc` in the container when
+  it has no C compiler, for the probe library of `real_daos`. `fork` runs the
+  fork detection unit tests (`cargo test --lib fork::tests::`) with
+  `RUST_DAOS_REQUIRE_WIPE=1`. The output of every case is printed
+  (`RUST_DAOS_SHOW_OUTPUT=1`), and after `real_daos_obj` the symbols the
+  library exports are compared with `abi/symbols-installed-<release>.txt` (for
+  2.8.1 the name ends with the release of the package, `-4`).
+- `ci/daos/down.sh`: stops DAOS, removes the container and puts back the host
+  settings `up.sh` changed (see below). On failure the job uploads the server,
+  engine, agent and client logs as `daos-logs-<version>`.
 
 What this CI does not cover: one engine with one rank, so no replication,
-erasure code or rebuild; the `ofi+tcp` provider only; insecure transport;
-the tests run as root and as the pool owner, so no permission-denied paths;
-`CRT_MRC_ENABLE=0`; and MD-on-SSD on a file bdev only (no PMem, no real NVMe).
+erasure code or rebuild; the `ofi+tcp` provider only; insecure transport; the
+tests run as root and as the pool owner, so nothing is refused by ownership or
+an ACL, only writes on read-only mounts; `CRT_MRC_ENABLE=0` but for the three
+cases that remove it; and MD-on-SSD on a file bdev only (no PMem, no real
+NVMe).
 
 The image is tagged `ghcr.io/potatogim/rust-daos-ci:<DAOS version>-<hash>`,
 the hash covering `ci/daos/Dockerfile`, the only input of the image
@@ -247,23 +266,22 @@ With feature `eq`, the `eq_` cases of `dlopen_mock` and
 functions of `libdaos_mock`. A call of `dfs_read`, `dfs_write`,
 `daos_array_read`, `daos_array_write`, `daos_kv_get`, `daos_kv_put`,
 `daos_kv_remove`, `daos_obj_fetch` or `daos_obj_update` with an event is
-checked when it is made and runs when the event completes: the mock reads
-and writes the buffer, the scatter list, the array descriptor, the keys,
-the size, the I/O descriptor and the event then, so memory that the crate
-freed too early is touched after its free. The mock
-completes a running event when a thread makes progress for its queue
-(inside `daos_eq_poll`, or inside `daos_event_test` of any of its events),
-inside the submitting call, or on a thread of its own after a delay; the
-cases use each. It aborts with a line on stderr where the library would
-assert or corrupt memory, for example a second thread inside one poll or a
-destroy while an event of the queue is initialised. It counts the tests
-of an event by a thread other than the one that made the last poll of its
-queue, apart from the one test by the thread that launched it; failed tests
-count too, so only the poller may repeat a test that failed. A waiting poll
-can be held inside the mock, so that a case makes a test beside it for sure
-whatever the scheduling, also when the threads run one at a time. `RUST_DAOS_EQ_OPS`
-sets the number of operations of the stress parts (2,000 by default, at least
-4; rounded down to a multiple of 4). The
+checked when it is made and runs when the event completes: the mock reads and
+writes the buffer, the scatter list, the array descriptor, the keys, the size,
+the I/O descriptor and the event then, so memory that the crate freed too
+early is touched after its free. The mock completes a running event when a
+thread makes progress for its queue (inside `daos_eq_poll`, or inside
+`daos_event_test` of any of its events), inside the submitting call, or on a
+thread of its own after a delay; the cases use each. It aborts with a line on
+stderr where the library would assert or corrupt memory, for example a second
+thread inside one poll or a destroy while an event of the queue is
+initialised. It counts the tests of an event by a thread other than the one
+that made the last poll of its queue, apart from the one test by the thread
+that launched it; failed tests count too, so only the poller may repeat a test
+that failed. A waiting poll can be held inside the mock, so that a case makes
+a test beside it for sure whatever the scheduling, also when the threads run
+one at a time. `RUST_DAOS_EQ_OPS` sets the number of operations of the stress
+parts (2,000 by default, at least 4; rounded down to a multiple of 4). The
 variant built with `-DNO_EQ` lacks the seven functions;
 `queue_functions_are_optional_at_load` loads it.
 
@@ -309,24 +327,24 @@ accepted operation was reaped and that no poll, test or finalisation
 failed. `eq_cases_are_built` exists in every build: it fails without the
 feature when `RUST_DAOS_REQUIRE_EQ=1` and is skipped otherwise.
 
-With feature `eq`, `real_daos_obj` has `eq_array_io`: byte arrays and
-arrays of 8-byte cells of class `S1` and `SX` through queues in both reaper
-modes, in batches of 1, 64 and 256 operations submitted before the first
-wait (operations may complete while a batch is submitted, so these are not
-verified counts of operations in flight). Each write must succeed; each
-read of a batch is compared in result and buffer with the blocking read of
-the same range, and the bytes read must be the pattern written. A read past
-the end is compared in result and buffer with the blocking read of the same
-range, and its counters are checked: for a byte array the cells read and
-the short cells add up to the length, an array of 8-byte cells has none. A length that is no multiple of the cell is refused, and a write through a read-only handle is compared with the
-blocking write on that handle, whose error the case prints. Like the cases
-of `real_daos`, it checks that no symbol is missing, prints the context
-and the `EqStats` of each queue, asserts the counters of each queue at its
-end (`submitted` equal to the operations given an event, `completed +
-failed` equal to it, `failed` 1 for the read-only write and 0 otherwise,
-no poll, test or finalisation error, nothing stuck, in flight or
-abandoned) and checks `queues_open` and `queues_leaked` after the last
-close.
+With feature `eq`, `real_daos_obj` has `eq_array_io`: byte arrays and arrays
+of 8-byte cells of class `S1` and `SX` through queues in both reaper modes, in
+batches of 1, 64 and 256 operations submitted before the first wait
+(operations may complete while a batch is submitted, so these are not verified
+counts of operations in flight). Each write must succeed; each read of a batch
+is compared in result and buffer with the blocking read of the same range, and
+the bytes read must be the pattern written. A read past the end is compared in
+result and buffer with the blocking read of the same range, and its counters
+are checked: for a byte array the cells read and the short cells add up to the
+length, an array of 8-byte cells has none. A length that is no multiple of the
+cell is refused, and a write through a read-only handle is compared with the
+blocking write on that handle, whose error the case prints. Like the cases of
+`real_daos`, it checks that no symbol is missing, prints the context and the
+`EqStats` of each queue, asserts the counters of each queue at its end
+(`submitted` equal to the operations given an event, `completed + failed`
+equal to it, `failed` 1 for the read-only write and 0 otherwise, no poll, test
+or finalisation error, nothing stuck, in flight or abandoned) and checks
+`queues_open` and `queues_leaked` after the last close.
 
 It also has `eq_kv_io`: KV calls through queues in both reaper modes on
 one object. Gets into a buffer that fits, one that is too small and an
@@ -453,7 +471,9 @@ and one of an array each. `RUST_DAOS_MR_STRESS_THREADS` sets the threads in
 
 ## Containers made by the tool, and the ledger
 
-`real_daos_obj` makes two containers with the `daos` tool. The tool's
+`real_daos_obj` makes three containers with the `daos` tool, one in
+`balanced_container_mounts` and two in
+`container_left_by_a_failed_create_is_removed`. The tool's
 standard output and error go to a file, not to a pipe, so the UUID it
 prints is on disk as soon as the container exists; the tool gets the path
 in `RUST_DAOS_TOOL_OUTPUT`. The UUID of a container is taken from what its
@@ -466,7 +486,9 @@ the crate and `intent <label> <file>` before one by the tool, `made <uuid>
 <label>` when `container_left_by_a_failed_create_is_removed` saw that the
 tool was refused before the real tool ran. The output files lie beside the
 ledger; without it, in the directory of the test binary. A script that runs
-the suite can destroy what a killed case left by these UUIDs.
+the suite can destroy what a killed case left by these UUIDs. The two unlabelled
+containers of `container_lifecycle` are not in the ledger; with
+`RUST_DAOS_NAMED_FIXTURES=1` they are not made.
 
 ## Symbolic links
 
@@ -544,22 +566,28 @@ use), which one engine can have. They are skipped unless the binary gets
 `--ignored` (or `--include-ignored`):
 
 ```sh
-DAOS_POOL=<pool> cargo test --features eq --test real_daos_obj -- --ignored
+CRT_MRC_ENABLE=0 DAOS_POOL=tank RUST_DAOS_SHOW_OUTPUT=1 \
+    cargo test --features eq --test real_daos_obj -- multi_engine_ --ignored
 ```
+
+Without the name `multi_engine_` the other cases run as well.
 
 Without feature `eq`, `multi_engine_eq_object_classes` and
 `multi_engine_eq_file_classes` are not built. Both leave out a class that the
-pool is too narrow for, with a printed line; `RUST_DAOS_REQUIRE_CLASSES=1`
-makes that a failure.
+pool is too narrow for, with a printed line that only
+`RUST_DAOS_SHOW_OUTPUT=1` shows when the case passes;
+`RUST_DAOS_REQUIRE_CLASSES=1` makes that a failure.
+`multi_engine_ec_listing_complete` leaves classes out in the same way, and
+there only the output tells.
 
 Containers of these cases use `rd_fac` 1 at rank level (the default level,
-node, has a single fault domain on one host). Each case reads the engine
-count of the pool (`PoolInfo::nodes`) and is skipped, with the reason, when
-the pool spans fewer engines than its class needs. `S1`, `SX`, `S2` and `S6`
-are the exception: they need 1, 1, 2 and 6 targets in use (`targets -
-disabled_targets`), also on one engine, and run in a container with the
-default redundancy factor. The runner lists skips by reason at the end, so a skipped width is
-not counted as a pass.
+node, has a single fault domain on one host). Each case reads the engine count
+of the pool (`PoolInfo::nodes`) and is skipped, with the reason, when the pool
+spans fewer engines than its class needs. `S1`, `SX`, `S2` and `S6` are the
+exception: they need 1, 1, 2 and 6 targets in use
+(`targets - disabled_targets`), also on one engine, and run in a container
+with the default redundancy factor. The runner lists skipped cases by reason
+at the end; a class left out inside a case that passed is not among them.
 
 | Case | Needs |
 |---|---|
@@ -587,22 +615,23 @@ not counted as a pass.
 The `multi_engine_ec_listing_*` cases and `multi_engine_ec_directory_listing`
 list erasure-code objects and look at `Stats::enumerations_leaked`: every key
 comes back at several batch sizes, lexical keys and akeys that are not
-integers under integer dkeys are refused, a listing dropped after one batch leaves nothing (also with two
-groups, and in a transaction), one with 9,000 keys is counted when dropped
-and freed by `finish`, and one that outlives its container or mount is
-counted. A drop starts no call after 2 seconds, so on a busy system one can
-be counted that would have ended a little later. The cases accept a counted
-drop only when it took 2 seconds or longer, for at most 15 of 300 drops, and
-elsewhere try up to three times; they cannot tell a call that failed that late
-from the time limit. The directory case builds `tests/real/ec_dir.c` with the C compiler
-(`CC`, default `cc`) against the installed client to make a directory of
-class `EC_2P1G1`, which the crate does not do. Each case stores less than
-2 MiB. Where the crate does not offer these listings on the DAOS release, a
-case checks for `Unsupported` and is skipped with `not offered on this line`;
-`RUST_DAOS_REQUIRE_EC_LISTING=1` makes that a failure, as it does a C program
-that cannot be built. The two `multi_engine_ec_objects_*` cases fail with the
-variable too when a listing is refused; without it their object and KV must
-both be listed or both be refused. The single-engine CI system skips them all.
+integers under integer dkeys are refused, a listing dropped after one batch
+leaves nothing (also with two groups, and in a transaction), one with 9,000
+keys is counted when dropped and freed by `finish`, and one that outlives its
+container or mount is counted. A drop starts no call after 2 seconds, so on a
+busy system one can be counted that would have ended a little later. The cases
+accept a counted drop only when it took 2 seconds or longer, for at most 15 of
+300 drops, and elsewhere try up to three times; they cannot tell a call that
+failed that late from the time limit. The directory case builds
+`tests/real/ec_dir.c` with the C compiler (`CC`, default `cc`) against the
+installed client to make a directory of class `EC_2P1G1`, which the crate does
+not do. Each case stores less than 2 MiB. Where the crate does not offer these
+listings on the DAOS release, a case checks for `Unsupported` and is skipped
+with `not offered on this line`; `RUST_DAOS_REQUIRE_EC_LISTING=1` makes that a
+failure, as it does a C program that cannot be built. The two
+`multi_engine_ec_objects_*` cases fail with the variable too when a listing is
+refused; without it their object and KV must both be listed or both be
+refused. The single-engine CI system skips them all.
 
 For 0.2 all 20 `multi_engine_*` cases and the 18 `eq_*` cases of both suites
 were run, and passed, on a DAOS 2.6.4 and a DAOS 2.8.1 system; none was
@@ -618,11 +647,11 @@ factor is 0.
 ## Manual cases
 
 Cases named `manual_*` change the DAOS system. They run only when the case is
-named exactly and `RUST_DAOS_MANUAL=1` is set, never with `--ignored` and
-never on CI:
+named exactly and `RUST_DAOS_MANUAL=1` is set. `--ignored` alone does not select
+them, and CI does not run them:
 
 ```sh
-RUST_DAOS_MANUAL=1 DAOS_POOL=<pool> DAOS_CONT=<cont> \
+RUST_DAOS_MANUAL=1 DAOS_POOL=tank \
     cargo test --test real_daos -- manual_evicted_pool_handles --exact
 ```
 
@@ -639,8 +668,9 @@ evicted or destroyed.
 The size arguments of the create come from `RUST_DAOS_MANUAL_POOL_ARGS`
 (split at white space; default `--size=1G`). DAOS 2.8 refuses a pool whose
 data tier is smaller than 1 GiB per target, so a system with a data tier
-needs explicit sizes there, for example
-`RUST_DAOS_MANUAL_POOL_ARGS="--scm-size=200M --nvme-size=2G"`.
+needs explicit sizes there. They are per engine: for two targets per engine
+`RUST_DAOS_MANUAL_POOL_ARGS="--scm-size=200M --nvme-size=2GiB"` (`2G` is
+2,000,000,000 bytes, which is too little).
 
 The case keeps a pool view, a container view, a DFS mount and a key-value
 object of the new pool, runs `dmg pool evict` on it, and checks: an object

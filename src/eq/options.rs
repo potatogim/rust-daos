@@ -16,9 +16,12 @@ pub enum Reaper {
     /// Wakers run on that thread.
     #[default]
     Thread,
-    /// No thread: the program reaps with [`Eq::poll`](super::Eq::poll),
-    /// and waits and closes poll on the waiting thread. Wakers and the
-    /// destructors of buffers run on the thread that reaps.
+    /// No thread: the program reaps with [`Eq::poll`](super::Eq::poll), and
+    /// [`Op::wait`](super::Op::wait) and [`Eq::close`](super::Eq::close) poll
+    /// on the waiting thread. An `.await` does not: without one of these calls
+    /// elsewhere, an [`Op`](super::Op) or [`Timeout`](super::Timeout) that is
+    /// awaited can wait without an end. Wakers and the destructors of buffers
+    /// run on the thread that reaps.
     Caller,
 }
 
@@ -30,6 +33,11 @@ pub struct EqOptions {
     pub reaper: Reaper,
     /// Operations a queue holds at most, from their submit until they are
     /// reaped; 256 by default, at least 1. A submit beyond it is refused.
+    /// Submits in progress on other threads count as well, so that can happen
+    /// while [`Eq::in_flight`](super::Eq::in_flight) is below the limit. File
+    /// and array operations of length zero take no place; size queries and
+    /// `kv_remove` do. An operation whose `daos_event_fini` failed keeps its
+    /// place for good.
     pub max_in_flight: usize,
     /// Completed operations taken from the library by one poll; 64 by
     /// default, from 1 to `u32::MAX`.

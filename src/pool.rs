@@ -127,7 +127,8 @@ pub struct RebuildStatus {
     pub errno: i32,
     /// `DRS_IN_PROGRESS` (0), `DRS_NOT_STARTED` (1) or `DRS_COMPLETED` (2).
     pub state: i32,
-    /// Objects still to be rebuilt.
+    /// All objects found for this rebuild, the rebuilt ones included. It can
+    /// grow while the rebuild runs, and equals `objects` at its end.
     pub objects_to_rebuild: u64,
     /// Objects rebuilt.
     pub objects: u64,

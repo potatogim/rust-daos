@@ -85,17 +85,20 @@ pub struct Remaining {
 /// Close every pool and container handle of the loaded library that can be
 /// closed, waiting at most `timeout`; then accept new connects again.
 ///
-/// While the call runs, connects, opens and mounts return
-/// [`Error::ShuttingDown`], also those that began before it and finish
-/// after it began (what they had made is closed again). The call waits for
-/// creations in progress, then the helper thread of the library tries
-/// every container handle and then every pool handle once without waiting,
-/// and the ones that were busy once more, waiting until the deadline. A
-/// handle that is used at the deadline (a running call, an open
-/// transaction, a DFS mount with a call), or kept open for good (see
-/// [`Container::close`](crate::Container::close)), stays open and is
-/// counted in [`CloseReport::remaining`]. Retired connections are closed
-/// as well.
+/// While the call runs, pool connects, container opens, DFS mounts, new event
+/// queues and submits to queues are not admitted: they return
+/// [`Error::ShuttingDown`], or the error of an argument check made before.
+/// That includes connects, opens and mounts that began before it and finish
+/// after it began (what they had made is closed again). A submit admitted
+/// before the call goes on. Handles that are open go on working, also for
+/// opening files, objects and transactions. The call waits for creations in
+/// progress, then the helper thread of the library tries every container
+/// handle and then every pool handle once without waiting, and the ones that
+/// were busy once more, waiting until the deadline. A handle that is used at
+/// the deadline (a running call, an open transaction, a DFS mount with a
+/// call), or kept open for good (see
+/// [`Container::close`](crate::Container::close)), stays open and is counted
+/// in [`CloseReport::remaining`]. Retired connections are closed as well.
 ///
 /// The timeout bounds the wait for creations, the wait for the helper
 /// thread, and inside each close the waits for gates, calls, transactions
@@ -149,12 +152,13 @@ pub fn close_all(timeout: Duration) -> Result<CloseReport> {
 
 /// [`close_all`], and new connects are refused for the rest of the process.
 ///
-/// Every later connect, open and mount of the loaded library, every new event
-/// queue and every submit to one returns [`Error::ShuttingDown`]. Handles that
-/// stayed open keep working. Before
-/// [`init`](crate::init) and in a refused fork child it returns an empty
-/// report and changes nothing; `init` works afterwards as before in a
-/// process that was not refused.
+/// No later pool connect, container open or DFS mount of the loaded library,
+/// no new event queue and no submit to one is admitted: they return
+/// [`Error::ShuttingDown`], or the error of an argument check made before.
+/// Handles that stayed open keep working, also for opening files, objects and
+/// transactions. Before [`init`](crate::init) and in a refused fork child it
+/// returns an empty report and changes nothing; `init` works afterwards as
+/// before in a process that was not refused.
 pub fn shutdown(timeout: Duration) -> CloseReport {
     match loaded() {
         Ok((registry, stamp)) => close_all_on(registry, stamp, timeout, true),

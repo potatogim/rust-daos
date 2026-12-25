@@ -3,9 +3,10 @@
 
 //! Object walk: `object <pool> <container>`.
 //!
-//! Writes single values and records under integer dkeys of one object, reads
-//! them back in one fetch, lists the dkeys and finds the largest one, then
-//! punches the object. The container must exist. Exit status 1 on error.
+//! Writes a single value and records under each of four integer dkeys of one
+//! object, reads both values of one dkey in one fetch, lists the dkeys and
+//! finds the largest one, then punches the object. The container must exist.
+//! Exit status 1 on error.
 
 use std::process::ExitCode;
 

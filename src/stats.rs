@@ -64,9 +64,11 @@ pub struct Stats {
     /// asynchronous operation that was its last user. Such a failure is
     /// reported to no caller; it is counted here only.
     pub deferred_release_errors: u64,
-    /// Deferred work that waits for the helper thread: releases of files
-    /// that were closed while in use, and mounts whose last handle went
-    /// away where no unmount may run. Lowered when an item has run.
+    /// Deferred work that waits for the helper thread or runs on it: releases
+    /// of files that were closed while in use, mounts whose last handle went
+    /// away where no unmount may run, and object, KV, array and container
+    /// handles whose last user was an operation of an event queue. Lowered
+    /// when an item has run.
     pub deferred_pending: usize,
     /// Listings dropped while libdaos still kept memory for them: a listing
     /// of an erasure-code object or directory that did not reach its end,

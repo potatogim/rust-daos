@@ -2,12 +2,15 @@
 # Copyright (c) 2026 Jihyeon Gim
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Prototype snapshot check. Extracts the prototypes of every C function the
-# crate calls or resolves, the dfs_filler_cb_t typedef, the bodies of the
-# transcribed structures and the renaming macros (daos_pool_connect ->
-# daos_pool_connect2, ...) from DAOS headers, normalises whitespace, and diffs
-# the result against abi/prototypes.txt. Argument lists cannot be checked
-# with sizeof, so this text comparison complements tools/abi-probe.
+# Prototype snapshot check. Extracts the prototypes of the C functions listed
+# in FUNCS: those the crate calls, and daos_fini, dfs_fini and daos_reinit,
+# which it only looks up (daos_reinit may be absent). dfs_connect_snap, also
+# only looked up, is not among them. Also extracts the dfs_filler_cb_t
+# typedef, the bodies of the transcribed structures and the renaming macros
+# (daos_pool_connect -> daos_pool_connect2, ...) from DAOS headers, normalises
+# whitespace, and diffs the result against abi/prototypes.txt. Argument lists
+# cannot be checked with sizeof, so this text comparison complements
+# tools/abi-probe.
 #
 # Usage:
 #   tools/check-headers.sh <daos-checkout> <tag>...     headers via git show

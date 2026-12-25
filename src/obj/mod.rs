@@ -4,10 +4,12 @@
 //! DAOS objects: identifiers, classes and the object API.
 //!
 //! An object holds dkeys; each dkey holds akeys; each akey holds either a
-//! single value or an array of fixed-size records. Opening any object id
-//! succeeds, and a missing dkey or akey reads as size 0, so the getters
-//! return `Option` and a miss is not an error. Conditional flags ([`Cond`])
-//! turn a miss into `DER_NONEXIST` when that is wanted.
+//! single value or an array of fixed-size records. An object is not created:
+//! an id that nothing was written to can be opened, and a missing dkey or akey
+//! reads as size 0, so the getters return `Option` and a miss is not an error.
+//! DAOS refuses to open an id (`DER_INVAL`) whose class it does not know, or
+//! whose class has less redundancy than the container asks for. Conditional
+//! flags ([`Cond`]) turn a miss into `DER_NONEXIST` when that is wanted.
 //!
 //! Keys are `&[u8]`. For object types with integer keys
 //! ([`ObjectType::dkey_is_u64`], [`ObjectType::akey_is_u64`]) a key is
@@ -110,7 +112,10 @@ pub enum OpenMode {
     /// Shared read and write (`DAOS_OO_RW`).
     #[default]
     ReadWrite,
-    /// Exclusive write (`DAOS_OO_RW | DAOS_OO_EXCL`).
+    /// Read and write with the flag `DAOS_OO_EXCL`. It keeps nobody out: the
+    /// clients of DAOS 2.6.4 and 2.8.1 and the in-memory backend let others
+    /// open and change the object meanwhile. Programs that need a single
+    /// writer arrange that among themselves.
     Exclusive,
 }
 
@@ -127,9 +132,10 @@ impl OpenMode {
 /// An open object (`daos_obj_open`). Cheap to clone; `Send + Sync`; every
 /// call blocks.
 ///
-/// The last clone closes the handle (`daos_obj_close`) when it
-/// drops; [`Object::close`] reports errors. After
-/// [`Container::close`] every call returns [`Error::Closed`].
+/// The handle is closed (`daos_obj_close`) when its last user lets go of it: a
+/// clone, or an operation of an event queue. [`Object::close`] reports the
+/// error when it is that last user. After [`Container::close`] calls that need
+/// the handle return [`Error::Closed`].
 #[derive(Clone)]
 pub struct Object {
     pub(crate) inner: Arc<ObjInner>,
@@ -306,11 +312,12 @@ impl Object {
         }
     }
 
-    /// Read the single value of `dkey`/`akey` into `buf` (one RPC). `None`
-    /// when there is no value (absent and empty cannot be told apart),
-    /// `Some(len)` otherwise. A value larger than `buf` is
-    /// [`Error::BufferTooSmall`] with the needed size. An empty `buf` makes
-    /// the call a size probe.
+    /// Read the single value of `dkey`/`akey` into `buf` (one
+    /// `daos_obj_fetch`). `None` when there is no value (absent and empty
+    /// cannot be told apart), `Some(len)` otherwise. A value larger than `buf`
+    /// is [`Error::BufferTooSmall`] with the needed size (0 when the library
+    /// did not report it). An empty `buf` asks for the size only: `None`, or
+    /// `BufferTooSmall`. [`Object::single_size`] returns the size as a result.
     pub fn get_single(
         &self,
         tx: Option<&Tx<'_>>,
@@ -642,8 +649,11 @@ impl Object {
     /// (`daos_obj_query_key`). `None` when nothing was found: the object
     /// has no dkey that qualifies, or the given keys hold no record.
     ///
-    /// Only the queries whose answer from the library can be relied on are
-    /// passed on; any other is [`Error::Unsupported`] and makes no call:
+    /// [`Error::InvalidArgument`] for an object whose dkeys are not integers,
+    /// for an akey level on one whose akeys are not, and for the extent
+    /// without an akey level. Of the other queries only those whose answer
+    /// from the library can be relied on are passed on; any other is
+    /// [`Error::Unsupported`] and makes no call:
     ///
     /// | dkey | akey | extent | largest or smallest | object |
     /// |---|---|---|---|---|
@@ -894,8 +904,9 @@ impl Object {
     }
 
     /// The largest integer dkey, or `None` for an object without dkeys.
-    /// [`Error::Unsupported`] for an object that cannot be asked for its
-    /// dkey (see [`KeyLevel::Find`]).
+    /// [`Error::InvalidArgument`] for an object type whose dkeys are not
+    /// integers, [`Error::Unsupported`] for an object that cannot be asked for
+    /// its dkey (see [`KeyLevel::Find`]).
     pub fn max_dkey_u64(&self, tx: Option<&Tx<'_>>) -> Result<Option<u64>> {
         Ok(self
             .query_key(tx, KeyQuery::dkey(Extreme::Max))?

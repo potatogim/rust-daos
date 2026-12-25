@@ -438,10 +438,11 @@ impl Container {
     }
 
     /// Close this container connection for every view. A successful close
-    /// unmounts the DFS mount of this container and access mode, closes
-    /// every object, key-value and array handle opened through it, then runs
-    /// `daos_cont_close` and gives up the pool lease. Later calls on any of
-    /// them return [`Error::Closed`]. Idempotent. Dropping every view
+    /// unmounts the DFS mount of this container and access mode, closes every
+    /// object, key-value and array handle opened through it, then runs
+    /// `daos_cont_close` and gives up the pool lease. Later calls that need
+    /// one of these handles return [`Error::Closed`]; a key iterator may first
+    /// hand out keys it had already read. Idempotent. Dropping every view
     /// without `close` closes quietly.
     ///
     /// The timeout bounds the waiting only: for running calls, for open

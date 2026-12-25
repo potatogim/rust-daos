@@ -8,10 +8,12 @@
 //
 // Line format (space separated):
 //   sizeof <type> <bytes>
+//   alignof <type> <bytes>
 //   offsetof <type> <field> <bytes>
 //   width <type> <bits> <signed:0|1>
 //   const <name> <value>
 //   der <name> <value>
+//   oid <hi> <type> <class> <groups>
 
 #include <dirent.h>
 #include <stddef.h>

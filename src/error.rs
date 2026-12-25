@@ -160,7 +160,9 @@ pub enum Error {
     },
     /// Not 64-bit Linux.
     UnsupportedPlatform,
-    /// A libdaos call (`daos_*`) failed with a DER code.
+    /// A libdaos call (`daos_*`) failed with a DER code. In a few cases the
+    /// crate reports the failure itself, under the name of the call it stands
+    /// for.
     #[non_exhaustive]
     Daos {
         /// C function name (the name in the headers, for example
@@ -172,12 +174,14 @@ pub enum Error {
         /// Object calls carry none (keys are binary and often large).
         target: Option<String>,
     },
-    /// A libdfs call failed with an errno.
+    /// A libdfs call failed with an errno, or the crate found the failure
+    /// itself. `op` is then the call it stands for, or a name of the crate
+    /// such as `"rename"`.
     #[non_exhaustive]
     Dfs {
-        /// C function name.
+        /// C function name, or a name of the crate (see above).
         op: &'static str,
-        /// Positive errno returned by libdfs.
+        /// Positive errno.
         errno: i32,
         /// Path the call was about, when there is one.
         path: Option<String>,
@@ -202,7 +206,8 @@ pub enum Error {
         /// Why it was rejected.
         reason: &'static str,
     },
-    /// Argument rejected before any DAOS call.
+    /// An argument was rejected, before any DAOS call or after a lookup in the
+    /// library (a class name it does not know).
     InvalidArgument(&'static str),
     /// A key read back from DAOS is not UTF-8 where the API returns
     /// `String` (the keys of a [`Kv`](crate::Kv)).
@@ -296,11 +301,11 @@ pub enum Error {
     },
     /// [`init`](crate::init) was not called (or did not succeed) before connecting.
     NotInitialized,
-    /// A connect, open or mount was refused because
-    /// [`close_all`](crate::close_all) is running, or because
-    /// [`shutdown`](crate::shutdown) was called. Also returned to a request
-    /// that began before such a call and finished after it began: a
-    /// connection that request had made is closed again first. Not
+    /// A pool connect, container open, DFS mount, new event queue or submit to
+    /// one was not admitted because [`close_all`](crate::close_all) is
+    /// running, or because [`shutdown`](crate::shutdown) was called. Also
+    /// returned to a request that began before such a call and finished after
+    /// it began: a connection that request had made is closed again first. Not
     /// transient: after `shutdown` it stays, and after `close_all` a new
     /// request must be made.
     ShuttingDown,
@@ -316,20 +321,22 @@ pub enum Error {
         /// The value of this request.
         requested: String,
     },
-    /// The deadline of a wait passed before the native call `op` that the
-    /// wait was for had returned. Unlike [`Error::Busy`] the state has
-    /// changed: the call runs on and its outcome is kept; a later call of the
-    /// same method returns it. Returned by `Eq::close` (feature `eq`) with
-    /// `op` `"daos_eq_destroy"`.
+    /// The deadline of a wait passed before the native call `op` that the wait
+    /// was for had returned, or had started. Unlike [`Error::Busy`] the state
+    /// has changed: the call is made or runs on, and its outcome is kept; a
+    /// later call of the same method returns it. Returned by `Eq::close`
+    /// (feature `eq`) with `op` `"daos_eq_destroy"`.
     #[non_exhaustive]
     TimedOut {
         /// The native call that had not returned.
         op: &'static str,
     },
-    /// An event queue (feature `eq`) holds `max_in_flight` operations
-    /// already, from their submit until they are reaped; nothing was
-    /// submitted. Transient: it ends when operations complete and are
-    /// reaped.
+    /// An event queue (feature `eq`) holds `max_in_flight` operations already,
+    /// from their submit until they are reaped; nothing was submitted.
+    /// Transient: it ends when operations complete and are reaped, except for
+    /// the places of operations whose `daos_event_fini` failed
+    /// (`EqStats::stuck`), which stay taken. Submits in progress on other
+    /// threads count as well.
     #[non_exhaustive]
     QueueFull {
         /// The limit of the queue.

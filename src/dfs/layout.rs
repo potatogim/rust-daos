@@ -70,9 +70,9 @@ pub struct DfsAttributes {
 
 /// What a new file is created with ([`Dfs::write_with`]).
 ///
-/// Start from [`CreateLayout::default`] and set the fields that matter; an unset field
-/// leaves the choice to DFS (the defaults of the parent directory, then
-/// those of the container).
+/// Start from [`CreateLayout::default`] and set the fields that matter. An
+/// unset class or chunk size leaves the choice to DFS (the defaults of the
+/// parent directory, then those of the container); an unset mode is 0o644.
 ///
 /// ```
 /// let mut layout = daos::CreateLayout::default();
@@ -266,9 +266,10 @@ impl Dfs {
     /// [`Dfs::write`], with the object class, chunk size and permission
     /// bits of `layout` for a file this call creates.
     ///
-    /// The layout applies only at creation: an existing file keeps its
-    /// object class, chunk size and mode, and only its content is replaced.
-    /// Read the result back with [`Dfs::layout`].
+    /// The layout applies only at creation: an existing file keeps its object
+    /// class, chunk size and mode, and only its content is replaced, as by
+    /// [`Dfs::write`] (which also says what an error leaves). Read the result
+    /// back with [`Dfs::layout`].
     ///
     /// libdfs prepares the object id for the requested class before it
     /// looks whether the file exists. A class that cannot be used in the

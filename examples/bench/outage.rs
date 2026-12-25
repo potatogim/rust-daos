@@ -6,18 +6,25 @@
 //! with small files in `dir`. They destroy nothing either; the container is
 //! given with `cont=`.
 //!
+//! Every file of the script ends with a newline, also `burst` and `go`; without
+//! one it counts as not written yet. Start with an empty `dir` and an empty POSIX
+//! container, one for each `steady`, because the names of the data files are
+//! fixed. Times are nanoseconds since the Unix epoch.
+//!
 //! `steady pool= cont= class= dir=` keeps writing one file through a queue
 //! and reads every pass back. Its files are named after the class:
 //!
 //! | File | Written by | Meaning |
 //! |---|---|---|
-//! | `<class>.file` | script | the number of the file to use |
-//! | `<class>.more` | script | make 8 more files |
+//! | `<class>.file` | script | the number of the file to use: 0 to 7 for `/f0` to `/f7`, which are made at the start |
+//! | `<class>.more` | script | the number of files made so far (8, then 16, ...): make 8 more |
 //! | `<class>.passes` | program | passes done |
 //! | `burst`, `go` | script | end the pass; start the burst |
 //! | `<class>.ready` | program | the pass ended |
 //! | `stopped` | script | two times in ns: engine last seen, first gone |
 //! | `excluded` | script | time in ns: the pool has left the engine out |
+//!
+//! The stripe of an erasure-code class must divide 256 KiB.
 //!
 //! `outage pool= cont= class=SX dir=` keeps writing a file without
 //! redundancy, writes `outage.ready` after 64 checked writes, submits nothing

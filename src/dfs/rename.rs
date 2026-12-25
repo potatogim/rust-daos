@@ -78,8 +78,8 @@ impl Dfs {
     ///   directory above such a name can fail in the same way. Clients that
     ///   mount relaxed, such as a default dfuse mount, are affected too.
     /// - `from` and `to` name the same entry (the same name in the same
-    ///   directory, also when the two paths reach it through different
-    ///   links): `Ok`, and nothing is sent to libdfs.
+    ///   directory, also when the two paths reach it through different links):
+    ///   `Ok`, without a `dfs_move`.
     ///
     /// A [`File`](crate::File) opened on `from` before the move keeps its
     /// object: `read_at`, `read_exact_at`, `write_all_at` and `size` work as
@@ -91,16 +91,20 @@ impl Dfs {
     /// new name for these.
     ///
     /// Errors, as [`Error::Dfs`] with `op` `"rename"` unless noted: a
-    /// read-only mount (`EPERM`); the root as either path (`EBUSY`);
-    /// `from` missing (`ENOENT`); `to` a directory (`EISDIR`); more than 40
-    /// symbolic links on a path (`ELOOP`). [`Error::InvalidArgument`] when
-    /// `from` is a directory (use [`rename_dir`](Dfs::rename_dir)).
-    /// [`Error::Unsupported`] when `from` is a symbolic link or a special
-    /// entry (libdfs does not complete its transaction for a link), when
-    /// `to` is one, or when both are names of one object. A failure of the
-    /// move itself has `op` `"dfs_move"`. [`Error::MissingSymbol`] when the
-    /// library lacks `dfs_lookup_rel`, `dfs_obj2id`, `dfs_get_symlink_value`
-    /// or `dfs_move`.
+    /// read-only mount (`EPERM`); the root as either path (`EBUSY`); `from`
+    /// missing (`ENOENT`); `to` a directory (`EISDIR`); more than 40 symbolic
+    /// links on a path (`ELOOP`). [`Error::InvalidArgument`] when `from` is a
+    /// directory (use [`rename_dir`](Dfs::rename_dir)). [`Error::Unsupported`]
+    /// when `from` is a symbolic link or a special entry (libdfs does not
+    /// complete its transaction for a link), when `to` is one, or when both
+    /// are names of one object. A missing directory on a path is `ENOENT` with
+    /// `op` `"dfs_lookup_rel"`, and a failure of the move itself has `op`
+    /// `"dfs_move"`. [`Error::MissingSymbol`] when the library lacks
+    /// `dfs_lookup_rel`, `dfs_obj2id`, `dfs_get_symlink_value` or `dfs_move`.
+    ///
+    /// The handles opened for the checks are released after the move. When
+    /// that fails, the error has `op` `"dfs_release"` although the entry has
+    /// moved: look at both names before you repeat the call or recover.
     ///
     /// Symbolic links in the directories of both paths are followed by this
     /// crate, one component at a time, so links with absolute values work
@@ -183,13 +187,18 @@ impl Dfs {
     /// [`ReadDir`](crate::ReadDir)) follow their object as before.
     ///
     /// Errors, as [`Error::Dfs`] with `op` `"rename"` unless noted: a
-    /// read-only mount (`EPERM`); the root as either path (`EBUSY`);
-    /// `from` missing (`ENOENT`); `to` not a directory (`ENOTDIR`); `to`
-    /// inside `from` (`EINVAL`); more than 40 symbolic links on a path
-    /// (`ELOOP`). `to` not empty is `ENOTEMPTY` from libdfs, with `op`
-    /// `"dfs_move"`. [`Error::InvalidArgument`] when `from` is a regular
-    /// file (use [`rename`](Dfs::rename)); [`Error::Unsupported`] when it
-    /// is a symbolic link or a special entry.
+    /// read-only mount (`EPERM`); the root as either path (`EBUSY`); `from`
+    /// missing (`ENOENT`); `to` not a directory (`ENOTDIR`); `to` inside
+    /// `from` (`EINVAL`); more than 40 symbolic links on a path (`ELOOP`).
+    /// `to` not empty is `ENOTEMPTY` from libdfs, with `op` `"dfs_move"`.
+    /// [`Error::InvalidArgument`] when `from` is a regular file (use
+    /// [`rename`](Dfs::rename)); [`Error::Unsupported`] when it is a symbolic
+    /// link or a special entry. A missing directory on a path is `ENOENT` with
+    /// `op` `"dfs_lookup_rel"`.
+    ///
+    /// The handles opened for the checks are released after the move. When
+    /// that fails, the error has `op` `"dfs_release"` although the entry has
+    /// moved: look at both names before you repeat the call or recover.
     pub fn rename_dir(&self, from: &str, to: &str) -> Result<()> {
         move_entry(self, from, to, Moved::Dir)
     }

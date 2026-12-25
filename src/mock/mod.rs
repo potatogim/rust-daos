@@ -1237,7 +1237,10 @@ impl MemDfs {
         });
     }
 
-    /// Remove every pending fault.
+    /// Remove the pending faults of [`MemDfs::fail_next`],
+    /// [`MemDfs::fail_nth`] and [`MemDfs::fail_after_partial`]. Those of
+    /// [`MemDfs::inject_key2big`], `MemDfs::fail_completion` and
+    /// `MemDfs::leave_unlaunched` stay.
     pub fn clear_faults(&self) {
         self.faults.lock().unwrap().clear();
         self.partial.lock().unwrap().clear();

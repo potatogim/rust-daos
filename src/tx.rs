@@ -368,8 +368,10 @@ impl<'c> Tx<'c> {
         Ok(())
     }
 
-    /// The epoch of the transaction (`daos_tx_hdl2epoch`); an error until
-    /// the transaction has done its first operation.
+    /// The epoch of the transaction (`daos_tx_hdl2epoch`), for diagnostics. A
+    /// snapshot transaction has one from the start. For another one the error
+    /// `DER_UNINIT` means that DAOS has not chosen it yet, which can take
+    /// until a fetch or the commit.
     pub fn epoch(&self) -> Result<u64> {
         let mut epoch = 0u64;
         let backend = self.cont.backend.clone();
@@ -514,15 +516,30 @@ impl Container {
     }
 
     /// Open a read-only transaction that reads the snapshot at `epoch`
-    /// (`daos_tx_open_snap`). Writes through it are refused before any
-    /// DAOS call; it needs no commit.
+    /// (`daos_tx_open_snap`). Writes through it are refused before any DAOS
+    /// call; it needs no commit.
+    ///
+    /// `epoch` is that of an existing snapshot of this container, which must
+    /// stay until the last read. `Ok` does not show that there is one: DAOS
+    /// does not check it, and reads at another epoch, or after the snapshot
+    /// was destroyed, can return undefined data. The in-memory backend does
+    /// check, and returns `DER_NONEXIST`.
     pub fn snapshot_tx(&self, epoch: u64) -> Result<Tx<'_>> {
         Tx::open_snapshot(self, epoch)
     }
 
-    /// Run `f` in a transaction and commit it. On `DER_TX_RESTART` (from `f`
-    /// or from the commit) the transaction is restarted and `f` runs again,
-    /// without a limit; any other error aborts and is returned.
+    /// Run `f` in a transaction and commit it.
+    ///
+    /// On `DER_TX_RESTART` (from `f` or from the commit) the transaction is
+    /// restarted and `f` runs again, without a limit
+    /// ([`Container::transaction_with`] sets one). Keep out of `f` what must
+    /// not happen twice: effects outside DAOS, and calls that are not given
+    /// the transaction. Any other error of `f` or of the commit aborts the
+    /// transaction and is returned.
+    ///
+    /// After a successful commit the handle is closed, and that can fail too.
+    /// An error with `op` `"daos_tx_close"` therefore means that the changes
+    /// are committed: do not run the transaction again because of it.
     ///
     /// A restart happens only when a call of this transaction returned
     /// `DER_TX_RESTART` ([`Tx::needs_restart`]): a restart error of another

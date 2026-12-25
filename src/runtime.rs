@@ -357,8 +357,11 @@ pub(crate) fn runtime() -> Result<&'static Runtime> {
 ///   no agent runs). A later call may retry.
 /// - [`Error::Dfs`] when `dfs_init` fails. DAOS is then unusable in this
 ///   process and every later call returns the same error.
-/// - [`Error::AlreadyInitialized`] when called again with a different
-///   [`InitOptions::library_path`].
+/// - [`Error::AlreadyInitialized`] when called again, after a success, with a
+///   different [`InitOptions::library_path`].
+/// - [`Error::Conflict`] with `what` `"library"` when another library was
+///   loaded before in this process, also by [`library_info`] or
+///   [`is_available`]: the first load that succeeds fixes the library.
 /// - [`Error::InvalidArgument`] with [`InitOptions::require_mr_cache_disabled`]
 ///   when the observed `CRT_MRC_ENABLE` request is not
 ///   [`MrCacheState::RequestedDisabled`]. Nothing was loaded or initialised by
@@ -560,7 +563,8 @@ pub fn init_state() -> InitState {
 ///
 /// When a library is already loaded (by [`init`] or an earlier call), its
 /// information is returned. Otherwise `RUST_DAOS_LIBDFS`, then `"libdfs.so"`
-/// is loaded.
+/// is loaded. That fixes the library for the process: an [`init`] that asks
+/// for another one afterwards returns [`Error::Conflict`].
 ///
 /// In a refused fork child it answers `Ok` from the parent's stored report
 /// when there is one (the report is stored just before [`init`] returns
@@ -588,7 +592,8 @@ pub fn library_info() -> Result<LibraryInfo> {
     Ok(loader::info_of(&lib))
 }
 
-/// True when libdfs can be loaded. Never panics, never initialises DAOS.
+/// True when libdfs can be loaded. Never panics, never initialises DAOS. It
+/// loads the library as [`library_info`] does.
 ///
 /// In a refused fork child true when [`library_info`] answers from the
 /// parent's stored report; in a child made with a raw `clone` of a

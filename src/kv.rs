@@ -280,10 +280,11 @@ impl Kv {
         })
     }
 
-    /// Read the value of `key` into `buf` (one RPC). `None` when absent;
-    /// [`Error::BufferTooSmall`] when it does not fit (with the needed size
-    /// when libdaos reported it). An empty `buf` makes the call a size probe:
-    /// `None` when absent, `BufferTooSmall` otherwise.
+    /// Read the value of `key` into `buf` (one `daos_kv_get`). `None` when
+    /// absent; [`Error::BufferTooSmall`] when it does not fit (with the needed
+    /// size when libdaos reported it). An empty `buf` asks for the size only:
+    /// `None` when absent, `BufferTooSmall` otherwise. [`Kv::size`] returns
+    /// the size as a result.
     pub fn get_into(
         &self,
         tx: Option<&Tx<'_>>,

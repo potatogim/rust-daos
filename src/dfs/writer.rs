@@ -44,7 +44,8 @@ impl Writer {
         }
     }
 
-    /// Bytes written so far (the offset of the next write).
+    /// Bytes written by the calls that succeeded (the offset of the next
+    /// write).
     pub fn position(&self) -> u64 {
         self.offset
     }
@@ -54,7 +55,9 @@ impl Writer {
         self.file.as_ref().map_or("", |f| f.path())
     }
 
-    /// Write all of `data` at the current position.
+    /// Write all of `data` at the current position, which moves on only when
+    /// the write succeeded. After an error a part of `data` can have been
+    /// stored behind it.
     pub fn write_all(&mut self, data: &[u8]) -> Result<()> {
         let f = self.file.as_ref().expect("file is present until finish");
         f.write_all_at(data, self.offset)?;

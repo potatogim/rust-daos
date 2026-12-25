@@ -504,10 +504,11 @@ pub struct Eq {
 impl Eq {
     /// A queue of the loaded library.
     ///
-    /// The options are checked first ([`Error::InvalidArgument`]). A library
-    /// without the event queue functions returns [`Error::MissingSymbol`].
-    /// While [`close_all`](crate::close_all) runs and after
-    /// [`shutdown`](crate::shutdown) the result is
+    /// Needs a completed [`init`](crate::init) ([`Error::NotInitialized`]).
+    /// The options are checked next ([`Error::InvalidArgument`]), before the
+    /// library is asked. A library without the event queue functions returns
+    /// [`Error::MissingSymbol`]. While [`close_all`](crate::close_all) runs
+    /// and after [`shutdown`](crate::shutdown) the result is
     /// [`Error::ShuttingDown`]; a creation that was in progress when such a
     /// call began is refused when it ends, and its native queue is destroyed
     /// once the call has left. In thread mode a reaper thread that cannot be
@@ -774,10 +775,11 @@ impl Eq {
     /// - [`Error::Unsupported`] with `what` "the helper thread": a request
     ///   for the helper thread was refused while this close waited; the next
     ///   close asks again;
-    /// - [`Error::TimedOut`]: the destroy had not ended at the deadline; it
-    ///   is counted in
+    /// - [`Error::TimedOut`]: the destroy had not ended, or not started, at
+    ///   the deadline. The queue is closed for good all the same, and a later
+    ///   close returns the outcome.
     ///   [`Stats::queue_destroys_pending`](crate::Stats::queue_destroys_pending)
-    ///   and a later close returns its outcome.
+    ///   counts the destroys that have started.
     ///
     /// A close of a queue that is closed for good waits for the destroy
     /// again and returns its outcome; it makes no second native call. Any

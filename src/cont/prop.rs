@@ -51,7 +51,9 @@ pub struct Properties {
     pub snapshot_max: Option<u64>,
     /// Container health: `Some(true)` healthy, `Some(false)` unclean.
     pub healthy: Option<bool>,
-    /// Highest object ID allocated so far (`DAOS_PROP_CO_ALLOCED_OID`).
+    /// The counter from which object ids are reserved
+    /// (`DAOS_PROP_CO_ALLOCED_OID`). It moves on by whole ranges, so it does
+    /// not name the highest id in use.
     pub allocated_oid: Option<u64>,
 }
 

@@ -91,10 +91,11 @@
 //!
 //! # Errors
 //!
-//! [`Error::Dfs`] carries the errno libdfs returned, [`Error::Daos`] the DER
-//! code of a libdaos call. [`Error::raw_os_error`] and [`Error::kind`] work on
-//! both; `From<Error> for std::io::Error` keeps the errno for those two, but
-//! not the operation, the path and the DER code, so convert at the last moment.
+//! [`Error::Dfs`] carries the errno of a DFS operation, [`Error::Daos`] the
+//! DER code of a libdaos one; in a few cases the crate finds the failure
+//! itself. [`Error::raw_os_error`] and [`Error::kind`] work on both;
+//! `From<Error> for std::io::Error` keeps the errno for those two, but not the
+//! operation, the path and the DER code, so convert at the last moment.
 //!
 //! [`Error::class`] says what kind of failure an error is ([`ErrorClass`]),
 //! the same way on DAOS 2.6 and 2.8, and [`Error::is_transient`] whether the

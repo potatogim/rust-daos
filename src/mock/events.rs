@@ -691,8 +691,9 @@ impl CompletionHold {
         self.events.wait_held(n, timeout)
     }
 
-    /// Let the oldest held operation complete at the next poll of its
-    /// queue; false when none is held.
+    /// Let one held operation complete at the next poll of its queue, the
+    /// oldest one of that queue; false when none is held. With held operations
+    /// in several queues it is not specified which queue is taken.
     pub fn release_one(&self) -> bool {
         if self.stamp.is_foreign() {
             return false;

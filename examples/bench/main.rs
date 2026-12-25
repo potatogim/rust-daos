@@ -18,8 +18,12 @@
 //! Every result is one JSON line on stdout; notes go to stderr. Common keys:
 //! `pool` (default `$DAOS_POOL`), `ops`, `rounds`, `class`. All modes but
 //! `mock`, `steady` and `outage` make a container of their own in the pool
-//! and destroy it at the end, also after an error. The exit status is 1 when
-//! an operation or a check failed.
+//! and destroy it at the end, also after an error. The exit status is 1 after
+//! an unexpected error or a failed check; `steady` and `outage` count failed
+//! operations in their results instead.
+//!
+//! It is built with feature `eq`, and mode `mock` needs `mock` too:
+//! `cargo run --release --features eq,mock --example bench -- mock`.
 //!
 //! The numbers of a virtual machine or of a busy system say how two ways of
 //! doing the same thing compare there, and nothing about other systems.

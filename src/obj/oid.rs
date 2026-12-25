@@ -616,7 +616,7 @@ pub enum Sharding {
     Regular,
     /// max(256, 50%).
     High,
-    /// max(1024, 80%).
+    /// max(1024, 80%) on DAOS 2.6.4, max(1024, 70%) on 2.8.1.
     Extended,
     /// All targets.
     Max,
