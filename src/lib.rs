@@ -84,7 +84,8 @@
 //! The crate never finalises DAOS, because a library that is initialised again
 //! would let other threads use events of the old one: the runtime stays until
 //! the process exits, and closing a mount, container or pool only returns its
-//! handles.
+//! handles. No thread may be inside a DAOS call when the process exits, see
+//! [`shutdown`].
 //! [`init_state`] tells where the process stands (not initialised, inside
 //! [`init`], ready, failed for good, or a refused fork child) without
 //! blocking, loading anything or changing state.

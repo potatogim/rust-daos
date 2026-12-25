@@ -159,6 +159,27 @@ pub fn close_all(timeout: Duration) -> Result<CloseReport> {
 /// transactions. Before [`init`](crate::init) and in a refused fork child it
 /// returns an empty report and changes nothing; `init` works afterwards as
 /// before in a process that was not refused.
+///
+/// # At the end of the process
+///
+/// When `main` returns or [`std::process::exit`] is called, destructors of
+/// the C libraries run while other threads go on. If mercury has loaded its
+/// network plugin from a separate file, its destructor closes that file with
+/// `dlclose`, which can remove code that another thread is running. A process
+/// that ended with a DAOS call in progress has crashed with SIGSEGV (seen with
+/// DAOS 2.8.1).
+///
+/// Stop the threads that use DAOS, or wait for them, and call `shutdown`.
+/// When, after a successful [`init`](crate::init),
+/// [`CloseReport::timed_out`] is false, [`CloseReport::remaining`] equals
+/// `Remaining::default()` and [`CloseReport::first_error`] is `None`, no call
+/// that uses a pool, container or mount handle of the crate runs any more, and
+/// none is made later. Calls that need no handle, such as
+/// [`ObjectClass::name`](crate::ObjectClass::name), still go to libdaos.
+///
+/// When a call does not end in time, `libc::_exit` ends the process without
+/// the destructors; it does not flush buffers either, such as the one of
+/// stdout.
 pub fn shutdown(timeout: Duration) -> CloseReport {
     match loaded() {
         Ok((registry, stamp)) => close_all_on(registry, stamp, timeout, true),
