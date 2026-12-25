@@ -212,6 +212,15 @@ cannot tell how another component initialised libdaos earlier. The
 block. From async code, call them inside `spawn_blocking`, or use an event
 queue (below). Overlapping writes to the same range have no defined order.
 
+Limit how many blocking calls run at the same time, for example to twice the
+number of CPU cores the process may use. While it waits for its I/O, each call
+drives the network library itself, and with many more calls than cores they
+can hold each other up: in tests with 64 and 256 threads the throughput fell
+to a few percent of its usual value in some runs. Plain libdfs calls slowed
+down in a similar way. The blocking pool of an async runtime usually allows
+far more threads than that. Operations of an event queue do not need a thread
+each and did not show this.
+
 ### Connections and closing
 
 `Dfs`, `Container` and `Pool` values share one pool and one container handle

@@ -115,6 +115,17 @@
 //! `eq`), whose operations are futures. libdfs and libdaos protect shared
 //! state with their own locks and run blocking calls on per-thread events.
 //!
+//! Limit how many blocking calls run at the same time, for example to twice
+//! the number of CPU cores the process may use. While it waits for its I/O,
+//! each call drives the network library itself: a thread that takes a
+//! completion waits, spinning, for the threads that began to take one before
+//! it. With many more calls than cores such a thread may not be running, and
+//! the others use up the CPU time it needs. In tests with 64 and 256 threads
+//! the throughput fell to a few percent of its usual value in some runs. The
+//! blocking pool of an async runtime usually allows far more threads than
+//! that, so bound the calls with a semaphore. Operations of an event queue do
+//! not need a thread each and did not show this.
+//!
 //! # Processes
 //!
 //! libdaos and DFS mount state do not survive `fork`: a read-write mount
