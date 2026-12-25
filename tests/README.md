@@ -6,7 +6,9 @@
 | `mem_backend` | feature `mock` | DFS API over the in-memory backend |
 | `mem_daos` | feature `mock` | Pool, container, object, KV, array and transaction API over the in-memory backend |
 | `mem_eq` | features `mock` and `eq` | Asynchronous file, array, KV and single-value operations over the in-memory backend; no DAOS needed |
+| `eq_alloc` | features `mock` and `eq` | Limits on the allocations of a write over the in-memory backend, with and without a queue |
 | `process` | feature `mock` | Fork rules, each case in a subprocess |
+| `fork_single` | feature `mock` | A backend made in a fork child of a process with one thread closes through a helper thread of its own |
 | `dlopen_mock` | a C compiler | The dlopen path against the C mock pair in `tests/mock`, including the init state, the MR cache request, the strict option and, with feature `eq`, event queues through the loaded library |
 | `real_daos` | `DAOS_POOL`, `DAOS_CONT` (POSIX); a C compiler for one case | DFS against a real DAOS system; with feature `eq`, file reads and writes through event queues |
 | `real_daos_obj` | `DAOS_POOL` | libdaos layer against a real DAOS system; creates and destroys `rust-daos-test-*` containers |
@@ -38,6 +40,7 @@ rank and at node level, on DAOS 2.6.4 and 2.8.1 systems with five engines in
 three fault domains. I/O through event queues was run there on files and
 objects of `RP_2G1`, `RP_2GX`, `RP_3G1`, `EC_2P1G1`, `EC_2P1GX` and
 `EC_4P1G1`.
+
 One of the five engines was also killed while queues wrote to files. On
 `RP_2G1` and `EC_2P1G1` no write failed and all data read back correctly; the
 slowest of the writes in flight at that moment took 60 to 120 seconds. On
@@ -601,24 +604,16 @@ that cannot be built. The two `multi_engine_ec_objects_*` cases fail with the
 variable too when a listing is refused; without it their object and KV must
 both be listed or both be refused. The single-engine CI system skips them all.
 
-`multi_engine_rp2_objects`, `multi_engine_rp3_objects`, the two
-`multi_engine_ec_objects_*`, `multi_engine_directory_ec_defaults` and the two
-`multi_engine_container_redundancy_*` were run, and passed, on a DAOS 2.6.4
-and a DAOS 2.8.1 system of five engines with one target each, in three fault
-domains (two, two and one engine), with a pool that spans all five and
-`RUST_DAOS_TEST_NODES=3`. The 30 cases of `real_daos` and the 20 of
-`real_daos_obj` for one engine, as they were then, passed on the same
-systems. The 2.8.1 system kept its metadata on a file bdev (MD-on-SSD), the
-2.6.4 system in memory only. The pool had the property
-`rd_fac:0`: the cases that name a class without redundancy need containers
-whose default redundancy factor is 0.
-
-The ten `multi_engine_ec_*` cases were run, and passed, on systems of the same
-shape with two targets per engine, which `EC_2P1G2` needs, with
-`RUST_DAOS_REQUIRE_EC_LISTING=1`. For 0.2 all 20 `multi_engine_*` cases and the
-18 `eq_*` cases of both suites were run there on both versions, with
-`RUST_DAOS_REQUIRE_CLASSES=1` and `RUST_DAOS_REQUIRE_EQ=1` as well, and passed;
-none was skipped.
+For 0.2 all 20 `multi_engine_*` cases and the 18 `eq_*` cases of both suites
+were run, and passed, on a DAOS 2.6.4 and a DAOS 2.8.1 system; none was
+skipped. Each system had five engines in three fault domains (two, two and one
+engine), with two targets per engine, which `EC_2P1G2` needs, and a pool that
+spans all five. The 2.8.1 system kept its metadata on a file bdev (MD-on-SSD),
+the 2.6.4 system in memory only. The runs had `RUST_DAOS_TEST_NODES=3`,
+`RUST_DAOS_REQUIRE_EC_LISTING=1`, `RUST_DAOS_REQUIRE_CLASSES=1` and
+`RUST_DAOS_REQUIRE_EQ=1`. The pool had the property `rd_fac:0`: the cases that
+name a class without redundancy need containers whose default redundancy
+factor is 0.
 
 ## Manual cases
 

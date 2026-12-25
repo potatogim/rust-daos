@@ -667,8 +667,9 @@ impl Events {
 }
 
 /// Holds the completions of the operations launched while it lives
-/// ([`MemDfs::hold_completions`](super::MemDfs::hold_completions));
-/// dropping it lets them all go. In a fork child it does nothing: its
+/// ([`MemDfs::hold_completions`](super::MemDfs::hold_completions)).
+///
+/// Dropping it lets them all go. In a fork child it does nothing: its
 /// methods report nothing held or released, and its drop returns at once.
 pub struct CompletionHold {
     events: Arc<Events>,

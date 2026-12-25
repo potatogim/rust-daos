@@ -31,10 +31,12 @@ pub struct LibraryInfo {
     pub path: String,
     /// `daos_reinit` is present (DAOS 2.6.4 or newer). The crate never calls
     /// it. Together with [`has_connect_snap`](LibraryInfo::has_connect_snap)
-    /// it tells the crate which release line the library belongs to: with
-    /// neither function (DAOS 2.6.0 to 2.6.3) directory classes, directory
-    /// defaults and container hints are refused with
-    /// [`Error::Unsupported`](crate::Error::Unsupported).
+    /// it tells the crate which release line the library belongs to. With
+    /// neither function (DAOS 2.6.0 to 2.6.3) these are refused with
+    /// [`Error::Unsupported`](crate::Error::Unsupported): resizing and
+    /// punching files, directory classes and defaults, container hints, key
+    /// listings of erasure-code objects, and `read_dir_plus` of directories
+    /// of an erasure-code class.
     pub has_reinit: bool,
     /// `dfs_connect_snap` is present (DAOS 2.8 or newer). The crate never
     /// calls it; it marks the 2.8 line, on which an erasure-code class is
@@ -587,6 +589,7 @@ pub fn library_info() -> Result<LibraryInfo> {
 }
 
 /// True when libdfs can be loaded. Never panics, never initialises DAOS.
+///
 /// In a refused fork child true when [`library_info`] answers from the
 /// parent's stored report; in a child made with a raw `clone` of a
 /// multithreaded process it may then wait while copying, as

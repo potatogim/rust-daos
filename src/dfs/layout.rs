@@ -68,8 +68,9 @@ pub struct DfsAttributes {
     pub hints: String,
 }
 
-/// What a new file is created with ([`Dfs::write_with`]). Start from
-/// [`CreateLayout::default`] and set the fields that matter; an unset field
+/// What a new file is created with ([`Dfs::write_with`]).
+///
+/// Start from [`CreateLayout::default`] and set the fields that matter; an unset field
 /// leaves the choice to DFS (the defaults of the parent directory, then
 /// those of the container).
 ///

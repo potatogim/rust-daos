@@ -51,8 +51,9 @@ impl PoolOptions {
     }
 }
 
-/// A pool connection (`daos_pool_connect`). Cheap to clone; all clones, and
-/// every [`Container`] and [`Dfs`](crate::Dfs) opened on the same pool string
+/// A pool connection (`daos_pool_connect`). Cheap to clone.
+///
+/// All clones, and every [`Container`] and [`Dfs`](crate::Dfs) opened on the same pool string
 /// and access mode, share one pool handle. A pool given once by its label and
 /// once by its UUID counts as two.
 ///

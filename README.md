@@ -29,7 +29,8 @@ cargo add daos
 | `mock` | [`daos::mock`][mock]: an in-memory backend, for tests without DAOS |
 | `eq` | [`daos::eq`][eq]: asynchronous reads and writes on event queues (experimental) |
 
-No feature is on by default. The crate needs Rust 1.77 or newer.
+No feature is on by default; `cargo add daos --features eq` turns one on. The
+crate needs Rust 1.77 or newer.
 
 Nothing of DAOS is needed to build. To run, a program needs:
 
@@ -44,8 +45,8 @@ cannot `dlopen` a glibc library.
 ## Quick start
 
 Files and directories. Replace `tank` and `data` with the names of a pool and
-a POSIX container. The example makes a directory of its own and stops when the
-name is taken:
+a POSIX container (`daos container create tank data --type POSIX` makes one).
+The example makes a directory of its own and stops when the name is taken:
 
 ```rust,no_run
 use std::time::Duration;
@@ -78,10 +79,11 @@ fn main() -> Result<(), daos::Error> {
 }
 ```
 
-Objects, key-value and arrays, in a container that DFS does not use. Every
-`ids.next` gives a new object id. To open the same object later or in another
-program, save its id (`kv.id()`, `obj.id()`, `arr.id()`) and pass it to
-`cont.kv`, `cont.object` or `cont.array_open`:
+Objects, key-value and arrays, in a container that DFS does not use
+(`daos container create tank objects`). Every `ids.next` gives a new object
+id. To open the same object later or in another program, save its id
+(`kv.id()`, `obj.id()`, `arr.id()`) and pass it to `cont.kv`, `cont.object` or
+`cont.array_open`:
 
 ```rust,no_run
 use daos::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
@@ -459,8 +461,8 @@ is only recompiled:
 - `Error::Busy` has a new field, `async_in_flight`, and `Error` new variants.
   Both were declared `#[non_exhaustive]`, so matches keep compiling.
 - The crate can start a helper thread, at the first `close_all` or `shutdown`
-  or when a file is closed while an asynchronous operation uses it. Without
-  those calls and without feature `eq` it starts none.
+  and for the work of event queues. Without those calls and without feature
+  `eq` it starts none.
 - In the in-memory backend, reads in a transaction see committed data only, as
   in DAOS.
 

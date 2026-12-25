@@ -61,8 +61,9 @@ impl ContainerOptions {
     }
 }
 
-/// A container connection (`daos_cont_open`). Cheap to clone; all clones, a
-/// [`Dfs`] mount of the same container and access mode, and every object,
+/// A container connection (`daos_cont_open`). Cheap to clone.
+///
+/// All clones, a [`Dfs`] mount of the same container and access mode, and every object,
 /// key-value and array handle opened through it share one container handle. A
 /// container given once by its label and once by its UUID counts as two.
 ///

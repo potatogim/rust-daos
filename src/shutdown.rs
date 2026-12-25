@@ -147,9 +147,11 @@ pub fn close_all(timeout: Duration) -> Result<CloseReport> {
     Ok(close_all_on(registry, stamp, timeout, false))
 }
 
-/// [`close_all`], and admission stays closed for the rest of the process:
-/// every later connect, open and mount of the loaded library returns
-/// [`Error::ShuttingDown`]. Handles that stayed open keep working. Before
+/// [`close_all`], and new connects are refused for the rest of the process.
+///
+/// Every later connect, open and mount of the loaded library, every new event
+/// queue and every submit to one returns [`Error::ShuttingDown`]. Handles that
+/// stayed open keep working. Before
 /// [`init`](crate::init) and in a refused fork child it returns an empty
 /// report and changes nothing; `init` works afterwards as before in a
 /// process that was not refused.

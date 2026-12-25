@@ -125,7 +125,9 @@ impl OpenMode {
 }
 
 /// An open object (`daos_obj_open`). Cheap to clone; `Send + Sync`; every
-/// call blocks. The last clone closes the handle (`daos_obj_close`) when it
+/// call blocks.
+///
+/// The last clone closes the handle (`daos_obj_close`) when it
 /// drops; [`Object::close`] reports errors. After
 /// [`Container::close`] every call returns [`Error::Closed`].
 #[derive(Clone)]
