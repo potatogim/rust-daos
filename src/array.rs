@@ -521,6 +521,11 @@ impl Array {
     /// [`File::set_len`](crate::dfs::File::set_len) does. Size 0 and every
     /// other size are offered.
     ///
+    /// Take care when making an array of an erasure-code class smaller on
+    /// DAOS 2.6.4: files, which are byte arrays and go through the same
+    /// libdaos call, can report their old size again when an engine is lost.
+    /// `File::set_len` has the details.
+    ///
     /// In a transaction libdaos sees committed cells only, not those that the
     /// same transaction wrote before this call. The call can return `Ok` and
     /// still leave such cells behind the new end, so that the size after the
@@ -548,7 +553,9 @@ impl Array {
     }
 
     /// Punch the cells of `ranges` (`daos_array_punch`). An empty request
-    /// makes no call.
+    /// makes no call. Punching the last stored cells makes the array shorter;
+    /// whether what [`Array::set_size`] says about erasure-code classes on
+    /// DAOS 2.6.4 holds for this call too was not tested.
     pub fn punch(&self, tx: Option<&Tx<'_>>, ranges: &[ArrayRange]) -> Result<()> {
         let (th, _pass) = self.begin(tx, true)?;
         let mut rgs = effective_ranges(ranges)?;

@@ -1879,7 +1879,8 @@ impl Dfs {
     /// An existing file is truncated before the write: after an error it can
     /// be empty or hold a part of `data`. To keep the old content until the
     /// new one is complete, publish the file with a
-    /// [`rename`](Dfs::rename).
+    /// [`rename`](Dfs::rename). Do the same instead of writing over a file of
+    /// an erasure-code class on DAOS 2.6.4, see [`File::set_len`].
     pub fn write(&self, path: &str, data: &[u8]) -> Result<()> {
         let f = self.open_with(
             path,

@@ -301,6 +301,13 @@ fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
 - `Dfs::write` empties an existing file first, and a failed write can leave a
   part of the data. To keep the old content until the new one is complete,
   publish the file with `rename`.
+- On DAOS 2.6.4, do not write a new version over a file of an erasure-code
+  class with `Dfs::write`, `write_with`, `create` or `writer`, and do not
+  shorten it. While fewer fault domains are left than one redundancy group has
+  shards, the file can report a size up to the old one again, without an
+  error. This can also happen to files that were shortened while every engine
+  was there. Publish the new version with `rename`;
+  [`File::set_len`][set_len] says more.
 - `OpenMode::Exclusive` does not keep other writers out.
 - Objects made through `Container` in a POSIX container are invisible to DFS,
   and a DFS consistency check may report or remove them. Use a container of
@@ -425,6 +432,17 @@ System:
   queued operation, a blocking call has no limit. Only file writes through a
   queue were run while an engine was being lost, and never the loss of a
   second engine.
+- libdaos 2.8.0 and 2.8.1 can end the process with a failed assertion in
+  `reserve_grp_by_rf` when the pool has fewer usable targets than fault
+  domains, counting the excluded ones. A pool with one target per fault domain
+  gets there when it loses one. It can happen when libdaos chooses a class
+  with as many groups as fit (`SX`, `*_GX`, the default of files) or one that
+  needs more targets than are left: when an object id is generated, and when a
+  file is created or opened with `create`, also one that exists. A program
+  that only reads can meet it in `Dfs::attributes`, in `Dfs::layout` of a
+  directory, and at a mount with the balanced flag while `DFS_USE_DTX` turns
+  DTX off, where neither the directory nor the container has a file class of
+  its own. The crate cannot turn this into an error.
 - Event queues have no asynchronous form of listings, metadata calls,
   transactions and connects, and an operation takes no transaction and no
   condition.
@@ -563,6 +581,7 @@ Origin sign-off.
 [rename_dir]: https://docs.rs/daos/0.2/daos/struct.Dfs.html#method.rename_dir
 [layout]: https://docs.rs/daos/0.2/daos/struct.Dfs.html#method.layout
 [query_key]: https://docs.rs/daos/0.2/daos/obj/struct.Object.html#method.query_key
+[set_len]: https://docs.rs/daos/0.2/daos/struct.File.html#method.set_len
 [dircache]: https://docs.rs/daos/0.2/daos/struct.ConnectOptions.html#structfield.dir_cache_capacity
 [processes]: https://docs.rs/daos/0.2/daos/#processes
 [mr]: https://docs.rs/daos/0.2/daos/#known-issue-mr-cache-in-multi-threaded-processes

@@ -258,6 +258,11 @@ complete list. New with the calls of this version:
 - `File::set_len` to a size one byte past the start of a chunk, and
   `File::punch` of a non-empty range that starts there, return `Unsupported`
   on every library.
+- On DAOS 2.6.4 a file of an erasure-code class that was shortened, also by
+  opening it with `truncate`, can report a size up to the old one again when
+  an engine is lost. This is not new: `Dfs::write`, `create` and `writer` of
+  0.1 truncate too. The documentation of `File::set_len` says what to do
+  instead.
 - On objects of an erasure-code class lexical keys, and akeys where only one
   of dkeys and akeys are integers, cannot be listed. Memory that libdaos keeps
   for a listing that was dropped early can stay allocated until the process

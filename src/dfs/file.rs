@@ -72,7 +72,9 @@ impl OpenOptions {
         self.create_new = yes;
         self
     }
-    /// Truncate to zero length (`O_TRUNC`). Needs `write`.
+    /// Truncate to zero length (`O_TRUNC`). Needs `write`. On DAOS 2.6.4 a
+    /// file of an erasure-code class can report a larger size again when an
+    /// engine is lost, see [`File::set_len`].
     pub fn truncate(&mut self, yes: bool) -> &mut Self {
         self.truncate = yes;
         self
@@ -395,6 +397,30 @@ impl File {
     /// correction, so it refuses these sizes on every library; size 0 and
     /// every other size are offered. With chunks of 1 MiB, the default, the
     /// refused sizes are 1, 1048577, 2097153 and so on.
+    ///
+    /// # Erasure-code files on DAOS 2.6.4
+    ///
+    /// On DAOS 2.6.4 a file of an erasure-code class that was shortened can
+    /// report a size up to the old one again, without an error, while fewer
+    /// fault domains are left than one redundancy group has shards. Do not
+    /// rely on what is read behind the intended end. This can also happen to
+    /// a file that was shortened while every engine was there, once an engine
+    /// is lost, so a check of the size after the call does not help.
+    /// It concerns every call that shortens a file: this one,
+    /// [`File::punch`] up to the end, and opening an existing file with
+    /// [`OpenOptions::truncate`], as [`Dfs::create`](crate::Dfs::create),
+    /// [`Dfs::writer`](crate::Dfs::writer),
+    /// [`Dfs::write`](crate::Dfs::write) and
+    /// [`Dfs::write_with`](crate::Dfs::write_with) do. DAOS 2.8.1 did not show
+    /// it.
+    ///
+    /// To replace such a file, write and close a new one under a staging name
+    /// and move it over the old one with [`Dfs::rename`](crate::Dfs::rename),
+    /// which needs a mount with DTX and has rules of its own. Where the old
+    /// file may be gone before the new one exists, remove it and create it
+    /// again with [`OpenOptions::create_new`]. The creation can fail while an
+    /// engine is lost, for example for the explicit class `EC_2P1GX` with two
+    /// usable targets left.
     ///
     /// Other errors: `EPERM` from libdfs for a file opened read-only or a
     /// read-only mount; [`Error::Unsupported`] with a libdfs older than
