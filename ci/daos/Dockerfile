@@ -32,7 +32,8 @@ RUN base="https://packages.daos.io/v${DAOS_VERSION}" \
     2.6.3) file=RPM-GPG-KEY ;; \
     esac \
  && key="/etc/pki/rpm-gpg/${file}" \
- && curl -fsSL -o "$key" "${base}/${file}" \
+ && curl -fsSL --connect-timeout 20 --retry 6 --retry-connrefused \
+        -o "$key" "${base}/${file}" \
  && gpg --show-keys --with-colons "$key" >/tmp/key.txt \
  && pubs=$(awk -F: '$1 == "pub"' /tmp/key.txt | wc -l) \
  && fprs=$(awk -F: '$1 == "fpr" {print $10}' /tmp/key.txt | sort -u | tr '\n' ' ') \
@@ -60,7 +61,8 @@ ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 # rustfmt and clippy because rust-toolchain.toml lists them; rustup would
 # otherwise download them on the first cargo call. This toolchain is as old
 # as the image, so test.sh runs `rustup update stable` before building.
-RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | \
+RUN curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 20 --retry 6 \
+        https://sh.rustup.rs | \
         sh -s -- -y --no-modify-path --profile minimal \
         --default-toolchain stable --component rustfmt,clippy \
  && rustc --version && cargo --version
