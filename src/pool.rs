@@ -434,9 +434,22 @@ impl Pool {
     /// Create a container; returns its UUID. Does not open it. See
     /// [`ContainerCreate`] for the routes (POSIX containers through libdfs,
     /// others through libdaos).
+    ///
+    /// Waits until a [`destroy_container`](Pool::destroy_container) of this
+    /// process with the same pool and container strings has returned.
     pub fn create_container(&self, spec: &ContainerCreate) -> Result<Uuid> {
         require(self.backend(), Group::PoolCont)?;
         spec.validate()?;
+        // A pool that is closed, or whose close waits, refuses at once and not
+        // after the wait for the label. This checks the process as well,
+        // before any lock.
+        drop(self.conn.enter()?);
+        let _guard = spec.given_label().map(|l| {
+            self.conn
+                .backend
+                .registry()
+                .reserve_create(&self.conn.name, l)
+        });
         let _pass = self.conn.enter()?;
         spec.create(self.backend(), self.poh(), self.name())
             .map_err(|e| self.conn.noted(e))
@@ -462,6 +475,12 @@ impl Pool {
     /// string (UUID versus label) is not detected; DAOS then refuses the
     /// destroy without `force`.
     ///
+    /// Waits until every [`create_container`](Pool::create_container) of
+    /// this process with the same pool and container strings has returned.
+    /// With `force`, a destroy by another process, or one that names the
+    /// pool or the container in another way than the creation, can remove a
+    /// POSIX container while it is being set up.
+    ///
     /// The same `Busy` holds while the last close of such a handle runs, and
     /// for the rest of the process when that close failed or was skipped
     /// (a close whose process check failed), or when the connection is kept
@@ -481,8 +500,10 @@ impl Pool {
             return Err(Error::InvalidArgument("container is empty"));
         }
         let c = cstring(cont, "container names must not contain NUL")?;
-        // Opens of the same pool and container strings wait until the
-        // destroy has returned.
+        // As in `create_container`: refused before the wait, not after it.
+        drop(self.conn.enter()?);
+        // Waits for creations of the same pool and container strings; opens
+        // and creations of them wait until the destroy has returned.
         let _guard = self
             .conn
             .backend

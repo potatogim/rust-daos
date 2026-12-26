@@ -189,6 +189,11 @@ impl ContainerCreate {
         self.hints.as_deref().filter(|h| !h.is_empty())
     }
 
+    /// The label, if one was given.
+    pub(crate) fn given_label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if let Some(l) = &self.label {
             validate_label(l)?;

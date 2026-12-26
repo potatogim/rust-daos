@@ -188,6 +188,132 @@ fn container_create_routes_and_properties() {
     assert!(mem.open_container_handles() <= before);
 }
 
+/// A destroy waits for a running creation of the same label, and removes the
+/// complete container instead of a part of it.
+#[test]
+fn destroy_waits_for_a_creation_of_the_same_label() {
+    let routes = [
+        (Layout::Posix, "dfs_cont_create_with_label"),
+        (Layout::Unknown, "daos_cont_create_with_label"),
+    ];
+    for (layout, call) in routes {
+        let mem = backend();
+        let pool = Pool::connect_mock(mem.clone(), &PoolOptions::new("pool")).unwrap();
+        let spec = ContainerCreate::new().label("busy").layout(layout);
+        let other = ContainerCreate::new().label("other").layout(layout);
+        pool.create_container(&other).unwrap();
+        let pause = mem.pause_next(call);
+        // The checks come after the release: a panic before it would leave
+        // the scope waiting for the paused thread.
+        thread::scope(|s| {
+            let created = s.spawn(|| pool.create_container(&spec));
+            let entered = pause.wait_entered(T);
+            let destroyed = s.spawn(|| pool.destroy_container("busy", true));
+            // Another label does not wait.
+            let unrelated = pool.destroy_container("other", true);
+            thread::sleep(Duration::from_millis(50));
+            let waits = !destroyed.is_finished();
+            let calls = mem.calls("daos_cont_destroy2");
+            pause.release();
+            assert!(entered, "{call}");
+            unrelated.unwrap();
+            created.join().unwrap().unwrap();
+            destroyed.join().unwrap().unwrap();
+            assert!(waits, "{call}: the destroy waits");
+            assert_eq!(calls, 1, "{call}: only the destroy of the other label");
+        });
+        assert!(pool.open_container("busy").unwrap_err().is_not_found());
+    }
+}
+
+/// A creation waits for a running destroy of the same label.
+#[test]
+fn creation_waits_for_a_destroy_of_the_same_label() {
+    let mem = backend();
+    let pool = Pool::connect_mock(mem.clone(), &PoolOptions::new("pool")).unwrap();
+    let spec = ContainerCreate::new().label("again");
+    let first = pool.create_container(&spec).unwrap();
+    let pause = mem.pause_next("daos_cont_destroy2");
+    let second = thread::scope(|s| {
+        let destroyed = s.spawn(|| pool.destroy_container("again", true));
+        let entered = pause.wait_entered(T);
+        let created = s.spawn(|| pool.create_container(&spec));
+        // Containers without a label and with another one do not wait.
+        let unlabelled = pool.create_container(&ContainerCreate::new());
+        let other = pool.create_container(&ContainerCreate::new().label("new"));
+        thread::sleep(Duration::from_millis(50));
+        let waits = !created.is_finished();
+        pause.release();
+        assert!(entered);
+        unlabelled.unwrap();
+        other.unwrap();
+        destroyed.join().unwrap().unwrap();
+        let second = created.join().unwrap().unwrap();
+        assert!(waits, "the creation waits");
+        second
+    });
+    assert_ne!(first, second);
+    assert_eq!(pool.open_container("again").unwrap().uuid(), second);
+}
+
+/// While a close of the pool waits, a creation and a destroy are refused at
+/// once, also when the label is in use by a creation.
+#[test]
+fn label_waits_do_not_outlast_a_waiting_close() {
+    let mem = backend();
+    let pool = Pool::connect_mock(mem.clone(), &PoolOptions::new("pool")).unwrap();
+    let spec = ContainerCreate::new().label("x");
+    let pause = mem.pause_next("daos_cont_create_with_label");
+    thread::scope(|s| {
+        let created = s.spawn(|| pool.create_container(&spec));
+        let entered = pause.wait_entered(T);
+        let closed = s.spawn(|| pool.close(Duration::from_secs(2)));
+        let closing = || matches!(pool.list_containers(), Err(Error::Closed));
+        let start = Instant::now();
+        while !closing() && start.elapsed() < T {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let destroyed = s.spawn(|| pool.destroy_container("x", true));
+        let again = s.spawn(|| pool.create_container(&spec));
+        while !(destroyed.is_finished() && again.is_finished()) && !closed.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let in_time = !closed.is_finished();
+        // The close gives up before the creation has ended.
+        let closed = closed.join().unwrap();
+        pause.release();
+        assert!(entered);
+        assert!(in_time, "refused while the close waits");
+        assert!(matches!(destroyed.join().unwrap(), Err(Error::Closed)));
+        assert!(matches!(again.join().unwrap(), Err(Error::Closed)));
+        assert!(matches!(closed, Err(Error::Busy { .. })));
+        created.join().unwrap().unwrap();
+    });
+    pool.open_container("x").unwrap();
+}
+
+/// Creations of one label run side by side, and one that fails gives the
+/// label back.
+#[test]
+fn creations_of_one_label_do_not_wait_for_each_other() {
+    let mem = backend();
+    let pool = Pool::connect_mock(mem.clone(), &PoolOptions::new("pool")).unwrap();
+    let spec = ContainerCreate::new().label("twice");
+    let pause = mem.pause_next("daos_cont_create_with_label");
+    thread::scope(|s| {
+        let slow = s.spawn(|| pool.create_container(&spec));
+        let entered = pause.wait_entered(T);
+        let fast = pool.create_container(&spec);
+        pause.release();
+        assert!(entered);
+        fast.unwrap();
+        assert!(slow.join().unwrap().unwrap_err().is_already_exists());
+    });
+    mem.fail_next("daos_cont_create_with_label", -1007);
+    assert!(pool.create_container(&spec).unwrap_err().is_no_space());
+    pool.destroy_container("twice", false).unwrap();
+}
+
 #[test]
 fn shared_connection_between_dfs_and_raw_handles() {
     let mem = backend();

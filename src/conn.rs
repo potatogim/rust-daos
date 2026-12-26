@@ -2016,6 +2016,11 @@ pub(crate) struct RegistryInner {
     /// `ContConn::life`). Entries that read closed are dropped when a
     /// connection is stored.
     pub(crate) open_conts: Vec<(String, String, Arc<AtomicU8>)>,
+    /// `(pool, label)` of the containers being created, with the number of
+    /// creations.
+    creating_conts: HashMap<(String, String), usize>,
+    /// `(pool, container)` of the destroys running.
+    destroying: HashSet<(String, String)>,
     /// Every pool and container handle made through this registry whose
     /// native open succeeded, with its record. Pruned at every push: an
     /// entry whose handle is closed goes; one kept open for good stays.
@@ -2164,6 +2169,7 @@ fn run_after_upgrade() {
 /// Keys reserved by a container destroy; released on drop.
 pub(crate) struct DestroyGuard<'a> {
     registry: &'a Registry,
+    name: (String, String),
     keys: Vec<Key>,
 }
 
@@ -2172,6 +2178,27 @@ impl Drop for DestroyGuard<'_> {
         let mut inner = self.registry.lock();
         for k in &self.keys {
             inner.pending.remove(k);
+        }
+        inner.destroying.remove(&self.name);
+        drop(inner);
+        self.registry.changed.notify_all();
+    }
+}
+
+/// The label of a container creation in progress; given back on drop.
+pub(crate) struct CreateGuard<'a> {
+    registry: &'a Registry,
+    name: (String, String),
+}
+
+impl Drop for CreateGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.registry.lock();
+        if let Some(n) = inner.creating_conts.get_mut(&self.name) {
+            *n -= 1;
+            if *n == 0 {
+                inner.creating_conts.remove(&self.name);
+            }
         }
         drop(inner);
         self.registry.changed.notify_all();
@@ -2828,10 +2855,28 @@ impl Registry {
         }
     }
 
+    /// Reserve `(pool, label)` for a creation: waits for a destroy of the
+    /// same strings, and destroys of them wait until the guard drops. Other
+    /// creations of the label do not wait. The lock is not held during the
+    /// creation.
+    pub(crate) fn reserve_create(&self, pool: &str, label: &str) -> CreateGuard<'_> {
+        let name = (pool.to_string(), label.to_string());
+        let mut inner = self
+            .changed
+            .wait_while(self.lock(), |i| i.destroying.contains(&name))
+            .unwrap_or_else(|e| e.into_inner());
+        *inner.creating_conts.entry(name.clone()).or_default() += 1;
+        CreateGuard {
+            registry: self,
+            name,
+        }
+    }
+
     /// Reserve the container keys of `(pool, cont)` in both access modes for
-    /// a destroy: [`Error::Busy`] when the container is live or being opened
-    /// under these strings; otherwise opens of these keys wait until the
-    /// guard drops. The lock is not held during the destroy call.
+    /// a destroy: waits for creations of the same strings, then
+    /// [`Error::Busy`] when the container is live or being opened under
+    /// them; otherwise opens and creations of them wait until the guard
+    /// drops. The lock is not held during the destroy call.
     pub(crate) fn reserve_destroy(&self, pool: &str, cont: &str) -> Result<DestroyGuard<'_>> {
         let mut upgraded = Upgraded::default();
         let r = self.reserve_destroy_with(pool, cont, &mut upgraded);
@@ -2847,10 +2892,15 @@ impl Registry {
         cont: &str,
         upgraded: &mut Upgraded,
     ) -> Result<DestroyGuard<'_>> {
-        let mut inner = self.lock();
+        let name = (pool.to_string(), cont.to_string());
+        let mut inner = self
+            .changed
+            .wait_while(self.lock(), |i| i.creating_conts.contains_key(&name))
+            .unwrap_or_else(|e| e.into_inner());
         if inner.container_in_use(pool, cont, upgraded)? {
             return Err(Error::busy_open(1));
         }
+        inner.destroying.insert(name.clone());
         let mut keys = Vec::new();
         use crate::dfs::Consistency;
         for access in [Access::ReadOnly, Access::ReadWrite] {
@@ -2869,6 +2919,7 @@ impl Registry {
         }
         Ok(DestroyGuard {
             registry: self,
+            name,
             keys,
         })
     }

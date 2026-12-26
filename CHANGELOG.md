@@ -9,6 +9,13 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 
+### Fixed
+
+- `Pool::destroy_container` with `force` could remove a POSIX container of the
+  same label while `Pool::create_container` was setting it up. The two calls
+  now wait for each other when one process makes them with the same pool and
+  container strings.
+
 ## [0.2.0] - 2026-12-26
 DFS gains renames, entry types without a size query, layouts, consistency
 modes, resizing and per-directory classes; erasure-code objects can be listed;

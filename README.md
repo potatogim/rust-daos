@@ -469,9 +469,9 @@ System:
 - Event queues have no asynchronous form of listings, metadata calls,
   transactions and connects, and an operation takes no transaction and no
   condition.
-- A forced `destroy_container` can race with a `create_container` of a POSIX
-  container under the same label in the same process and remove it while it is
-  being set up.
+- A forced `destroy_container` can remove a POSIX container that a
+  `create_container` is setting up, when the two calls run in different
+  processes or do not name the pool and the container by the same strings.
 - In a child made with a raw `clone` of a multithreaded process, `connect`,
   `open` and `connect_mock` without options allocate memory before they check
   the process, and can wait on an allocator lock instead of returning
