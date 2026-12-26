@@ -13,6 +13,9 @@ use common::*;
 use daos::mock::MemDfs;
 use daos::{Dfs, Error};
 
+#[global_allocator]
+static ALLOCATOR: CountingAlloc = CountingAlloc;
+
 fn is_forked<T>(r: Result<T, Error>) -> bool {
     matches!(r, Err(Error::Forked { .. }))
 }
@@ -323,13 +326,19 @@ fn raw_clone_child_is_refused_on_every_call() {
     next().unwrap();
     let mut iter = dfs.read_dir("/d").unwrap();
     assert!(matches!(iter.next(), Some(Ok(_))));
+    let only_ref = Arc::new(MemDfs::new());
     let code = raw_clone_and_wait(|| {
         let mut ok = not_initialized();
         ok &= is_forked(file.size());
         ok &= is_forked(file.read_at(&mut [0u8; 3], 0));
         ok &= is_forked(dfs.metadata("/f"));
         ok &= is_forked(next());
+        // A lock of the allocator may be held for ever here: a refusal must
+        // neither allocate nor free.
+        let before = CountingAlloc::calls();
         ok &= is_forked(Dfs::connect_mock(mem.clone()));
+        ok &= is_forked(Dfs::connect_mock(only_ref));
+        ok &= CountingAlloc::calls() == before;
         ok &= is_forked(iter.next().unwrap());
         i32::from(!ok)
     });

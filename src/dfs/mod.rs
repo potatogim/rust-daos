@@ -1677,6 +1677,9 @@ impl Dfs {
     /// Requires a completed [`init`](crate::init); otherwise
     /// [`Error::NotInitialized`].
     pub fn connect(pool: &str, container: &str) -> Result<Dfs> {
+        // Before the options allocate: in a child made with a raw `clone` a
+        // lock of the allocator may be held for ever.
+        crate::runtime::runtime()?;
         Self::connect_with(&ConnectOptions::new(pool, container))
     }
 
@@ -1725,6 +1728,8 @@ impl Dfs {
     /// and container `"mock"`. Needs no [`init`](crate::init).
     #[cfg(feature = "mock")]
     pub fn connect_mock(backend: Arc<crate::mock::MemDfs>) -> Result<Dfs> {
+        // As in `connect`.
+        let backend = backend.of_this_process()?;
         Self::connect_mock_with(backend, &ConnectOptions::new("mock", "mock"))
     }
 
@@ -1735,7 +1740,7 @@ impl Dfs {
         backend: Arc<crate::mock::MemDfs>,
         options: &ConnectOptions,
     ) -> Result<Dfs> {
-        backend.stamp().check_cold()?;
+        let backend = backend.of_this_process()?;
         backend.ensure_init()?;
         let raw: Arc<dyn Raw> = backend.clone();
         let mount = mount(backend.registry(), raw, options)?;

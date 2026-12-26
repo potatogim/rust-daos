@@ -572,7 +572,7 @@ impl Eq {
     /// ```
     #[cfg(feature = "mock")]
     pub fn new_mock(backend: Arc<crate::mock::MemDfs>, options: &EqOptions) -> Result<Eq> {
-        backend.stamp().check_cold()?;
+        let backend = backend.of_this_process()?;
         // Before anything of the backend is set up.
         options.check()?;
         backend.ensure_init()?;

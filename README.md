@@ -472,11 +472,6 @@ System:
 - A forced `destroy_container` can remove a POSIX container that a
   `create_container` is setting up, when the two calls run in different
   processes or do not name the pool and the container by the same strings.
-- In a child made with a raw `clone` of a multithreaded process, `connect`,
-  `open` and `connect_mock` without options allocate memory before they check
-  the process, and can wait on an allocator lock instead of returning
-  `Error::Forked`. The `_with` calls with options made before the clone do
-  not.
 - The MR cache state reflects the environment before this crate's `daos_init`.
   When another component initialised libdaos earlier, or the servers supply
   `CRT_MRC_ENABLE`, it can differ from what the library applied.

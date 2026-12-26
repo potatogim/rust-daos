@@ -13,13 +13,49 @@
 // c_long is i64 on the 64-bit targets DAOS runs on, not everywhere.
 #![allow(clippy::unnecessary_cast)]
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Exit status a case uses to report "skipped".
 pub const SKIP: i32 = 77;
+
+/// The system allocator with a count of its calls, for the binaries that make
+/// it their `#[global_allocator]`.
+pub struct CountingAlloc;
+
+static ALLOCATOR_CALLS: AtomicU64 = AtomicU64::new(0);
+
+impl CountingAlloc {
+    /// Calls of the process so far: allocations, frees and changes of size.
+    pub fn calls() -> u64 {
+        ALLOCATOR_CALLS.load(Ordering::SeqCst)
+    }
+}
+
+// SAFETY: every call is passed on to the system allocator unchanged.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        ALLOCATOR_CALLS.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: the caller keeps the rules of `alloc`.
+        unsafe { System.alloc(l) }
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        ALLOCATOR_CALLS.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: the caller keeps the rules of `dealloc`.
+        unsafe { System.dealloc(p, l) }
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        ALLOCATOR_CALLS.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: the caller keeps the rules of `realloc`.
+        unsafe { System.realloc(p, l, n) }
+    }
+}
 
 /// Prefix of cases that run only with `--ignored` (they need more DAOS
 /// engines than a single-engine test system has; see tests/README.md).

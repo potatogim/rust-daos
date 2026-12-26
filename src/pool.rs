@@ -241,6 +241,8 @@ impl Pool {
     /// Connect read-write to `pool` (label or UUID string) of the default
     /// system. Requires a completed [`init`](crate::init).
     pub fn connect(pool: &str) -> Result<Pool> {
+        // Before the options allocate, as in `Dfs::connect`.
+        crate::runtime::runtime()?;
         Self::connect_with(&PoolOptions::new(pool))
     }
 
@@ -255,7 +257,7 @@ impl Pool {
     /// Connect to an in-memory backend (feature `mock`).
     #[cfg(feature = "mock")]
     pub fn connect_mock(backend: Arc<crate::mock::MemDfs>, options: &PoolOptions) -> Result<Pool> {
-        backend.stamp().check_cold()?;
+        let backend = backend.of_this_process()?;
         backend.ensure_init()?;
         let raw: Arc<dyn Raw> = backend;
         Self::connect_on(&raw, options)

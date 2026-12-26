@@ -135,6 +135,8 @@ impl Container {
     /// Open (or share) a container read-write on the default system.
     /// Requires a completed [`init`](crate::init). The container must exist.
     pub fn open(pool: &str, container: &str) -> Result<Container> {
+        // Before the options allocate, as in `Dfs::connect`.
+        crate::runtime::runtime()?;
         Self::open_with(&ContainerOptions::new(pool, container))
     }
 
@@ -152,7 +154,7 @@ impl Container {
         backend: Arc<crate::mock::MemDfs>,
         options: &ContainerOptions,
     ) -> Result<Container> {
-        backend.stamp().check_cold()?;
+        let backend = backend.of_this_process()?;
         backend.ensure_init()?;
         let raw: Arc<dyn Raw> = backend;
         Self::open_on(&raw, options)

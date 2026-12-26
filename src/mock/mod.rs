@@ -1125,6 +1125,19 @@ impl MemDfs {
         self.stamp
     }
 
+    /// The backend, in the process that made it. In another one the
+    /// reference is leaked with the refusal: the last one would free the
+    /// backend, and a lock of the allocator may be held for ever there.
+    pub(crate) fn of_this_process(self: Arc<Self>) -> Result<Arc<Self>> {
+        match self.stamp.check_cold() {
+            Ok(()) => Ok(self),
+            Err(e) => {
+                std::mem::forget(self);
+                Err(e)
+            }
+        }
+    }
+
     pub(crate) fn ensure_init(&self) -> Result<()> {
         let _g = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !self.daos_ready.load(Ordering::SeqCst) {

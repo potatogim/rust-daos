@@ -23,6 +23,9 @@ use daos::{
 
 const T: Duration = Duration::from_secs(10);
 
+#[global_allocator]
+static ALLOCATOR: CountingAlloc = CountingAlloc;
+
 fn absent_library() {
     let missing = "/nonexistent/dir/libdfs.so";
     std::env::set_var(daos::LIBDFS_ENV, missing);
@@ -1366,7 +1369,13 @@ fn raw_clone_child_is_refused_after_init() {
         // SAFETY: the child is single-threaded; nothing else reads or writes
         // the environment while init runs.
         ok &= forked(unsafe { daos::init(&InitOptions::new().library_path(&path)) }.map(|_| ()));
+        // A lock of the allocator may be held for ever here: a refusal must
+        // neither allocate nor free.
+        let before = CountingAlloc::calls();
         ok &= forked(Dfs::connect("pool", "cont").map(|_| ()));
+        ok &= forked(daos::Pool::connect("pool").map(|_| ()));
+        ok &= forked(daos::Container::open("pool", "cont").map(|_| ()));
+        ok &= CountingAlloc::calls() == before;
         ok &= forked(file.size().map(|_| ()));
         ok &= daos::library_info().is_ok_and(|i| i.path == lib_path);
         ok &= daos::is_available();
