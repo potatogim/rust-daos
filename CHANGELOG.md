@@ -9,7 +9,7 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-25
+## [0.2.0] - 2026-12-26
 DFS gains renames, entry types without a size query, layouts, consistency
 modes, resizing and per-directory classes; erasure-code objects can be listed;
 errors are classified; pool and container handles can be closed together in
