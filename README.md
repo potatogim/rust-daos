@@ -253,12 +253,14 @@ When `main` returns or `std::process::exit` is called, destructors of the C
 libraries run while other threads go on. If mercury has loaded its network
 plugin from a separate file, its destructor closes that file with `dlclose`,
 which can remove code that another thread is running. A process that ended
-with a DAOS call in progress has crashed with SIGSEGV (seen with DAOS 2.8.1).
-When `daos::shutdown` reports a complete cleanup after a successful `init`,
-no call that uses a pool, container or mount handle of the crate runs any
-more, and none can start later. When a call does not end in time,
-`libc::_exit` ends the process without the destructors; it does not flush
-buffers either, such as the one of stdout.
+with a DAOS call in progress has crashed with SIGSEGV (seen with DAOS 2.6.4
+and 2.8.1). When `daos::shutdown` reports a complete cleanup after a
+successful `init`, no call that uses a pool, container or mount handle of the
+crate runs any more, and none can start later. When a call does not end in
+time, for example because a server does not answer, the cleanup stays
+incomplete and the process can still crash at its end. `libc::_exit` ends it
+without the destructors; it does not flush buffers either, such as the one of
+stdout.
 
 The servers can forget a handle, for example after `dmg pool evict` or a long
 network partition. libdaos calls then fail with `DER_NO_HDL` and DFS calls

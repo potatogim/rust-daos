@@ -167,7 +167,7 @@ pub fn close_all(timeout: Duration) -> Result<CloseReport> {
 /// network plugin from a separate file, its destructor closes that file with
 /// `dlclose`, which can remove code that another thread is running. A process
 /// that ended with a DAOS call in progress has crashed with SIGSEGV (seen with
-/// DAOS 2.8.1).
+/// DAOS 2.6.4 and 2.8.1).
 ///
 /// Stop the threads that use DAOS, or wait for them, and call `shutdown`.
 /// When, after a successful [`init`](crate::init),
@@ -177,9 +177,10 @@ pub fn close_all(timeout: Duration) -> Result<CloseReport> {
 /// none is made later. Calls that need no handle, such as
 /// [`ObjectClass::name`](crate::ObjectClass::name), still go to libdaos.
 ///
-/// When a call does not end in time, `libc::_exit` ends the process without
-/// the destructors; it does not flush buffers either, such as the one of
-/// stdout.
+/// When a call does not end in time, for example because a server does not
+/// answer, the cleanup stays incomplete and the process can still crash at its
+/// end. `libc::_exit` ends it without the destructors; it does not flush
+/// buffers either, such as the one of stdout.
 pub fn shutdown(timeout: Duration) -> CloseReport {
     match loaded() {
         Ok((registry, stamp)) => close_all_on(registry, stamp, timeout, true),
