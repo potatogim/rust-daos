@@ -465,7 +465,9 @@ System:
   that only reads can meet it in `Dfs::attributes`, in `Dfs::layout` of a
   directory, and at a mount with the balanced flag while `DFS_USE_DTX` turns
   DTX off, where neither the directory nor the container has a file class of
-  its own. The crate cannot turn this into an error.
+  its own. The crate cannot turn this into an error. The source of 2.6.5 has
+  the same check in the same place, where it was not tried; 2.6.4 does not
+  have it.
 - Event queues have no asynchronous form of listings, metadata calls,
   transactions and connects, and an operation takes no transaction and no
   condition.
@@ -555,13 +557,28 @@ pool properties and named snapshots; extent maps; pool creation and other
 management calls; handle sharing between processes; platforms other than Linux
 at run time.
 
-Roadmap: vectored I/O and directory handles; extent maps; container and pool
-attributes; symbolic links and extended attributes; unified namespace paths;
-transactions and more kinds of calls on event queues; fork support that
-reconnects in the child; several systems per process.
-
 Other Rust DAOS bindings exist (`daos-rs`, `daoxide`); they wrap the object
 API with link-time bindings and are licensed GPL-3.0.
+
+## Roadmap
+
+The plan, in this order and without dates. An item that fails its tests is
+left out, and the limitation stays documented.
+
+| Version | Content |
+|---|---|
+| 0.2.x | Fixes that leave the API as it is; test runs on DAOS 2.6.0 to 2.6.3, 2.6.5 and 2.8.0; fewer crashes of a process that ends while its threads still use DAOS |
+| 0.3 | An explicit restart of DAOS in a fork child, if it proves reliable; listings, metadata calls, opens and connects that run in the background and can be waited for with a time limit; one call that replaces a file through a staging name; shortening of erasure-code files on DAOS 2.6 only on request; a limit on blocking calls that run at once and a shutdown at the end of the process, both optional |
+| 0.4 | Names that are not UTF-8; symbolic links, extended attributes, mode, owner and times; directory handles; several ranges in one read or write |
+| 0.5 | Conditions for object and key-value operations of a queue, and transactions for these and array operations; attributes of pools and containers, container ACLs, extent maps, unified namespace paths |
+| 1.0 | A stable API, `eq` included |
+
+These need a change in DAOS first: cancelling an operation, named snapshots,
+moving symbolic links on a mount with DTX, and the key types and key queries
+for which libdaos can give a wrong answer or end the process. Several systems
+per process and handles shared between processes wait until someone needs
+them; an [issue](https://github.com/potatogim/rust-daos/issues) is the place
+to say so.
 
 ## License
 
