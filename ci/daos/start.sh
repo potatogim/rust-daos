@@ -5,10 +5,6 @@
 #
 # Environment (all optional):
 #   DAOS_POOL, DAOS_CONT       pool and container labels (tank, posix)
-#   DAOS_IFACE                 fabric interface (default: the default route's)
-#   DAOS_PORT                  control port (10001)
-#   DAOS_FABRIC_PORT           engine fabric port (31416)
-#   DAOS_TELEMETRY_PORT        engine telemetry port (9191)
 #   DAOS_BDEV_EXCLUDE          space-separated PCI addresses of NVMe
 #                              controllers the server must leave alone
 
@@ -17,9 +13,9 @@ set -euo pipefail
 : "${DAOS_VERSION:?the image sets DAOS_VERSION}"
 pool=${DAOS_POOL:-tank}
 cont=${DAOS_CONT:-posix}
-port=${DAOS_PORT:-10001}
-fabric_port=${DAOS_FABRIC_PORT:-31416}
-telemetry_port=${DAOS_TELEMETRY_PORT:-9191}
+port=10001
+fabric_port=31416
+telemetry_port=9191
 logs=/var/log/daos
 # 2.8 warns below 1536 and its engine fails to allocate DMA buffers with 1024.
 hugepages=1536
@@ -82,10 +78,10 @@ retry() {
 }
 
 # The interface is the token after "dev" in the default route.
-iface=${DAOS_IFACE:-$(ip -o -4 route show default |
-    awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')}
+iface=$(ip -o -4 route show default |
+    awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}')
 if [ -z "$iface" ]; then
-    log "no IPv4 default route; set DAOS_IFACE"
+    log "no IPv4 default route"
     exit 1
 fi
 addr=$(ip -o -4 addr show dev "$iface" 2>/dev/null |
@@ -173,7 +169,7 @@ name: daos_server
 access_points: ["$addr"]
 port: $port
 runtime_dir: /var/run/daos_agent
-# Without this the agent hands clients docker0 (the host network has it).
+# The interface of the engine and no other.
 fabric_ifaces:
 - numa_node: 0
   devices:

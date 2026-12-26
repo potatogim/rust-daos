@@ -1,0 +1,23 @@
+name: Old DAOS releases
+
+# The suites on the releases that ci.yml leaves out. They do not change, so
+# once a month shows whether the crate still works with them. No image is
+# pushed for them; each run builds its own.
+
+on:
+  schedule:
+    - cron: "17 3 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  real-daos:
+    name: real DAOS
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/real-daos.yml
+    with:
+      daos: '["2.6.0", "2.6.1", "2.6.2", "2.6.3"]'

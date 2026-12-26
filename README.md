@@ -127,9 +127,9 @@ One binary works with the client libraries of DAOS 2.6 and 2.8.
 
 | DAOS | State |
 |---|---|
-| 2.8 | Tested on 2.8.1, with one engine and with five in three fault domains. |
-| 2.6.4 and 2.6.5 | Tested on 2.6.4 in the same way. 2.6.5 was not run. |
-| 2.6.0 to 2.6.3 | The library loads, and layouts and declarations were checked against the headers of 2.6.0. I/O was not run. Resizing and punching files, directory classes and defaults, container hints, key listings of erasure-code objects and `read_dir_plus` of erasure-code directories return `Error::Unsupported`. |
+| 2.8.0 and 2.8.1 | Tested with one engine; 2.8.1 also with five in three fault domains. |
+| 2.6.4 and 2.6.5 | Tested with one engine; 2.6.4 also with five in three fault domains. |
+| 2.6.0 to 2.6.3 | Tested with one engine. Resizing and punching files, directory classes and defaults, container hints, key listings of erasure-code objects and `read_dir_plus` of erasure-code directories return `Error::Unsupported`. |
 
 The tests with five engines cover replicated classes (`RP_2*`, `RP_3*`) and
 the erasure-code classes `EC_2P1G1`, `EC_2P1G2`, `EC_2P1GX` and `EC_4P1G1`.
@@ -567,7 +567,7 @@ left out, and the limitation stays documented.
 
 | Version | Content |
 |---|---|
-| 0.2.x | Fixes that leave the API as it is; test runs on DAOS 2.6.0 to 2.6.3, 2.6.5 and 2.8.0; fewer crashes of a process that ends while its threads still use DAOS |
+| 0.2.x | Fixes that leave the API as it is |
 | 0.3 | An explicit restart of DAOS in a fork child, if it proves reliable; listings, metadata calls, opens and connects that run in the background and can be waited for with a time limit; one call that replaces a file through a staging name; shortening of erasure-code files on DAOS 2.6 only on request; a limit on blocking calls that run at once and a shutdown at the end of the process, both optional |
 | 0.4 | Names that are not UTF-8; symbolic links, extended attributes, mode, owner and times; directory handles; several ranges in one read or write |
 | 0.5 | Conditions for object and key-value operations of a queue, and transactions for these and array operations; attributes of pools and containers, container ACLs, extent maps, unified namespace paths |

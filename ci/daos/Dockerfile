@@ -18,22 +18,26 @@ FROM rockylinux:9@sha256:03303863808e9cd79f0c58c833db3e5f9cde9f2abe16804a267b05d
 ARG DAOS_VERSION=2.8.1
 ENV DAOS_VERSION=${DAOS_VERSION}
 
-# DAOS packages are signed with DAOS_2025_1_GPG_KEY from the release
-# directory. The key file is fetched here and must hold exactly one public
-# key whose fingerprint (and every fingerprint in the file) is the one below,
-# HPE's DAOS package signing key, the same file for 2.6.4 and 2.8.1. The
-# repo file is written here rather than taken from packages.daos.io, so only
-# this baseurl and this checked key are used, with gpgcheck=1.
-ARG DAOS_GPG_KEY=DAOS_2025_1_GPG_KEY
-ARG DAOS_GPG_FPR=547AA4241A162E3B5EFDD1896965BFDECA69A315
+# DAOS packages are signed with a key from the release directory. The key
+# file is fetched here and must hold exactly one public key whose fingerprint
+# (and every fingerprint in the file) is the one given: HPE's DAOS package
+# signing key from 2.6.3 on, under another file name since 2.6.4, and the
+# older "DAOS Production Key" before. The repo file is written here rather
+# than taken from packages.daos.io, so only this baseurl and this checked key
+# are used, with gpgcheck=1.
 RUN base="https://packages.daos.io/v${DAOS_VERSION}" \
- && key="/etc/pki/rpm-gpg/${DAOS_GPG_KEY}" \
- && curl -fsSL -o "$key" "${base}/${DAOS_GPG_KEY}" \
+ && file=DAOS_2025_1_GPG_KEY fpr=547AA4241A162E3B5EFDD1896965BFDECA69A315 \
+ && case "$DAOS_VERSION" in \
+    2.6.[012]) file=RPM-GPG-KEY-2023 fpr=AE310A0C120EC0442D61C2181D6E1E58307755E9 ;; \
+    2.6.3) file=RPM-GPG-KEY ;; \
+    esac \
+ && key="/etc/pki/rpm-gpg/${file}" \
+ && curl -fsSL -o "$key" "${base}/${file}" \
  && gpg --show-keys --with-colons "$key" >/tmp/key.txt \
  && pubs=$(awk -F: '$1 == "pub"' /tmp/key.txt | wc -l) \
  && fprs=$(awk -F: '$1 == "fpr" {print $10}' /tmp/key.txt | sort -u | tr '\n' ' ') \
- && if [ "$pubs" != 1 ] || [ "$fprs" != "$DAOS_GPG_FPR " ]; then \
-        echo "DAOS key file: $pubs public keys, fingerprints '$fprs', expected one key $DAOS_GPG_FPR" >&2; \
+ && if [ "$pubs" != 1 ] || [ "$fprs" != "$fpr " ]; then \
+        echo "DAOS key file: $pubs public keys, fingerprints '$fprs', expected one key $fpr" >&2; \
         exit 1; \
     fi \
  && rm /tmp/key.txt \

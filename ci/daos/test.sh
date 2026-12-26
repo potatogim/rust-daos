@@ -6,7 +6,7 @@
 #   ci/daos/test.sh fork               run the fork detection unit tests
 #   ci/daos/test.sh real_daos          run one suite
 #   ci/daos/test.sh real_daos_obj      ... and compare the exported symbols
-#                                      with the list recorded for the release
+#                                      with the recorded list
 #   ci/daos/test.sh                    all of the above
 
 set -euo pipefail
@@ -69,9 +69,9 @@ suite() {
         cargo test --features eq --test "$1"
         return
     fi
-    # The symbols this library exports, against the list recorded for the
-    # release (abi/symbols-installed-<version>[-<package release>].txt).
-    local seen=/build/symbols-seen.txt recorded f
+    # The symbols this library exports, against the recorded list, which is
+    # the same for DAOS 2.6.0 to 2.8.1.
+    local seen=/build/symbols-seen.txt recorded=abi/symbols-installed.txt
     rm -f "$seen"
     # diff compares the two lists below. The job runs as root in its own
     # container, so it can add diffutils if the image lacks it.
@@ -79,17 +79,6 @@ suite() {
         dnf -y install diffutils
     fi
     RUST_DAOS_SYMBOLS_OUT=$seen cargo test --features eq --test "$1"
-    recorded=
-    for f in abi/symbols-installed-"$DAOS_VERSION".txt abi/symbols-installed-"$DAOS_VERSION"-*.txt; do
-        if [ -f "$f" ]; then
-            recorded=$f
-            break
-        fi
-    done
-    if [ -z "$recorded" ]; then
-        echo "no abi/symbols-installed file for DAOS $DAOS_VERSION" >&2
-        exit 1
-    fi
     diff -u "$recorded" "$seen"
     echo "symbols of DAOS $DAOS_VERSION match $recorded"
 }

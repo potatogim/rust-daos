@@ -255,7 +255,7 @@ fn sweep_leftovers() {
 
 /// Every required symbol resolves through the libdfs handle; which names the
 /// loader used. With `RUST_DAOS_SYMBOLS_OUT=<file>` the lines are written
-/// there too (abi/symbols-installed-<ver>.txt).
+/// there too (abi/symbols-installed.txt).
 fn symbols() {
     let _ = env();
     let r = unsafe { daos::init(&InitOptions::default()) }.unwrap();
@@ -754,6 +754,13 @@ fn balanced_container_mounts() {
 fn container_hints() {
     let (_e, pool) = setup();
     let hints = "file:single,dir:max";
+    // Offered from DAOS 2.6.4 on.
+    if !daos::library_info().unwrap().has_reinit {
+        let spec = ContainerCreate::new().layout(Layout::Posix).hints(hints);
+        let r = pool.create_container(&spec);
+        assert!(matches!(r, Err(Error::Unsupported { .. })), "{r:?}");
+        return;
+    }
     let tc = TestCont::create(
         &pool,
         "",
@@ -933,7 +940,7 @@ fn array_set_size_one_past_chunk_start() {
         Some("2.8.1") => assert_eq!(got, (5, &b"ABCDE"[..]), "DAOS 2.8.1 sets this size"),
         // The rest of the second chunk stays and the cell that was to be
         // kept reads as zero.
-        Some("2.6.4") | Some("2.6.5") | Some("2.8.0") => assert_eq!(
+        Some("2.6.0" | "2.6.1" | "2.6.2" | "2.6.3" | "2.6.4" | "2.6.5" | "2.8.0") => assert_eq!(
             got,
             (8, &b"ABCD\0FGH"[..]),
             "the result the sizes the crate refuses rest on"

@@ -74,6 +74,12 @@ fn expected_daos() -> Option<(u32, u32, Option<u32>)> {
     }
 }
 
+/// The library is older than DAOS 2.6.4, where the crate refuses to resize and
+/// punch files and to choose the classes and defaults of directories.
+fn before_2_6_4() -> bool {
+    !daos::library_info().unwrap().has_reinit
+}
+
 /// `RUST_DAOS_SERVER_CLIENT_ENV`: the `client_env_vars` of the servers'
 /// configuration, as space-separated `NAME=VALUE` items (empty: none). The
 /// value the servers supply for `name`, or `None`; panics when the variable
@@ -144,15 +150,13 @@ fn capabilities() {
     let r = unsafe { daos::init(&InitOptions::default()) }.unwrap();
     println!("report: {r:#?}");
     // daos_reinit exists from 2.6.4, dfs_connect_snap from 2.8. Set
-    // RUST_DAOS_EXPECT_DAOS to check the second one too.
-    assert!(
-        r.library.has_reinit,
-        "DAOS 2.6.4 and later have daos_reinit"
-    );
+    // RUST_DAOS_EXPECT_DAOS to check them.
+    let (reinit, snap) = (r.library.has_reinit, r.library.has_connect_snap);
     match expected_daos() {
-        Some((2, 6, _)) => assert!(!r.library.has_connect_snap, "2.6 has no dfs_connect_snap"),
-        Some((2, 8, _)) => assert!(r.library.has_connect_snap, "2.8 has dfs_connect_snap"),
-        _ => println!("has_connect_snap = {}", r.library.has_connect_snap),
+        Some((2, 6, Some(patch))) => assert_eq!((reinit, snap), (patch >= 4, false)),
+        Some((2, 6, None)) => assert!(!snap, "2.6 has no dfs_connect_snap"),
+        Some((2, 8, _)) => assert_eq!((reinit, snap), (true, true)),
+        _ => println!("has_reinit = {reinit}, has_connect_snap = {snap}"),
     }
     assert_eq!(daos::library_info().unwrap(), r.library);
     // Open item: daos_init is reachable through the libdfs handle itself.
@@ -164,7 +168,8 @@ fn capabilities() {
         )
     }
     .unwrap();
-    for sym in ["daos_init", "daos_fini", "daos_reinit"] {
+    let reinit = reinit.then_some("daos_reinit");
+    for sym in ["daos_init", "daos_fini"].into_iter().chain(reinit) {
         let found = unsafe { lib.get::<unsafe extern "C" fn() -> i32>(sym.as_bytes()) }.is_ok();
         println!("dlsym(libdfs handle, {sym}) = {found}");
         assert!(found);
@@ -1294,6 +1299,13 @@ fn directory_defaults_on_a_warm_directory() {
     let mut wanted = DirDefaults::default();
     wanted.object_class = Some(class);
     wanted.chunk_size = Some(128 << 10);
+    if before_2_6_4() {
+        assert!(is_unsupported(dfs.set_dir_defaults(&dir, &wanted)));
+        assert!(is_unsupported(dfs.create_dir_with(&at("classed"), class)));
+        assert!(!dfs.exists(&at("classed")).unwrap());
+        assert_eq!(dfs.layout(&dir).unwrap(), before);
+        return finish(dfs, &base);
+    }
     dfs.set_dir_defaults(&dir, &wanted).unwrap();
     let after = dfs.layout(&dir).unwrap();
     println!("directory after {wanted:?}: {after:?}");
@@ -1331,8 +1343,7 @@ fn directory_defaults_on_a_warm_directory() {
     // A directory made with a class of its own.
     dfs.create_dir_with(&at("classed"), class).unwrap();
     assert_eq!(dfs.layout(&at("classed")).unwrap().object_class, class);
-    let unsupported = |r: Result<(), Error>| matches!(r, Err(Error::Unsupported { .. }));
-    assert!(unsupported(
+    assert!(is_unsupported(
         dfs.create_dir_with(&at("ec"), ObjectClass::EC_2P1G1)
     ));
     assert!(!dfs.exists(&at("ec")).unwrap());
@@ -1340,15 +1351,15 @@ fn directory_defaults_on_a_warm_directory() {
     if !daos::library_info().unwrap().has_connect_snap {
         let mut ec = DirDefaults::default();
         ec.object_class = Some(ObjectClass::EC_2P1G1);
-        assert!(unsupported(dfs.set_dir_defaults(&dir, &ec)));
+        assert!(is_unsupported(dfs.set_dir_defaults(&dir, &ec)));
         assert_eq!(dfs.layout(&dir).unwrap(), back);
     }
     // The defaults of the root stay those of the container.
     let root = dfs.layout("/").unwrap();
     let mut chunk = DirDefaults::default();
     chunk.chunk_size = Some(64 << 10);
-    assert!(unsupported(dfs.set_dir_defaults("/", &chunk)));
-    assert!(unsupported(dfs.set_dir_defaults("/", &wanted)));
+    assert!(is_unsupported(dfs.set_dir_defaults("/", &chunk)));
+    assert!(is_unsupported(dfs.set_dir_defaults("/", &wanted)));
     dfs.set_dir_defaults("/", &DirDefaults::default()).unwrap();
     assert_eq!(dfs.layout("/").unwrap(), root);
     finish(dfs, &base);
@@ -1386,6 +1397,13 @@ fn file_resize_and_punch() {
     };
     let f = open_new("four", 4, b"ABCDEFGH");
     assert_eq!(f.layout().unwrap().chunk_size, 4);
+    if before_2_6_4() {
+        assert!(is_unsupported(f.set_len(2)));
+        assert!(is_unsupported(f.punch(2, 2)));
+        assert_eq!(file_content(&dfs, &f), b"ABCDEFGH");
+        f.close().unwrap();
+        return finish(dfs, &base);
+    }
     f.set_len(2).unwrap();
     assert_eq!(file_content(&dfs, &f), b"AB");
     f.set_len(6).unwrap();
@@ -1434,10 +1452,9 @@ fn file_resize_and_punch() {
     // Sizes one byte past the start of a chunk are refused, and nothing
     // is sent.
     let abc = open_new("abc", 0, b"ABC");
-    let unsupported = |r: Result<(), Error>| matches!(r, Err(Error::Unsupported { .. }));
-    assert!(unsupported(abc.set_len(1)));
-    assert!(unsupported(abc.punch(1, 2)));
-    assert!(unsupported(abc.set_len(chunk + 1)));
+    assert!(is_unsupported(abc.set_len(1)));
+    assert!(is_unsupported(abc.punch(1, 2)));
+    assert!(is_unsupported(abc.set_len(chunk + 1)));
     assert!(matches!(
         abc.punch(0, u64::MAX),
         Err(Error::InvalidArgument(_))
@@ -1490,9 +1507,14 @@ fn links_to_the_parent_leave_no_handle_open() {
     assert_eq!(listed, ["b", "one"]);
     let mut defaults = DirDefaults::default();
     defaults.chunk_size = Some(256 << 10);
-    dfs.set_dir_defaults(&link, &defaults).unwrap();
+    let set = dfs.set_dir_defaults(&link, &defaults);
     let a = dfs.layout(&format!("{base}/up/a")).unwrap();
-    assert_eq!(a.chunk_size, 256 << 10);
+    if before_2_6_4() {
+        assert!(is_unsupported(set));
+    } else {
+        set.unwrap();
+        assert_eq!(a.chunk_size, 256 << 10);
+    }
     assert_eq!(dfs.layout(&link).unwrap(), a);
     let native = dfs.read_dir(&link).map(|_| ()).unwrap_err();
     println!("the native lookup on the same path: {native}");

@@ -10,11 +10,11 @@
 //! through it, so it has no build-time dependency on DAOS: it compiles on any
 //! Unix machine and reports a clear error when the libraries are absent. One
 //! binary works with the DAOS 2.6 and 2.8 client libraries: tested against
-//! DAOS 2.8.1 and 2.6.4 systems; the 2.6.0 client library loads (I/O not run
-//! before 2.6.4). Two- and three-way replicated classes and several
-//! erasure-code classes are tested on five engines; `tests/README.md` of the
-//! repository lists which calls were run with which class. Other erasure-code
-//! classes are offered and untested.
+//! DAOS 2.6.0 to 2.6.5, 2.8.0 and 2.8.1 with one engine. Two- and three-way
+//! replicated classes and several erasure-code classes are tested on five
+//! engines with DAOS 2.6.4 and 2.8.1; `tests/README.md` of the repository lists
+//! which calls were run with which class. Other erasure-code classes are
+//! offered and untested.
 //!
 //! # Quick start
 //!

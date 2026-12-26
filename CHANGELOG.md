@@ -27,6 +27,14 @@ minor-version change and are listed here.
   raw `clone` of a multithreaded process could wait on a lock of the allocator
   for ever. They return `Error::Forked` there without a call of the allocator.
 
+### Changed
+
+- The suites for a DAOS system were run against DAOS 2.6.0 to 2.6.3, 2.6.5 and
+  2.8.0 too, each with one engine. They passed without a change of the crate;
+  before, I/O with these releases had not been run.
+- The README names DAOS 2.6.5 among the releases whose libdaos can end the
+  process with a failed assertion in `reserve_grp_by_rf`, and has a roadmap.
+
 ## [0.2.0] - 2026-12-26
 DFS gains renames, entry types without a size query, layouts, consistency
 modes, resizing and per-directory classes; erasure-code objects can be listed;

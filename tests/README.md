@@ -17,9 +17,13 @@
 
 | Line | DFS | Pool, container, object, KV, array, transaction |
 |---|---|---|
-| 2.8.x | Tested: full integration suite against a DAOS 2.8.1 system. | Tested on DAOS 2.8.1 (five engines in three fault domains) with non-redundant, replicated (`RP_2*`, `RP_3*`) and erasure-code (`EC_2P1G1`, `EC_2P1G2`, `EC_4P1G1`) classes, with redundancy factor 1 at rank level and 2 at node level. |
+| 2.8.1 | Tested: full integration suite against a DAOS 2.8.1 system. | Tested on DAOS 2.8.1 (five engines in three fault domains) with non-redundant, replicated (`RP_2*`, `RP_3*`) and erasure-code (`EC_2P1G1`, `EC_2P1G2`, `EC_4P1G1`) classes, with redundancy factor 1 at rank level and 2 at node level. |
 | 2.6.4 | Tested: full integration suite against a DAOS 2.6.4 system (2.6.4 client and server). | Tested on DAOS 2.6.4 (five engines in three fault domains) with the same classes and redundancy factors. |
-| 2.6.0 to 2.6.3 | Loading verified with the 2.6.0 client (all symbols resolve, `daos_init` reached; no `daos_reinit` before 2.6.4); layout verified by the ABI probe against the 2.6.0 headers; I/O not run. | Declarations and prototypes verified by the ABI probe and the header check against the 2.6.0 headers; not run. |
+| 2.6.5 and 2.8.0 | Tested: full integration suite against a system of the release with one engine. | The same; classes without redundancy only. |
+| 2.6.0, 2.6.1, 2.6.2 and 2.6.3 | Tested in the same way. The calls that need 2.6.4 are checked to be refused. Layout verified by the ABI probe against the 2.6.0 headers. | The same. |
+
+One engine holds no replicated or erasure-code object, so what is said below
+about such classes was seen on 2.6.4 and 2.8.1 only.
 
 The crate tells the lines apart by two functions it looks for at load
 (`daos_reinit`, from 2.6.4, and `dfs_connect_snap`, from 2.8); two releases of
@@ -27,12 +31,12 @@ one line cannot be told apart. The calls added after 0.1:
 
 | Calls | 2.8 | 2.6.4 and 2.6.5 | 2.6.0 to 2.6.3 |
 |---|---|---|---|
-| Consistency modes, `rename`, `rename_dir`, `file_type`, `read_dir_plus`, `layout`, `attributes`, `write_with` | Run against DAOS 2.8.1 (three and five engines). | Run against DAOS 2.6.4 (five engines). | Offered; not run. |
-| `create_dir_with`, `set_dir_defaults`, `ContainerCreate::hints` | Run against DAOS 2.8.1; an erasure-code class is accepted as the default of a directory. | Run against DAOS 2.6.4; an erasure-code default is refused. | Refused with `Unsupported`. |
-| `File::set_len`, `File::punch` | Run against DAOS 2.8.1. Sizes one byte past the start of a chunk are refused on every line. | Run against DAOS 2.6.4, with the same refusal. | Refused with `Unsupported`. |
+| Consistency modes, `rename`, `rename_dir`, `file_type`, `read_dir_plus`, `layout`, `attributes`, `write_with` | Run against DAOS 2.8.1 (one, three and five engines) and 2.8.0 (one). | Run against DAOS 2.6.4 (one and five engines) and 2.6.5 (one). | Run against each release (one engine). |
+| `create_dir_with`, `set_dir_defaults`, `ContainerCreate::hints` | Run against DAOS 2.8.0 and 2.8.1; an erasure-code class is accepted as the default of a directory. | Run against DAOS 2.6.4 and 2.6.5; an erasure-code default is refused. | Refused with `Unsupported`; run against each release. |
+| `File::set_len`, `File::punch` | Run against DAOS 2.8.0 and 2.8.1. Sizes one byte past the start of a chunk are refused on every line. | Run against DAOS 2.6.4 and 2.6.5, with the same refusal. | Refused with `Unsupported`; run against each release. |
 | Key listings of erasure-code objects (`Object::dkeys`, `akeys`, `Kv::keys`) | Run against DAOS 2.8.1 (five engines): `dkeys` with `EC_2P1G1`, `EC_2P1G2` and `EC_4P1G1`, `akeys` with `EC_2P1G1`, `Kv::keys` with `EC_2P1G1` and `EC_4P1G1`. | Run against DAOS 2.6.4 (five engines) with the same classes for each; not run on 2.6.5. | Refused with `Unsupported`. |
 | `read_dir_plus` of erasure-code directories | Run against DAOS 2.8.1 (five engines) with `EC_2P1G1`. | Run against DAOS 2.6.4 (five engines) with `EC_2P1G1`; not run on 2.6.5. | Refused with `Unsupported`. |
-| Event queues (feature `eq`): file, array, key-value and single-value operations | Run against DAOS 2.8.1 (three and five engines). | Run against DAOS 2.6.4 (five engines); not run on 2.6.5. | Offered; not run. |
+| Event queues (feature `eq`): file, array, key-value and single-value operations | Run against DAOS 2.8.1 (one, three and five engines) and 2.8.0 (one). | Run against DAOS 2.6.4 (one and five engines) and 2.6.5 (one). | Run against each release (one engine). |
 
 The object calls were run with replication (`RP_2*`, `RP_3*`), the
 erasure-code classes `EC_2P1G1`, `EC_2P1G2` and `EC_4P1G1`, and redundancy at
@@ -55,8 +59,8 @@ Differences seen between the 2.6.4 and 2.8.1 runs, none of which needed a
 change in the crate: `LibraryInfo::has_connect_snap` is false on 2.6;
 with `CRT_MRC_ENABLE` unset, 2.6.4 sets `FI_MR_CACHE_MAX_COUNT=0` during
 `daos_init` (client MR cache off for `ofi+tcp`) while 2.8.1 leaves it unset
-(cache on), so `InitReport` warns only on 2.8 (2.6.5 has the default of 2.8
-in its source; it was not tested); and libdfs maps
+(cache on), so `InitReport` warns only on 2.8 and on 2.6.5, which has the
+default of 2.8; and libdfs maps
 `DER_INPROGRESS` to `EIO` in 2.6 (`EINPROGRESS` in 2.8) and
 `DER_NOTSUPPORTED` to `EIO` in 2.6.0 (`ENOTSUP` from 2.6.4), so callers
 should not tell those cases apart by errno (from `daos_der2errno` in the
@@ -67,7 +71,7 @@ headers; not triggered by the suite).
 The suites are part of `cargo test` and run where `DAOS_POOL` (for `real_daos`
 also `DAOS_CONT`) is set. They need:
 
-- DAOS 2.6.4 or newer, with `libdfs.so` on the loader path under that name,
+- DAOS 2.6.0 or newer, with `libdfs.so` on the loader path under that name,
   and the default system name `daos_server`;
 - a pool for tests, with rank 0 in it, whose containers get redundancy factor
   0 by default. The first case of `real_daos_obj` destroys every container
@@ -136,13 +140,13 @@ conflict (`Local`, `Runtime`), a write and a `create_dir` on a read-only mount
 transient). `init_state_and_mr_cache` walks the init state around a real
 `init` and checks the MR cache request launched with `CRT_MRC_ENABLE=0`:
 `FI_MR_CACHE_MAX_COUNT` is `0` afterwards, and `UCX_RCACHE_ENABLE` is `n` on
-DAOS 2.6.5 and 2.8 (also over a launcher value `y`). DAOS 2.6.4 does not write
-it: the launcher value `y` stays, and an unset variable stays unset unless the
-servers' client variables fill it. The check of `UCX_RCACHE_ENABLE` needs
-`RUST_DAOS_EXPECT_DAOS`: `2.8`, or the exact release on 2.6 (`2.6` alone does
-not tell 2.6.4 and 2.6.5 apart, and the check is skipped), and for 2.6.4
-`RUST_DAOS_SERVER_CLIENT_ENV` with the servers' `client_env_vars` (empty for
-none).
+DAOS 2.6.5 and 2.8 (also over a launcher value `y`). DAOS 2.6.0 to 2.6.4
+do not write it: the launcher value `y` stays, and an unset variable stays
+unset unless the servers' client variables fill it. The check of
+`UCX_RCACHE_ENABLE` needs `RUST_DAOS_EXPECT_DAOS`: `2.8`, or the exact release
+on 2.6 (`2.6` alone does not tell 2.6.4 and 2.6.5 apart, and the check is
+skipped), and for 2.6.0 to 2.6.4 `RUST_DAOS_SERVER_CLIENT_ENV` with the
+servers' `client_env_vars` (empty for none).
 
 `stale_handle` verifies the DER value that libdaos returns for a closed
 object cookie (`-1002`) with a raw C call; no `daos::Error` exists there.
@@ -153,9 +157,11 @@ closes it only when the last clone goes.
 ## Real-DAOS tests on CI
 
 The `real-daos` job in `.github/workflows/ci.yml` runs `real_daos` and
-`real_daos_obj` for DAOS 2.6.4 and 2.8.1 on every push and pull request (and,
-through `release.yml`, before a release). Each matrix entry starts a
-single-engine DAOS system in a Rocky Linux 9 container on the runner:
+`real_daos_obj` for DAOS 2.6.4, 2.6.5, 2.8.0 and 2.8.1 on every push and pull
+request (and, through `release.yml`, before a release). `old-daos.yml` does the
+same for 2.6.0 to 2.6.3 once a month, or when started by hand. Both use the
+steps of `real-daos.yml`, which start a single-engine DAOS system in a Rocky
+Linux 9 container on the runner for each release:
 
 - `ci/daos/Dockerfile`: DAOS server, agent, `dmg` and client packages from
   packages.daos.io (`gpgcheck=1` with the key published there, which must be a
@@ -166,7 +172,8 @@ single-engine DAOS system in a Rocky Linux 9 container on the runner:
   and transparent hugepages `never` (DAOS 2.8 refuses to start otherwise) and
   stops with a message when either is missing, unless `DAOS_CT_HOST_PREP=1`
   lets it change them (CI sets it); then it starts the container
-  (`--privileged --network host`) and runs `ci/daos/start.sh` in it.
+  (`--privileged`, on the default bridge network of Docker) and runs
+  `ci/daos/start.sh` in it.
   `start.sh` writes the configuration (one engine, 2 targets, provider
   `ofi+tcp`, MD-on-SSD with a 4 GiB RAM tier and a 6 GiB file bdev, insecure
   transport, VMD off), formats, waits for the rank to join, starts the agent
@@ -174,8 +181,8 @@ single-engine DAOS system in a Rocky Linux 9 container on the runner:
   `posix`. Settings a runner needs: `DAOS_TARGET_OVERSUBSCRIBE=1` (the runner
   shows 2 cores), `DAOS_MD_CAP=256` (the default 1 GiB pool service blob does
   not fit the file bdev), 1536 hugepages (DAOS 2.8 fails to allocate its DMA
-  buffers with 1024), the agent pinned to the engine's interface (it offered
-  `docker0` otherwise) and `bdev_exclude` for the host's NVMe controllers (the
+  buffers with 1024), a network of the container's own (on some runners DAOS
+  refuses the interface of the host) and `bdev_exclude` for the host's NVMe controllers (the
   runner's root disk is NVMe).
 - `ci/daos/test.sh build|fork|real_daos|real_daos_obj`: builds and runs the
   suites with feature `eq` in the container with `RUST_DAOS_REQUIRE_REAL=1`,
@@ -187,8 +194,7 @@ single-engine DAOS system in a Rocky Linux 9 container on the runner:
   fork detection unit tests (`cargo test --lib fork::tests::`) with
   `RUST_DAOS_REQUIRE_WIPE=1`. The output of every case is printed
   (`RUST_DAOS_SHOW_OUTPUT=1`), and after `real_daos_obj` the symbols the
-  library exports are compared with `abi/symbols-installed-<release>.txt` (for
-  2.8.1 the name ends with the release of the package, `-4`).
+  library exports are compared with `abi/symbols-installed.txt`.
 - `ci/daos/down.sh`: stops DAOS, removes the container and puts back the host
   settings `up.sh` changed (see below). On failure the job uploads the server,
   engine, agent and client logs as `daos-logs-<version>`.
@@ -208,15 +214,13 @@ current ones when the image is built; `test.sh` updates the stable toolchain
 before building. Only `.github/workflows/daos-image.yml` pushes the image,
 from `main`. Other runs pull that exact tag when it exists and build the
 image themselves otherwise; a release always builds it from scratch. The job
-runs a privileged container on the host network and changes host hugepage
-settings, so it is meant for GitHub-hosted runners only, never a self-hosted
+runs a privileged container and changes host hugepage settings, so it is meant for GitHub-hosted runners only, never a self-hosted
 one.
 
 ### The same container locally
 
-Needs Docker, root (or sudo) and about 8 GB of free memory. The container
-uses the host network: on a host that runs its own DAOS, pick other ports.
-The container is privileged and its DAOS server runs SPDK setup, which
+Needs Docker, root (or sudo) and about 8 GB of free memory. The container is
+privileged and its DAOS server runs SPDK setup, which
 skips the NVMe controllers `up.sh` puts in `bdev_exclude`; even so, do not
 run it on a machine whose NVMe devices are in use (LVM, md, ZFS or other
 mounted or claimed devices), and prefer a VM or a spare machine.
@@ -225,8 +229,6 @@ mounted or claimed devices), and prefer a VM or a spare machine.
 docker build --build-arg DAOS_VERSION=2.8.1 -t rust-daos-ci:2.8.1 ci/daos
 # DAOS_CT_HOST_PREP=1 lets up.sh raise vm.nr_hugepages and set
 # transparent hugepages to never; without it the script only checks.
-# On a host with its own DAOS: DAOS_PORT=10101 DAOS_FABRIC_PORT=31516
-# DAOS_TELEMETRY_PORT=9291
 DAOS_CT_HOST_PREP=1 ci/daos/up.sh rust-daos-ci:2.8.1
 docker exec rust-daos-ci /src/ci/daos/test.sh        # build and both suites
 ci/daos/down.sh
@@ -521,12 +523,14 @@ mount). `links_types_and_layout` adds moves through symbolic links.
 ## Resizing
 
 `file_resize_and_punch` (`real_daos`) runs `set_len` and `punch` on a file
-with chunks of 4 bytes and on one with the chunk size of the container.
+with chunks of 4 bytes and on one with the chunk size of the container. Before
+DAOS 2.6.4 it checks on the first file that both are refused and change
+nothing.
 `array_set_size_one_past_chunk_start` (`real_daos_obj`) records what
 `daos_array_set_size` does for a size one cell past the start of a chunk,
 the reason for the sizes `File::set_len` refuses: with
-`RUST_DAOS_EXPECT_DAOS=2.8.1` the result must be correct, with `2.6.4`,
-`2.6.5` or `2.8.0` it must not be (the case prints size and bytes), and
+`RUST_DAOS_EXPECT_DAOS=2.8.1` the result must be correct, with an older
+release it must not be (the case prints size and bytes), and
 without an exact release it is only printed.
 
 ## A pool shared with others

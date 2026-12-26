@@ -60,8 +60,8 @@ CRT_MRC_ENABLE=0 DAOS_POOL=<pool> RUST_DAOS_REQUIRE_REAL=1 \
 
 Without `--features eq` the cases with event queues are not built.
 
-CI runs both suites against DAOS 2.6.4 and 2.8.1 in a container (job
-`real-daos`); [tests/README.md](tests/README.md#real-daos-tests-on-ci) says
+CI runs both suites against DAOS 2.6.4, 2.6.5, 2.8.0 and 2.8.1 in containers
+(job `real-daos`), and once a month against 2.6.0 to 2.6.3; [tests/README.md](tests/README.md#real-daos-tests-on-ci) says
 how it works and how to start the same container locally.
 
 The C mock (`tests/mock`) needs a C compiler (`cc`, or `CC`).
@@ -85,9 +85,9 @@ in the same pull request:
 - `abi/prototypes.txt` (`tools/check-headers.sh --print --dir <include> <tag>`),
 - the ABI probe and its outputs (`tools/abi-probe/run.sh`, `abi/layout-*.txt`),
 - `abi/symbols.txt` when a symbol is added to the `raw_api!` list, and with it
-  `abi/symbols-installed-2.6.4.txt` and `abi/symbols-installed-2.8.1-4.txt`: the
-  case `symbols` of `real_daos_obj` writes such a list to the file named by
-  `RUST_DAOS_SYMBOLS_OUT`, and CI compares it with the recorded one,
+  `abi/symbols-installed.txt`: the case `symbols` of `real_daos_obj` writes such
+  a list to the file named by `RUST_DAOS_SYMBOLS_OUT`, and CI compares it with
+  the recorded one,
 - the C mock (`tests/mock/libdfs_mock.c`, `tests/mock/libdaos_mock.c`),
 - `src/der_table.rs` and `abi/der2errno-*.txt` when error codes change
   (`tools/gen-der-table.sh`), then the class of each new code (see below).

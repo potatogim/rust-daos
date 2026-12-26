@@ -12,9 +12,11 @@
 #                       it). The values it replaces go to $work/host-state
 #                       and down.sh puts them back. Otherwise the script
 #                       only checks and stops with a message.
-#   DAOS_PORT, DAOS_FABRIC_PORT, DAOS_TELEMETRY_PORT, DAOS_IFACE,
-#   DAOS_POOL, DAOS_CONT: passed to start.sh. The container uses the host
-#                       network, so change the ports when the host runs DAOS.
+#   DAOS_POOL, DAOS_CONT: passed to start.sh
+#
+# The container has a network of its own on the default bridge of Docker. A
+# host interface can be one that DAOS refuses: on some GitHub runners eth0 is a
+# Hyper-V adapter without the physical device DAOS looks for behind it.
 
 set -euo pipefail
 
@@ -92,10 +94,9 @@ exclude=${exclude# }
 
 mkdir -p "$work/logs" "$work/bdev"
 docker rm -f "$name" >/dev/null 2>&1 || true
-docker run -d --name "$name" --init --privileged --network host \
+docker run -d --name "$name" --init --privileged \
     --ulimit memlock=-1:-1 \
     -e DAOS_BDEV_EXCLUDE="$exclude" \
-    -e DAOS_PORT -e DAOS_FABRIC_PORT -e DAOS_TELEMETRY_PORT -e DAOS_IFACE \
     -e DAOS_POOL -e DAOS_CONT \
     -v "$repo:/src:ro" \
     -v "$work/logs:/var/log/daos" \
