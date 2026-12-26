@@ -24,7 +24,8 @@ ENV DAOS_VERSION=${DAOS_VERSION}
 # signing key from 2.6.3 on, under another file name since 2.6.4, and the
 # older "DAOS Production Key" before. The repo file is written here rather
 # than taken from packages.daos.io, so only this baseurl and this checked key
-# are used, with gpgcheck=1.
+# are used, with gpgcheck=1. libaio is named because the SPDK package of 2.8.0
+# needs it and does not ask for it; the engine does not start without it.
 RUN base="https://packages.daos.io/v${DAOS_VERSION}" \
  && file=DAOS_2025_1_GPG_KEY fpr=547AA4241A162E3B5EFDD1896965BFDECA69A315 \
  && case "$DAOS_VERSION" in \
@@ -52,7 +53,7 @@ RUN base="https://packages.daos.io/v${DAOS_VERSION}" \
         "gpgkey=file://$key" \
         >/etc/yum.repos.d/daos.repo \
  && dnf -y install epel-release \
- && dnf -y install daos-server daos-admin daos-client daos-devel \
+ && dnf -y install daos-server daos-admin daos-client daos-devel libaio \
         gcc procps-ng iproute hostname util-linux pciutils \
  && dnf clean all \
  && rpm -q daos-server daos-client
