@@ -245,6 +245,14 @@ The file bdev and the logs go to `target/daos-ct` (`DAOS_CT_WORK`). The
 container mounts its own hugetlbfs and has its own IPC namespace, so it
 leaves no hugepage files or SysV shared memory on the host.
 
+## The end of a process
+
+`exit_while_threads_read` (`real_daos`) starts 20 processes that each call
+`exit` while six of their threads read, and wants exit status 0 from all.
+`network_plugins_stay_loaded` (`dlopen_mock`) checks the reason without DAOS: a
+library named like a network plugin of mercury stays loaded when the one who
+opened it closes it.
+
 ## Mount consistency
 
 `mount_consistency_on_a_relaxed_container` (`real_daos`) mounts the test

@@ -798,7 +798,15 @@ pub fn build_mocks(root: &Path) -> bool {
             .arg(&dir)
             .arg("-l:libdaos_mock.so.2")
             .arg("-Wl,-rpath,$ORIGIN");
-        for mut c in [daos, dfs] {
+        let plugin = |name: &str| {
+            let mut c = Command::new(&cc);
+            c.args(["-shared", "-fPIC", "-O1", "-Wall", "-Werror", "-o"])
+                .arg(dir.join(name))
+                .arg(src.join("plugin_mock.c"));
+            c
+        };
+        let (na, other) = (plugin("libna_plugin_mock.so"), plugin("libother_mock.so"));
+        for mut c in [daos, dfs, na, other] {
             match c.status() {
                 Ok(s) if s.success() => {}
                 Ok(s) => panic!("building the C mock failed ({s}): {c:?}"),

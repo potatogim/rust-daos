@@ -163,11 +163,12 @@ pub fn close_all(timeout: Duration) -> Result<CloseReport> {
 /// # At the end of the process
 ///
 /// When `main` returns or [`std::process::exit`] is called, destructors of
-/// the C libraries run while other threads go on. If mercury has loaded its
-/// network plugin from a separate file, its destructor closes that file with
-/// `dlclose`, which can remove code that another thread is running. A process
-/// that ended with a DAOS call in progress has crashed with SIGSEGV (seen with
-/// DAOS 2.6.4 and 2.8.1).
+/// the C libraries run while other threads go on. Where mercury loads its
+/// network plugins from files of their own, its destructor closes them with
+/// `dlclose`; up to version 0.2.0 this removed code that other threads were
+/// running, and the process crashed with SIGSEGV. The crate now tries to keep
+/// the plugins loaded. No process crashed in the tests since then, but another
+/// destructor may still free what a DAOS call in progress uses.
 ///
 /// Stop the threads that use DAOS, or wait for them, and call `shutdown`.
 /// When, after a successful [`init`](crate::init),
@@ -178,9 +179,9 @@ pub fn close_all(timeout: Duration) -> Result<CloseReport> {
 /// [`ObjectClass::name`](crate::ObjectClass::name), still go to libdaos.
 ///
 /// When a call does not end in time, for example because a server does not
-/// answer, the cleanup stays incomplete and the process can still crash at its
-/// end. `libc::_exit` ends it without the destructors; it does not flush
-/// buffers either, such as the one of stdout.
+/// answer, the cleanup stays incomplete. `libc::_exit` ends a process without
+/// the destructors; it does not flush buffers either, such as the one of
+/// stdout.
 pub fn shutdown(timeout: Duration) -> CloseReport {
     match loaded() {
         Ok((registry, stamp)) => close_all_on(registry, stamp, timeout, true),

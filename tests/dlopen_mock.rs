@@ -62,6 +62,38 @@ fn missing_symbol() {
     }
 }
 
+/// A library with the name of a mercury network plugin stays loaded when the
+/// one who opened it closes it, as libna does when a process exits. Another
+/// library goes.
+#[cfg(target_os = "linux")]
+fn network_plugins_stay_loaded() {
+    use libloading::os::unix::{Library, RTLD_LAZY};
+    let full = mock_lib(MockVariant::Full);
+    let path = |name: &str| full.with_file_name(name);
+    // SAFETY: RTLD_NOLOAD loads nothing, and the library has no constructor.
+    let loaded = |name: &str| unsafe {
+        Library::open(Some(path(name)), RTLD_LAZY | libc::RTLD_NOLOAD).is_ok()
+    };
+    // SAFETY: a library without constructors.
+    let open = |name: &str| unsafe { Library::new(path(name)) }.unwrap();
+    let plugin = open("libna_plugin_mock.so");
+    let other = open("libother_mock.so");
+    // SAFETY: the prototype of plugin_mock.c.
+    let answer = unsafe {
+        *plugin
+            .get::<unsafe extern "C" fn() -> i32>(b"plugin_answer")
+            .unwrap()
+    };
+    std::env::set_var(daos::LIBDFS_ENV, &full);
+    daos::library_info().unwrap();
+    plugin.close().unwrap();
+    other.close().unwrap();
+    assert!(!loaded("libother_mock.so"));
+    assert!(loaded("libna_plugin_mock.so"));
+    // SAFETY: the code is still there.
+    assert_eq!(unsafe { answer() }, 42);
+}
+
 fn library_info_through_dependency() {
     std::env::set_var(daos::LIBDFS_ENV, mock_lib(MockVariant::Full));
     let info = daos::library_info().unwrap();
@@ -4678,6 +4710,11 @@ fn main() {
             queues::fork_child_refuses_queues,
         ),
     ]);
+    #[cfg(target_os = "linux")]
+    cases.push(case(
+        "network_plugins_stay_loaded",
+        network_plugins_stay_loaded,
+    ));
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")

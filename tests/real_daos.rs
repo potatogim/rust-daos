@@ -806,6 +806,22 @@ fn last_close_no_reinit() {
     finish(dfs, &base);
 }
 
+/// A process that exits while its threads read ends with its exit status:
+/// the network plugin whose code they run stays loaded. Without that, about
+/// half of such processes crashed.
+fn exit_while_threads_read() {
+    let (_e, dfs, base) = setup();
+    let p = format!("{base}/data");
+    dfs.write(&p, &pattern(32 << 20, 3)).unwrap();
+    for i in 0..20 {
+        assert!(
+            run_helper("exit_while_reading", &[("RUST_DAOS_HELPER_PATH", &p)]),
+            "run {i}"
+        );
+    }
+    finish(dfs, &base);
+}
+
 /// Another process (or mount) removes and recreates a directory that this
 /// mount has a cached handle for. Creates, listings and lookups through this
 /// mount must then reach the new directory, as seen from a third process.
@@ -1711,6 +1727,33 @@ fn helper_remove_recreate() {
     dfs.remove_all(&p).unwrap();
     dfs.create_dir(&p).unwrap();
     dfs.close(T).unwrap();
+}
+
+/// Six threads read without a pause until the process ends.
+fn helper_exit_while_reading() {
+    let e = env();
+    unsafe { daos::init(&InitOptions::default()) }.unwrap();
+    let dfs = connect(&e, false);
+    let p = std::env::var("RUST_DAOS_HELPER_PATH").unwrap();
+    let (tx, rx) = mpsc::channel();
+    for t in 0..6u64 {
+        let (file, tx) = (dfs.open(&p).unwrap(), tx.clone());
+        thread::spawn(move || {
+            let mut buf = vec![0u8; 4 << 20];
+            file.read_at(&mut buf, 0).unwrap();
+            tx.send(()).unwrap();
+            let mut i = t;
+            loop {
+                let _ = file.read_at(&mut buf, (i % 8) << 22);
+                i += 1;
+            }
+        });
+    }
+    for _ in 0..6 {
+        rx.recv().unwrap();
+    }
+    thread::sleep(Duration::from_millis(100));
+    std::process::exit(0);
 }
 
 fn helper_create() {
@@ -2937,6 +2980,7 @@ fn main() {
             generations_and_probe_on_live_handles,
         ),
         case("close_all_then_reconnect", close_all_then_reconnect),
+        case("exit_while_threads_read", exit_while_threads_read),
         case(
             "shutdown_is_terminal_on_real_daos",
             shutdown_is_terminal_on_real_daos,
@@ -2975,6 +3019,7 @@ fn main() {
         case("helper_remove_recreate", helper_remove_recreate),
         case("helper_exists", helper_exists),
         case("helper_create", helper_create),
+        case("helper_exit_while_reading", helper_exit_while_reading),
         case("eq_cases_are_built", eq_cases_are_built),
         case("cleanup_root", cleanup_root),
     ];

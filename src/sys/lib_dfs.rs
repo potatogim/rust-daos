@@ -4,9 +4,10 @@
 
 //! dlopen of libdfs and its symbol table.
 
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void, CStr, OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 
-use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
+use libloading::os::unix::{Library, RTLD_LAZY, RTLD_LOCAL, RTLD_NOW};
 
 use super::api::{Group, RawFns};
 use crate::error::{Error, Result};
@@ -53,6 +54,58 @@ fn open_lib(name: &str) -> std::result::Result<&'static Library, String> {
     let lib: &'static Library = Box::leak(Box::new(lib));
     OPENED.lock().unwrap_or_else(|e| e.into_inner()).push(lib);
     Ok(lib)
+}
+
+/// The file name of a network plugin of mercury starts with this.
+const NA_PLUGIN: &[u8] = b"libna_plugin_";
+
+/// Add the path of a loaded library to the list at `data` when it is a
+/// network plugin of mercury.
+///
+/// # Safety
+///
+/// `info` is what `dl_iterate_phdr` passes, and `data` points to a
+/// `Vec<OsString>` that nothing else uses meanwhile.
+unsafe extern "C" fn note_plugin(
+    info: *mut libc::dl_phdr_info,
+    _size: libc::size_t,
+    data: *mut c_void,
+) -> c_int {
+    // SAFETY: see above; the name is NULL or a string that lives as long as
+    // the library.
+    let (name, found) = unsafe { ((*info).dlpi_name, &mut *data.cast::<Vec<OsString>>()) };
+    if !name.is_null() {
+        // SAFETY: not NULL, see above.
+        let path = unsafe { CStr::from_ptr(name) }.to_bytes();
+        let file = path.rsplit(|b| *b == b'/').next();
+        if file.is_some_and(|f| f.starts_with(NA_PLUGIN)) {
+            found.push(OsStr::from_bytes(path).to_os_string());
+        }
+    }
+    0
+}
+
+/// Keep the network plugins of mercury loaded until the process has ended.
+///
+/// Where they are files of their own, `libna` opens them in a constructor and
+/// closes them with `dlclose` in its destructor, when the process exits. Another thread can still be inside a
+/// DAOS call then, and it crashes when the code of the plugin goes. One more
+/// reference, never given back, keeps the code in place; destructors run as
+/// before. A plugin that cannot be opened once more is left as it is.
+fn keep_plugins() {
+    let mut found: Vec<OsString> = Vec::new();
+    // SAFETY: the callback gets the list it expects, and the call returns
+    // before the list is used again.
+    unsafe { libc::dl_iterate_phdr(Some(note_plugin), (&mut found as *mut Vec<OsString>).cast()) };
+    for path in found {
+        // SAFETY: the library is loaded; RTLD_NOLOAD never loads one, so no
+        // constructor runs.
+        let lib = unsafe { Library::open(Some(&path), RTLD_LAZY | libc::RTLD_NOLOAD) };
+        if let Ok(lib) = lib {
+            let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+            opened.push(Box::leak(Box::new(lib)));
+        }
+    }
 }
 
 impl LibDfs {
@@ -109,6 +162,8 @@ impl LibDfs {
                 return Err(e);
             }
         }
+        // Once: only a library that is complete is loaded no second time.
+        keep_plugins();
         Ok(lib)
     }
 
