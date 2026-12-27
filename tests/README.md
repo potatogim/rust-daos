@@ -212,10 +212,10 @@ the hash covering `ci/daos/Dockerfile`, the only input of the image
 not pin the DAOS and EPEL packages or the Rust toolchain, which are the
 current ones when the image is built; `test.sh` updates the stable toolchain
 before building. Only `.github/workflows/daos-image.yml` pushes the image,
-from `main`. Other runs pull that exact tag when it exists and build the
-image themselves otherwise; a release always builds it from scratch. The job
-runs a privileged container and changes host hugepage settings, so it is meant for GitHub-hosted runners only, never a self-hosted
-one.
+from `main`. Other runs, a release too, pull that exact tag when it exists
+and build the image themselves otherwise. The job runs a privileged container
+and changes host hugepage settings, so it is meant for GitHub-hosted runners
+only, never a self-hosted one.
 
 ### The same container locally
 

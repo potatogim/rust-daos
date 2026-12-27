@@ -1,9 +1,9 @@
 name: DAOS test image
 
 # Builds the image of the real-daos CI job (ci/daos) and pushes it to
-# ghcr.io. Only main pushes; branches and pull requests build their own copy
-# in ci.yml, and releases rebuild from scratch. The tag hashes only the
-# Dockerfile (ci/daos/image-tag.sh).
+# ghcr.io. Only main pushes; every other run, a release too, pulls the image
+# or builds its own copy (real-daos.yml). The tag hashes only the Dockerfile
+# (ci/daos/image-tag.sh).
 
 on:
   push:
