@@ -8,10 +8,12 @@
 #   DAOS_CT_WORK        host directory for the file bdev and the logs
 #                       ($RUNNER_TEMP/daos-ct on CI, else target/daos-ct)
 #   DAOS_CT_HOST_PREP   1: raise the host's 2 MiB hugepages and set
-#                       transparent hugepages to never when needed (CI sets
-#                       it). The values it replaces go to $work/host-state
-#                       and down.sh puts them back. Otherwise the script
-#                       only checks and stops with a message.
+#                       transparent hugepages to never when needed, and
+#                       let a crashed process leave a core file in the
+#                       container for test.sh (CI sets it). The values it
+#                       replaces go to $work/host-state and down.sh puts
+#                       them back. Otherwise the script only checks the
+#                       pages and stops with a message.
 #   DAOS_POOL, DAOS_CONT: passed to start.sh
 #
 # The container has a network of its own on the default bridge of Docker. A
@@ -92,16 +94,25 @@ done
 exclude=${exclude# }
 [ -z "$exclude" ] || log "excluding NVMe controllers: $exclude"
 
+# The kernel takes the pattern from the host and the directory from the
+# container of the process. test.sh reads the files and their names.
+cores=/var/cores
+if [ "${DAOS_CT_HOST_PREP:-0}" = 1 ]; then
+    save_host_state core_pattern "$(cat /proc/sys/kernel/core_pattern)"
+    echo "$cores/core.%p.%E" | as_root tee /proc/sys/kernel/core_pattern >/dev/null
+fi
+
 mkdir -p "$work/logs" "$work/bdev"
 docker rm -f "$name" >/dev/null 2>&1 || true
 docker run -d --name "$name" --init --privileged \
-    --ulimit memlock=-1:-1 \
+    --ulimit memlock=-1:-1 --ulimit core=-1:-1 \
     -e DAOS_BDEV_EXCLUDE="$exclude" \
     -e DAOS_POOL -e DAOS_CONT \
     -v "$repo:/src:ro" \
     -v "$work/logs:/var/log/daos" \
     -v "$work/bdev:/var/lib/daos-bdev" \
     "$image" sleep infinity >/dev/null
+docker exec "$name" mkdir -p "$cores"
 log "container $name started from $image"
 
 docker exec "$name" /src/ci/daos/start.sh

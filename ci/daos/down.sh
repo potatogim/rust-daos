@@ -40,6 +40,7 @@ if [ -f "$state" ]; then
         case $key in
         nr_hugepages) file=/proc/sys/vm/nr_hugepages ;;
         thp) file=/sys/kernel/mm/transparent_hugepage/enabled ;;
+        core_pattern) file=/proc/sys/kernel/core_pattern ;;
         *)
             log "unknown entry in $state: $key=$value"
             failed=1

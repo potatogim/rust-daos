@@ -64,9 +64,33 @@ build() {
     cargo test --no-run --lib --features eq --test real_daos --test real_daos_obj
 }
 fork() { cargo test --lib fork::tests::; }
+# The stacks of every process that crashed, from the core files that up.sh
+# asked for. A core file is named core.<pid>.<program, with ! for />.
+stacks() {
+    local core exe
+    for core in /var/cores/core.*; do
+        [ -e "$core" ] || continue
+        command -v gdb >/dev/null || dnf -y -q install gdb >/dev/null
+        exe=${core##*/core.}
+        exe=${exe#*.}
+        exe=${exe//!//}
+        echo "== $core of $exe"
+        gdb -batch -nx -ex 'info registers' -ex 'x/8i $pc' -ex 'info threads' \
+            -ex 'thread apply all backtrace' -ex 'info sharedlibrary' \
+            "$exe" "$core" 2>&1 || true
+        rm -f "$core"
+    done
+}
+# run_suite <suite>
+run_suite() {
+    if ! cargo test --features eq --test "$1"; then
+        stacks
+        return 1
+    fi
+}
 suite() {
     if [ "$1" != real_daos_obj ]; then
-        cargo test --features eq --test "$1"
+        run_suite "$1"
         return
     fi
     # The symbols this library exports, against the recorded list, which is
@@ -78,7 +102,7 @@ suite() {
     if ! command -v diff >/dev/null; then
         dnf -y install diffutils
     fi
-    RUST_DAOS_SYMBOLS_OUT=$seen cargo test --features eq --test "$1"
+    RUST_DAOS_SYMBOLS_OUT=$seen run_suite "$1"
     diff -u "$recorded" "$seen"
     echo "symbols of DAOS $DAOS_VERSION match $recorded"
 }

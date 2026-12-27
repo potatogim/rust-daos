@@ -182,8 +182,8 @@ Linux 9 container on the runner for each release:
   shows 2 cores), `DAOS_MD_CAP=256` (the default 1 GiB pool service blob does
   not fit the file bdev), 1536 hugepages (DAOS 2.8 fails to allocate its DMA
   buffers with 1024), a network of the container's own (on some runners DAOS
-  refuses the interface of the host) and `bdev_exclude` for the host's NVMe controllers (the
-  runner's root disk is NVMe).
+  refuses the interface of the host) and `bdev_exclude` for the host's NVMe
+  controllers (the runner's root disk is NVMe).
 - `ci/daos/test.sh build|fork|real_daos|real_daos_obj`: builds and runs the
   suites with feature `eq` in the container with `RUST_DAOS_REQUIRE_REAL=1`,
   `RUST_DAOS_REQUIRE_EQ=1`, `RUST_DAOS_REQUIRE_OVERLAP=1`,
@@ -194,7 +194,10 @@ Linux 9 container on the runner for each release:
   fork detection unit tests (`cargo test --lib fork::tests::`) with
   `RUST_DAOS_REQUIRE_WIPE=1`. The output of every case is printed
   (`RUST_DAOS_SHOW_OUTPUT=1`), and after `real_daos_obj` the symbols the
-  library exports are compared with `abi/symbols-installed.txt`.
+  library exports are compared with `abi/symbols-installed.txt`. When a suite
+  fails, the stacks of every process that crashed are printed from its core
+  file, which `up.sh` makes the kernel write to `/var/cores` of the container
+  (CI only: `DAOS_CT_HOST_PREP=1` changes `kernel.core_pattern` of the host).
 - `ci/daos/down.sh`: stops DAOS, removes the container and puts back the host
   settings `up.sh` changed (see below). On failure the job uploads the server,
   engine, agent and client logs as `daos-logs-<version>`.
@@ -227,8 +230,9 @@ mounted or claimed devices), and prefer a VM or a spare machine.
 
 ```sh
 docker build --build-arg DAOS_VERSION=2.8.1 -t rust-daos-ci:2.8.1 ci/daos
-# DAOS_CT_HOST_PREP=1 lets up.sh raise vm.nr_hugepages and set
-# transparent hugepages to never; without it the script only checks.
+# DAOS_CT_HOST_PREP=1 lets up.sh raise vm.nr_hugepages, set transparent
+# hugepages to never and change kernel.core_pattern; without it the script
+# only checks.
 DAOS_CT_HOST_PREP=1 ci/daos/up.sh rust-daos-ci:2.8.1
 docker exec rust-daos-ci /src/ci/daos/test.sh        # build and both suites
 ci/daos/down.sh
@@ -238,10 +242,10 @@ Run `ci/daos/down.sh` also when `up.sh` failed: it removes a half-started
 container, the file bdev and the changed host settings.
 
 With `DAOS_CT_HOST_PREP=1`, `up.sh` writes each host setting it changes
-(`vm.nr_hugepages`, transparent hugepages) with its previous value to
-`target/daos-ct/host-state`, and `down.sh` writes those values back and
-says so in its output. A second `up.sh` before `down.sh` keeps the first
-saved values.
+(`vm.nr_hugepages`, transparent hugepages, `kernel.core_pattern`) with its
+previous value to `target/daos-ct/host-state`, and `down.sh` writes those
+values back and says so in its output. A second `up.sh` before `down.sh`
+keeps the first saved values.
 
 The file bdev and the logs go to `target/daos-ct` (`DAOS_CT_WORK`). The
 container mounts its own hugetlbfs and has its own IPC namespace, so it
