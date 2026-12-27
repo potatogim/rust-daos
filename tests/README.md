@@ -172,8 +172,9 @@ Linux 9 container on the runner for each release:
   and transparent hugepages `never` (DAOS 2.8 refuses to start otherwise) and
   stops with a message when either is missing, unless `DAOS_CT_HOST_PREP=1`
   lets it change them (CI sets it); then it starts the container
-  (`--privileged`, on the default bridge network of Docker) and runs
-  `ci/daos/start.sh` in it.
+  (`--privileged`, on the default bridge network of Docker, with 2,000 ports for
+  outgoing connections instead of the usual 28,000, see "The end of a process")
+  and runs `ci/daos/start.sh` in it.
   `start.sh` writes the configuration (one engine, 2 targets, provider
   `ofi+tcp`, MD-on-SSD with a 4 GiB RAM tier and a 6 GiB file bdev, insecure
   transport, VMD off), formats, waits for the rank to join, starts the agent
@@ -198,10 +199,6 @@ Linux 9 container on the runner for each release:
   fails, the stacks of every process that crashed are printed from its core
   file, which `up.sh` makes the kernel write to `/var/cores` of the container
   (CI only: `DAOS_CT_HOST_PREP=1` changes `kernel.core_pattern` of the host).
-- `ci/daos/test.sh repeat <case> <n>`: runs one case of `real_daos` `<n>`
-  times. The CI repeats `eq_file_io`, reads and writes on one and on four
-  event queues, 15 times: it crashed once in the CI, and a single run says
-  little about that.
 - `ci/daos/down.sh`: stops DAOS, removes the container and puts back the host
   settings `up.sh` changed (see below). On failure the job uploads the server,
   engine, agent and client logs, and the core files with their programs, as
@@ -258,11 +255,21 @@ leaves no hugepage files or SysV shared memory on the host.
 
 ## The end of a process
 
+The servers try to deliver the replies to a process that has ended for up to
+two minutes, and a new process that gets its port takes them for its own. The
+cases of `dlopen_mock` whose names begin with `exit_` or `later_functions_`
+check that `exit` and a return from `main` wait for calls and queue operations
+in progress, for five seconds at most, that other threads begin no call
+meanwhile, that a function registered before `init` can still use DAOS and close
+handles and queues, and that a fork child does not wait.
+
 `exit_while_threads_read` (`real_daos`) starts 20 processes that each call
-`exit` while six of their threads read, and wants exit status 0 from all.
-`network_plugins_stay_loaded` (`dlopen_mock`) checks the reason without DAOS: a
-library named like a network plugin of mercury stays loaded when the one who
-opened it closes it.
+`exit` while six of their threads read, and wants exit status 0 from all. A
+reply they leave behind would make a later case fail; the few ports of the
+CI container make that likely. Such processes also crashed themselves when
+mercury closed its network plugin at the end. `network_plugins_stay_loaded`
+(`dlopen_mock`) checks without DAOS that a library with the name of such a plugin
+stays loaded when the one who opened it closes it.
 
 ## Mount consistency
 

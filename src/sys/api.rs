@@ -299,6 +299,8 @@ macro_rules! raw_api {
                         stringify!($name),
                         " used without checking its group"
                     ));
+                    const PASSES: bool = crate::ending::passes(stringify!($name));
+                    let _call = crate::ending::Call::begin(PASSES);
                     // SAFETY: the caller upholds the requirements of the C
                     // prototype; f has that prototype.
                     unsafe { f($( $arg ),*) }
@@ -308,6 +310,8 @@ macro_rules! raw_api {
                 #[allow(clippy::too_many_arguments)]
                 unsafe fn $oname(&self, $( $oarg: $oty ),*) -> Option<$oret> {
                     let f = self.fns.$oname?;
+                    const PASSES: bool = crate::ending::passes(stringify!($oname));
+                    let _call = crate::ending::Call::begin(PASSES);
                     // SAFETY: the caller upholds the requirements of the C
                     // prototype; f has that prototype.
                     Some(unsafe { f($( $oarg ),*) })

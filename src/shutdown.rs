@@ -162,26 +162,36 @@ pub fn close_all(timeout: Duration) -> Result<CloseReport> {
 ///
 /// # At the end of the process
 ///
-/// When `main` returns or [`std::process::exit`] is called, destructors of
-/// the C libraries run while other threads go on. Where mercury loads its
-/// network plugins from files of their own, its destructor closes them with
-/// `dlclose`; up to version 0.2.0 this removed code that other threads were
-/// running, and the process crashed with SIGSEGV. The crate now tries to keep
-/// the plugins loaded. No process crashed in the tests since then, but another
-/// destructor may still free what a DAOS call in progress uses.
+/// A process that ends inside a DAOS call leaves the reply of the servers
+/// behind. The servers try to deliver it for up to two minutes, and a new
+/// process of the same node that gets the same port takes it for a reply to
+/// itself: it can find existing keys missing, get errors such as
+/// `DER_CANCELED`, or crash.
 ///
-/// Stop the threads that use DAOS, or wait for them, and call `shutdown`.
-/// When, after a successful [`init`](crate::init),
-/// [`CloseReport::timed_out`] is false, [`CloseReport::remaining`] equals
-/// `Remaining::default()` and [`CloseReport::first_error`] is `None`, no call
-/// that uses a pool, container or mount handle of the crate runs any more, and
-/// none is made later. Calls that need no handle, such as
-/// [`ObjectClass::name`](crate::ObjectClass::name), still go to libdaos.
+/// When `main` returns or [`std::process::exit`] is called after a successful
+/// [`init`](crate::init), the crate therefore lets no other thread begin a DAOS
+/// call: the thread stops where it is. The crate waits for the calls and the
+/// operations of event queues in progress, at most five seconds, and then the
+/// process ends. A function registered with `atexit` before `init` runs after
+/// that wait and can still use DAOS. When such a function closes a pool,
+/// container, mount or event queue or calls [`close_all`] or `shutdown`, or when
+/// the process still runs ten seconds later, the stopped threads go on. Nothing
+/// waits in a process that is killed, aborts or calls `_exit`.
+///
+/// To wait longer, or to learn whether everything ended, stop the threads that
+/// use DAOS, or wait for them, and call `shutdown`. When, after a successful
+/// [`init`](crate::init), [`CloseReport::timed_out`] is false,
+/// [`CloseReport::remaining`] equals `Remaining::default()` and
+/// [`CloseReport::first_error`] is `None`, no call that uses a pool, container or
+/// mount handle of the crate runs any more, and none is made later. Calls that
+/// need no handle, such as [`ObjectClass::name`](crate::ObjectClass::name),
+/// still go to libdaos.
 ///
 /// When a call does not end in time, for example because a server does not
-/// answer, the cleanup stays incomplete. `libc::_exit` ends a process without
-/// the destructors; it does not flush buffers either, such as the one of
-/// stdout.
+/// answer, the cleanup stays incomplete and the process ends beside the call.
+/// Destructors of the C libraries then run while it goes on. The crate tries
+/// to keep the network plugins of mercury loaded, whose code such a call can be
+/// running; another destructor may still free what the call uses.
 pub fn shutdown(timeout: Duration) -> CloseReport {
     match loaded() {
         Ok((registry, stamp)) => close_all_on(registry, stamp, timeout, true),
@@ -312,6 +322,7 @@ pub(crate) fn close_all_on(
     let deadline = Deadline::after(timeout);
     #[cfg(all(test, feature = "mock"))]
     crate::gate::testing::note(crate::gate::testing::Note::Made("close_all", deadline.id));
+    crate::ending::release();
     {
         let mut inner = registry.lock();
         inner.closing_all += 1;

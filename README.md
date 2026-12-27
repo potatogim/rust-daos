@@ -248,19 +248,27 @@ is false, `remaining` equals `Remaining::default()` and `first_error` is
 accepts new connects afterwards. A value in a `static` is never dropped, so
 close it yourself.
 
-Stop the threads that use DAOS, or wait for them, before the process ends.
-When `main` returns or `std::process::exit` is called, destructors of the C
-libraries run while other threads go on. Where mercury loads its network
-plugins from files of their own, its destructor closes them with `dlclose`; up
-to version 0.2.0 this removed code that other threads were running, and the
-process crashed with SIGSEGV. The crate now tries to keep the plugins loaded.
-No process crashed in the tests since then, but another destructor may still
-free what a DAOS call in progress uses. When `daos::shutdown` reports a
-complete cleanup after a successful `init`, no call that uses a pool,
-container or mount handle of the crate runs any more, and none can start
-later. When a call does not end in time, for example because a server does not
-answer, the cleanup stays incomplete. `libc::_exit` ends a process without the
-destructors; it does not flush buffers either, such as the one of stdout.
+Stop the threads that use DAOS, or wait for them, before the process ends. A
+process that ends inside a DAOS call leaves the reply of the servers behind.
+The servers try to deliver it for up to two minutes, and a new process of the
+same node that gets the same port takes it for a reply to itself. In tests with
+DAOS 2.6.4, 2.6.5 and 2.8.0 such processes found existing keys missing, got
+errors such as `DER_CANCELED`, or crashed.
+
+When `main` returns or `std::process::exit` is called, the crate therefore
+lets no other thread begin a DAOS call, and waits for the calls and queue
+operations in progress, at most five seconds. This cannot help a process that is
+killed, that aborts or that calls `_exit`: start no DAOS process on its node
+for two minutes afterwards if you can. Version 0.2.0 and older do not wait.
+
+`daos::shutdown` waits as long as you allow. When it reports a complete
+cleanup after a successful `init`, no call that uses a pool, container or
+mount handle of the crate runs any more, and none can start later. When a call
+does not end in time, for example because a server does not answer, the
+cleanup stays incomplete, and the process ends beside that call. The
+destructors of the C libraries then run while it goes on. The crate tries to
+keep the network plugins of mercury loaded, whose code such a call can be
+running, but another destructor may still free what the call uses.
 
 The servers can forget a handle, for example after `dmg pool evict` or a long
 network partition. libdaos calls then fail with `DER_NO_HDL` and DFS calls

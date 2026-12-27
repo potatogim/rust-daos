@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use super::block::BlockRef;
@@ -159,6 +159,15 @@ pub(crate) struct EqInner {
 impl EqInner {
     pub(crate) fn lock(&self) -> MutexGuard<'_, QueueState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The state, when no one has it locked now.
+    pub(crate) fn try_lock(&self) -> Option<MutexGuard<'_, QueueState>> {
+        match self.state.try_lock() {
+            Ok(s) => Some(s),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 
     pub(crate) fn gauges(&self) -> &Gauges {
@@ -788,6 +797,8 @@ impl Eq {
         self.stamp.check_cold()?;
         let q = &**self.inner;
         let deadline = Deadline::after(timeout);
+        // The helper thread destroys the queue.
+        crate::ending::release();
         let mut s = q.lock();
         // Drain.
         if let Life::Open | Life::Draining(_) = s.life {

@@ -194,11 +194,8 @@ impl Helper {
         }
         let queue = Arc::clone(&self.queue);
         let stats = Arc::clone(&self.stats);
-        let r = std::thread::Builder::new()
-            .name("daos-helper".into())
-            .spawn(move || run(queue, stats));
         // The thread is never joined: it ends when the helper is dropped.
-        *started = r.is_ok();
+        *started = crate::ending::spawn_named("daos-helper".into(), move || run(queue, stats));
         *started
     }
 

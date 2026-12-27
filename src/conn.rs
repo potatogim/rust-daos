@@ -2399,6 +2399,16 @@ impl Deferred {
         self.queues.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The queue lists, when no one has them locked now.
+    #[cfg(feature = "eq")]
+    pub(crate) fn try_queues(&self) -> Option<MutexGuard<'_, QueueLists>> {
+        match self.queues.try_lock() {
+            Ok(q) => Some(q),
+            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
     fn work(&self) -> MutexGuard<'_, Vec<Work>> {
         self.work.lock().unwrap_or_else(|e| e.into_inner())
     }

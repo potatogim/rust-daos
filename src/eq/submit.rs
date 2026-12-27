@@ -273,6 +273,11 @@ pub(crate) fn submit<K: Launch>(
     }
     #[cfg(all(test, feature = "mock"))]
     q.backend.registry().hook("SubmitPointer", &id);
+    // One call for the end of the process, from before the reservation until
+    // the submit bit is set: an operation in the table of its queue is then
+    // either a call in progress or in flight, and a thread that is held
+    // here has nothing of the queue or the target.
+    let _call = crate::ending::Call::begin(false);
     // 6. Check queue admission again and reserve a place while holding the
     // queue lock.
     {

@@ -83,6 +83,7 @@ static int             nops;
 static char            trace[TRACE_MAX];
 static size_t          trace_len;
 static int             init_count;
+static int             inside; /* threads in mock_enter */
 static unsigned        generation;
 static int             context_alive;
 static __thread unsigned thread_generation;
@@ -113,6 +114,7 @@ mock_enter(const char *name, int *rc)
 	pthread_mutex_lock(&lock);
 	struct op_state *s = op_get(name);
 	s->calls++;
+	inside++;
 	size_t n = strlen(name);
 	if (trace_len + n + 2 < TRACE_MAX) {
 		memcpy(trace + trace_len, name, n);
@@ -145,7 +147,38 @@ mock_enter(const char *name, int *rc)
 			s->held = 0;
 		pthread_mutex_unlock(&lock);
 	}
+	pthread_mutex_lock(&lock);
+	inside--;
+	pthread_mutex_unlock(&lock);
 	return injected;
+}
+
+/*
+ * What the end of the process finds: when RUST_DAOS_MOCK_END names a file, the
+ * destructor writes the number of threads inside a call and of events that are
+ * not finalised to it.
+ */
+#ifdef NO_EQ
+#define END_EVENTS 0L
+#else
+long mock_live_events(void);
+#define END_EVENTS mock_live_events()
+#endif
+
+__attribute__((destructor)) static void
+mock_end(void)
+{
+	const char *path = getenv("RUST_DAOS_MOCK_END");
+	FILE       *f    = path ? fopen(path, "w") : NULL;
+	int         n;
+
+	if (f == NULL)
+		return;
+	pthread_mutex_lock(&lock);
+	n = inside;
+	pthread_mutex_unlock(&lock);
+	fprintf(f, "%d %ld", n, END_EVENTS);
+	fclose(f);
 }
 
 void

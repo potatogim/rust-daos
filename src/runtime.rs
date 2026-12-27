@@ -338,6 +338,9 @@ pub(crate) fn runtime() -> Result<&'static Runtime> {
 /// Load libdfs and initialise DAOS for this process (`daos_init`, then
 /// `dfs_init`). Idempotent: later calls return the first report.
 ///
+/// The first success registers a function with `atexit` that waits up to five
+/// seconds for DAOS calls in progress, see [`shutdown`](crate::shutdown).
+///
 /// # Safety
 ///
 /// `daos_init` modifies the process environment (it applies server-provided
@@ -389,12 +392,14 @@ pub(crate) fn runtime() -> Result<&'static Runtime> {
 /// }
 /// ```
 pub unsafe fn init(options: &InitOptions) -> Result<&'static InitReport> {
-    init_with(options, |path| {
+    let report = init_with(options, |path| {
         let lib = loader::load(path)?;
         let info = loader::info_of(&lib);
         let backend: Arc<dyn Raw> = lib;
         Ok((backend, info))
-    })
+    })?;
+    crate::ending::install();
+    Ok(report)
 }
 
 /// `init` over a given loader (unit tests pass their own backend).

@@ -497,6 +497,9 @@ impl Gate {
     ) -> Result<Option<T>> {
         #[cfg(all(test, feature = "mock"))]
         testing::run("InnerGateEntered", 0, &deadline);
+        // A thread held at the end of the process can be in a call behind
+        // this gate.
+        crate::ending::release();
         self.raise_closers();
         let _closer = Closer(self);
         let mut backoff = Duration::from_micros(200);

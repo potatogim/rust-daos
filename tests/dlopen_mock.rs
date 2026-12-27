@@ -3333,6 +3333,538 @@ fn child_of_a_parent_that_only_loaded_the_library() {
     assert_eq!(code, 0);
 }
 
+/// The end of a process: calls and queue operations in progress are waited
+/// for, for a limited time, and other threads begin none. Each case starts a
+/// process of its own, which ends with `exit` while threads use DAOS, and reads
+/// what a destructor of the mock found then.
+mod ends {
+    use super::*;
+    use std::sync::OnceLock;
+
+    /// How a process ended.
+    struct End {
+        status: std::process::ExitStatus,
+        stderr: String,
+        took: Duration,
+        /// Threads inside a call, and events not finalised.
+        left: String,
+    }
+
+    /// Run the helper `name`. The mock writes no record when `record` is
+    /// false.
+    fn run(name: &str, env: &[(&str, &str)], record: bool) -> End {
+        let dir = std::env::temp_dir();
+        let file = dir.join(format!("rust-daos-end-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.env("RUST_DAOS_CASE", format!("helper_{name}"));
+        if record {
+            cmd.env("RUST_DAOS_MOCK_END", &file);
+        }
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let t0 = Instant::now();
+        let out = cmd.output().unwrap();
+        let took = t0.elapsed();
+        let left = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = std::fs::remove_file(&file);
+        End {
+            status: out.status,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            took,
+            left,
+        }
+    }
+
+    /// `end` with `status` in less than `limit`, without a word, and with
+    /// nothing left in progress.
+    fn assert_clean(end: &End, status: i32, limit: Duration) {
+        assert_eq!(end.status.code(), Some(status), "{}", end.stderr);
+        assert_eq!(end.stderr, "");
+        assert_eq!(end.left, "0 0");
+        assert!(end.took < limit, "took {:?}", end.took);
+    }
+
+    /// Four threads read one file for ever; returns when each has begun.
+    fn readers(ctl: &MockCtl, dfs: &Dfs) {
+        dfs.write("/f", &[7u8; 64]).unwrap();
+        let before = ctl.calls("dfs_read");
+        for _ in 0..4 {
+            let file = dfs.open("/f").unwrap();
+            thread::spawn(move || loop {
+                // A refused read would end the thread with a message.
+                let mut buf = [0u8; 64];
+                assert_eq!(file.read_at(&mut buf, 0).unwrap(), 64);
+            });
+        }
+        assert!(wait_for(|| ctl.calls("dfs_read") >= before + 4));
+    }
+
+    fn mock() -> (MockCtl, Dfs) {
+        init_mock(MockVariant::Full);
+        let ctl = MockCtl::open(MockVariant::Full);
+        (ctl, Dfs::connect("pool", "cont").unwrap())
+    }
+
+    pub(super) fn exit_waits_for_calls() {
+        for how in ["exit", "return"] {
+            let end = run("exit_in_calls", &[("RUST_DAOS_HELPER_HOW", how)], true);
+            assert_clean(&end, 0, Duration::from_secs(4));
+        }
+    }
+
+    /// Whether this process is the helper that returns from `main`, which the
+    /// runner of the cases does not do.
+    pub(super) fn returns_from_main() -> bool {
+        let is = |k: &str, v: &str| std::env::var(k).as_deref() == Ok(v);
+        is("RUST_DAOS_CASE", "helper_exit_in_calls") && is("RUST_DAOS_HELPER_HOW", "return")
+    }
+
+    pub(super) fn helper_exit_in_calls() {
+        let (ctl, dfs) = mock();
+        ctl.set_delay("dfs_read", 300);
+        readers(&ctl, &dfs);
+        // Not dropped: a drop would close the mount before the end.
+        std::mem::forget(dfs);
+        if std::env::var("RUST_DAOS_HELPER_HOW").unwrap() == "exit" {
+            // SAFETY: ends this process.
+            unsafe { libc::exit(0) }
+        }
+    }
+
+    /// A call that does not return holds the process for the limit only.
+    pub(super) fn exit_does_not_wait_for_ever() {
+        let end = run("exit_beside_a_stuck_call", &[], true);
+        assert_eq!(end.status.code(), Some(0), "{}", end.stderr);
+        assert_eq!(end.left, "4 0");
+        assert!(
+            end.took >= Duration::from_secs(5) && end.took < Duration::from_secs(7),
+            "took {:?}",
+            end.took
+        );
+    }
+
+    pub(super) fn helper_exit_beside_a_stuck_call() {
+        let (ctl, dfs) = mock();
+        ctl.set_hold("dfs_read", true);
+        readers(&ctl, &dfs);
+        std::process::exit(0);
+    }
+
+    static MOUNT: OnceLock<Dfs> = OnceLock::new();
+
+    /// Register `f` for the end of the process and make the mount: in the
+    /// order that `RUST_DAOS_HELPER_ORDER` names, so that `f` runs after the
+    /// wait of the crate (`before`) or before it.
+    fn register_and_mount(f: extern "C" fn()) -> (MockCtl, Dfs) {
+        // SAFETY: a function without arguments.
+        let register = || assert_eq!(unsafe { libc::atexit(f) }, 0);
+        if std::env::var("RUST_DAOS_HELPER_ORDER").unwrap() == "before" {
+            register();
+            mock()
+        } else {
+            let made = mock();
+            register();
+            made
+        }
+    }
+
+    /// Call `exit` on the thread that `RUST_DAOS_HELPER_BY` names: this one
+    /// (`main`), or a new one that never used DAOS (`fresh`).
+    fn exit_by() -> ! {
+        if std::env::var("RUST_DAOS_HELPER_BY").unwrap() == "main" {
+            std::process::exit(0);
+        }
+        thread::spawn(|| std::process::exit(0));
+        loop {
+            thread::park();
+        }
+    }
+
+    /// The orders of [`register_and_mount`] with the threads of [`exit_by`].
+    const ENDS: [(&str, &str); 4] = [
+        ("before", "main"),
+        ("before", "fresh"),
+        ("after", "main"),
+        ("after", "fresh"),
+    ];
+
+    /// A function registered before `init` runs after the wait. It can use
+    /// DAOS, and close everything although the threads were held in calls. So
+    /// can one that was registered later and runs before.
+    pub(super) fn later_functions_can_use_and_close() {
+        for (order, by) in ENDS {
+            let env = [
+                ("RUST_DAOS_HELPER_ORDER", order),
+                ("RUST_DAOS_HELPER_BY", by),
+            ];
+            println!("registered {order} init, exit by the {by} thread");
+            let end = run("close_after_the_wait", &env, true);
+            // Threads whose reads are refused then end with a message.
+            assert_eq!(end.status.code(), Some(0), "{}", end.stderr);
+            assert_eq!(end.left, "0 0");
+            assert!(end.took < Duration::from_secs(4), "took {:?}", end.took);
+        }
+    }
+
+    pub(super) fn helper_close_after_the_wait() {
+        extern "C" fn last() {
+            let dfs = MOUNT.get().unwrap();
+            let ok =
+                dfs.write("/last", b"1").is_ok() && dfs.read("/last").is_ok_and(|v| v == b"1") && {
+                    let r = daos::shutdown(T);
+                    !r.timed_out && r.remaining == daos::Remaining::default()
+                };
+            if !ok {
+                // SAFETY: ends this process.
+                unsafe { libc::_exit(3) }
+            }
+        }
+        let (ctl, dfs) = register_and_mount(last);
+        ctl.set_delay("dfs_read", 100);
+        let dfs = MOUNT.get_or_init(|| dfs);
+        readers(&ctl, dfs);
+        exit_by()
+    }
+
+    /// A fork child does not wait for the calls its parent had in progress.
+    pub(super) fn exit_of_a_fork_child_is_immediate() {
+        // The record needs a lock that the child may have inherited locked.
+        let end = run("exit_in_a_fork_child", &[], false);
+        assert_eq!(end.status.code(), Some(0), "{}", end.stderr);
+    }
+
+    pub(super) fn helper_exit_in_a_fork_child() {
+        let (ctl, dfs) = mock();
+        ctl.set_hold("dfs_read", true);
+        readers(&ctl, &dfs);
+        let t0 = Instant::now();
+        // SAFETY: exit runs the registered functions, which is what the case
+        // is about.
+        let code = fork_and_wait(|| unsafe { libc::exit(7) });
+        let took = t0.elapsed();
+        ctl.set_hold("dfs_read", false);
+        assert_eq!(code, 7);
+        assert!(took < Duration::from_secs(3), "took {took:?}");
+    }
+
+    #[cfg(feature = "eq")]
+    use daos::eq::{Eq, EqOptions, Reaper};
+
+    /// Operations of a queue are waited for, whoever reaps them, also those
+    /// that a thread is submitting.
+    #[cfg(feature = "eq")]
+    pub(super) fn exit_waits_for_queues() {
+        for reaper in ["thread", "caller"] {
+            let env = [("RUST_DAOS_HELPER_REAPER", reaper)];
+            let end = run("exit_with_operations", &env, true);
+            assert_clean(&end, 0, Duration::from_secs(4));
+            // The end comes at another point of the submits each time.
+            for i in 0..20 {
+                println!("run {i}, {reaper} mode");
+                let end = run("exit_while_submitting", &env, true);
+                assert_clean(&end, 0, Duration::from_secs(4));
+            }
+        }
+        // A poll that does not return holds the process for the limit only.
+        let env = [
+            ("RUST_DAOS_HELPER_REAPER", "caller"),
+            ("RUST_DAOS_HELPER_STUCK", "1"),
+        ];
+        let end = run("exit_with_operations", &env, true);
+        assert_eq!(end.status.code(), Some(0), "{}", end.stderr);
+        assert_eq!(end.left, "1 8");
+        assert!(
+            end.took >= Duration::from_secs(5) && end.took < Duration::from_secs(7),
+            "took {:?}",
+            end.took
+        );
+    }
+
+    #[cfg(feature = "eq")]
+    fn reaper() -> Reaper {
+        match std::env::var("RUST_DAOS_HELPER_REAPER").unwrap().as_str() {
+            "thread" => Reaper::Thread,
+            _ => Reaper::Caller,
+        }
+    }
+
+    #[cfg(feature = "eq")]
+    pub(super) fn helper_exit_with_operations() {
+        let (ctl, dfs) = mock();
+        ctl.eq_mode(2);
+        ctl.eq_delay(300);
+        let q = Eq::new(&EqOptions::new().reaper(reaper())).unwrap();
+        let file = dfs.create("/q").unwrap();
+        let ops: Vec<_> = (0..8u64)
+            .map(|i| q.write_at(&file, vec![i as u8; 64], i * 64).unwrap())
+            .collect();
+        std::mem::forget((ops, q, file, dfs));
+        if std::env::var_os("RUST_DAOS_HELPER_STUCK").is_some() {
+            ctl.set_hold("daos_eq_poll", true);
+        }
+        std::process::exit(0);
+    }
+
+    /// The operations of two situations in which nobody polls the queue but
+    /// the crate at the end: a submit that ends after the queue was empty
+    /// once, and a reaper thread held in a waker that submits.
+    #[cfg(feature = "eq")]
+    pub(super) fn exit_polls_the_queues() {
+        for name in ["exit_beside_a_slow_submit", "exit_with_a_submitting_waker"] {
+            let end = run(name, &[], true);
+            assert_clean(&end, 0, Duration::from_secs(4));
+        }
+    }
+
+    #[cfg(feature = "eq")]
+    pub(super) fn helper_exit_beside_a_slow_submit() {
+        let (ctl, dfs) = mock();
+        ctl.eq_mode(2);
+        ctl.eq_delay(50);
+        let q = Eq::new(&EqOptions::new().reaper(Reaper::Caller)).unwrap();
+        let q: &'static Eq = Box::leak(Box::new(q));
+        let (a, b) = (dfs.create("/a").unwrap(), dfs.create("/b").unwrap());
+        std::mem::forget(q.write_at(&a, vec![1u8; 8], 0).unwrap());
+        ctl.set_hold("daos_event_init", true);
+        thread::spawn(move || {
+            std::mem::forget(q.write_at(&b, vec![2u8; 8], 0).unwrap());
+            loop {
+                thread::park();
+            }
+        });
+        assert!(wait_for(|| ctl.held("daos_event_init")));
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            ctl.set_hold("daos_event_init", false);
+        });
+        std::mem::forget((a, dfs));
+        std::process::exit(0);
+    }
+
+    /// Write to `file` with a waker that writes once more.
+    #[cfg(feature = "eq")]
+    fn submit_with_a_submitting_waker(q: &'static Eq, file: daos::File) {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Wake, Waker};
+        struct Submit(&'static Eq, daos::File);
+        impl Wake for Submit {
+            fn wake(self: std::sync::Arc<Self>) {
+                std::mem::forget(self.0.write_at(&self.1, vec![3u8; 8], 0));
+            }
+        }
+        let mut op = q.write_at(&file, vec![1u8; 8], 0).unwrap();
+        let waker = Waker::from(std::sync::Arc::new(Submit(q, file)));
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut op).poll(&mut cx).is_pending());
+        std::mem::forget(op);
+    }
+
+    #[cfg(feature = "eq")]
+    pub(super) fn helper_exit_with_a_submitting_waker() {
+        let (ctl, dfs) = mock();
+        ctl.eq_mode(2);
+        ctl.eq_delay(300);
+        let q = Eq::new(&EqOptions::new().reap_batch(1)).unwrap();
+        let q: &'static Eq = Box::leak(Box::new(q));
+        for i in 0..4 {
+            submit_with_a_submitting_waker(q, dfs.create(&format!("/w{i}")).unwrap());
+        }
+        std::mem::forget(dfs);
+        std::process::exit(0);
+    }
+
+    #[cfg(feature = "eq")]
+    static QUEUE: OnceLock<Eq> = OnceLock::new();
+
+    /// A function that runs after the wait can close a queue at once,
+    /// although a thread was held in a submit to it.
+    #[cfg(feature = "eq")]
+    pub(super) fn later_functions_can_close_a_queue() {
+        for (reaper, order) in [
+            ("thread", "before"),
+            ("thread", "after"),
+            ("caller", "before"),
+            ("caller", "after"),
+        ] {
+            let env = [
+                ("RUST_DAOS_HELPER_REAPER", reaper),
+                ("RUST_DAOS_HELPER_ORDER", order),
+            ];
+            let end = run("close_queue_after_the_wait", &env, true);
+            // The thread whose submit is refused then ends with a message.
+            assert_eq!(end.status.code(), Some(0), "{}", end.stderr);
+            assert_eq!(end.left, "0 0");
+            assert!(end.took < Duration::from_secs(4), "took {:?}", end.took);
+        }
+    }
+
+    #[cfg(feature = "eq")]
+    pub(super) fn helper_close_queue_after_the_wait() {
+        extern "C" fn last() {
+            if QUEUE.get().unwrap().close(T).is_err() {
+                // SAFETY: ends this process.
+                unsafe { libc::_exit(3) }
+            }
+        }
+        let (ctl, dfs) = register_and_mount(last);
+        ctl.eq_mode(2);
+        ctl.eq_delay(1);
+        let q = QUEUE.get_or_init(|| Eq::new(&EqOptions::new().reaper(reaper())).unwrap());
+        let file = dfs.create("/q").unwrap();
+        thread::spawn(move || loop {
+            let op = q.write_at(&file, vec![1u8; 64], 0).unwrap();
+            let _ = op.wait(T);
+        });
+        assert!(wait_for(|| ctl.calls("dfs_write") > 20));
+        std::mem::forget(dfs);
+        std::process::exit(0);
+    }
+
+    /// A function that runs at the end can start the first thread that the
+    /// crate needs, in either order and also when a thread that never used
+    /// DAOS calls `exit`.
+    #[cfg(feature = "eq")]
+    pub(super) fn later_functions_can_start_threads() {
+        for (order, by) in ENDS {
+            let env = [
+                ("RUST_DAOS_HELPER_ORDER", order),
+                ("RUST_DAOS_HELPER_BY", by),
+            ];
+            println!("registered {order} init, exit by the {by} thread");
+            let end = run("start_threads_at_the_end", &env, true);
+            assert_clean(&end, 0, Duration::from_secs(4));
+        }
+    }
+
+    #[cfg(feature = "eq")]
+    pub(super) fn helper_start_threads_at_the_end() {
+        fn used() -> daos::Result<()> {
+            let file = MOUNT.get().unwrap().create("/last")?;
+            let q = Eq::new(&EqOptions::new())?;
+            let op = q.write_at(&file, vec![1u8; 8], 0).unwrap();
+            assert!(matches!(op.wait(T), daos::eq::Waited::Done(_)));
+            q.close(T)?;
+            drop(file);
+            let r = daos::shutdown(T);
+            assert!(!r.timed_out && r.remaining == daos::Remaining::default());
+            Ok(())
+        }
+        extern "C" fn last() {
+            if !matches!(std::panic::catch_unwind(used), Ok(Ok(()))) {
+                // SAFETY: ends this process.
+                unsafe { libc::_exit(3) }
+            }
+        }
+        let (ctl, dfs) = register_and_mount(last);
+        ctl.eq_mode(2);
+        ctl.eq_delay(1);
+        assert!(MOUNT.set(dfs).is_ok());
+        exit_by()
+    }
+
+    /// A thread that awaits an operation gets the result that came in while
+    /// the threads were held, when a function that runs later closes the
+    /// queue.
+    #[cfg(feature = "eq")]
+    pub(super) fn later_functions_can_wait_for_tasks() {
+        let env = [("RUST_DAOS_HELPER_ORDER", "before")];
+        let end = run("await_at_the_end", &env, true);
+        assert_eq!(end.status.code(), Some(0), "{}", end.stderr);
+        assert!(end.took < Duration::from_secs(4), "took {:?}", end.took);
+    }
+
+    #[cfg(feature = "eq")]
+    pub(super) fn helper_await_at_the_end() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::task::{Context, Wake, Waker};
+        static BLOCKED: AtomicBool = AtomicBool::new(false);
+        static GO: AtomicBool = AtomicBool::new(false);
+        static WAITS: AtomicBool = AtomicBool::new(false);
+        static GOT: AtomicBool = AtomicBool::new(false);
+        /// Keeps the thread of the queue until `GO`.
+        struct Block;
+        impl Wake for Block {
+            fn wake(self: Arc<Self>) {
+                BLOCKED.store(true, Ordering::SeqCst);
+                assert!(wait_for(|| GO.load(Ordering::SeqCst)));
+            }
+        }
+        struct Unpark(thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        extern "C" fn last() {
+            // Until something is closed no waker is called.
+            thread::sleep(Duration::from_millis(100));
+            let early = GOT.load(Ordering::SeqCst);
+            GO.store(true, Ordering::SeqCst);
+            let closed = QUEUE.get().unwrap().close(T).is_ok();
+            if early || !closed || !wait_for(|| GOT.load(Ordering::SeqCst)) {
+                // SAFETY: ends this process.
+                unsafe { libc::_exit(3) }
+            }
+        }
+        let (ctl, dfs) = register_and_mount(last);
+        ctl.eq_mode(2);
+        ctl.eq_delay(20);
+        let q = QUEUE.get_or_init(|| Eq::new(&EqOptions::new()).unwrap());
+        let mut op = q
+            .write_at(&dfs.create("/first").unwrap(), vec![1u8; 8], 0)
+            .unwrap();
+        let waker = Waker::from(Arc::new(Block));
+        assert!(Pin::new(&mut op)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending());
+        assert!(wait_for(|| BLOCKED.load(Ordering::SeqCst)));
+        // Only the end of the process polls for this one.
+        let file = dfs.create("/awaited").unwrap();
+        thread::spawn(move || {
+            let mut op = q.write_at(&file, vec![1u8; 8], 0).unwrap();
+            let waker = Waker::from(Arc::new(Unpark(thread::current())));
+            let mut cx = Context::from_waker(&waker);
+            while Pin::new(&mut op).poll(&mut cx).is_pending() {
+                WAITS.store(true, Ordering::SeqCst);
+                thread::park();
+            }
+            GOT.store(true, Ordering::SeqCst);
+        });
+        assert!(wait_for(|| WAITS.load(Ordering::SeqCst)));
+        std::mem::forget((op, dfs));
+        std::process::exit(0);
+    }
+
+    #[cfg(feature = "eq")]
+    pub(super) fn helper_exit_while_submitting() {
+        let (ctl, dfs) = mock();
+        ctl.eq_mode(2);
+        ctl.eq_delay(1);
+        let q = std::sync::Arc::new(Eq::new(&EqOptions::new().reaper(reaper())).unwrap());
+        for t in 0..2u64 {
+            let (q, file) = (q.clone(), dfs.create(&format!("/s{t}")).unwrap());
+            thread::spawn(move || loop {
+                let ops: Vec<_> = (0..8u64)
+                    .map(|i| q.write_at(&file, vec![1u8; 64], i * 64).unwrap())
+                    .collect();
+                for op in ops {
+                    let _ = op.wait(T);
+                }
+            });
+        }
+        assert!(wait_for(|| ctl.calls("dfs_write") > 40));
+        let us = u64::from(std::process::id()) % 997;
+        thread::sleep(Duration::from_micros(us));
+        std::process::exit(0);
+    }
+}
+
 /// Cases of event queues through the C mock: the queue functions of the
 /// loaded library, with real memory and completions made by other threads.
 #[cfg(feature = "eq")]
@@ -4338,6 +4870,9 @@ mod queues {
 }
 
 fn main() {
+    if ends::returns_from_main() {
+        return ends::helper_exit_in_calls();
+    }
     let cases = [
         case("close_all_then_connect_again", close_all_then_connect_again),
         case(
@@ -4708,6 +5243,76 @@ fn main() {
         case(
             "fork_child_refuses_queues",
             queues::fork_child_refuses_queues,
+        ),
+    ]);
+    cases.extend([
+        case("exit_waits_for_calls", ends::exit_waits_for_calls),
+        case(
+            "exit_does_not_wait_for_ever",
+            ends::exit_does_not_wait_for_ever,
+        ),
+        case(
+            "later_functions_can_use_and_close",
+            ends::later_functions_can_use_and_close,
+        ),
+        case(
+            "exit_of_a_fork_child_is_immediate",
+            ends::exit_of_a_fork_child_is_immediate,
+        ),
+        case("helper_exit_in_calls", ends::helper_exit_in_calls),
+        case(
+            "helper_exit_beside_a_stuck_call",
+            ends::helper_exit_beside_a_stuck_call,
+        ),
+        case(
+            "helper_close_after_the_wait",
+            ends::helper_close_after_the_wait,
+        ),
+        case(
+            "helper_exit_in_a_fork_child",
+            ends::helper_exit_in_a_fork_child,
+        ),
+    ]);
+    #[cfg(feature = "eq")]
+    cases.extend([
+        case("exit_waits_for_queues", ends::exit_waits_for_queues),
+        case("exit_polls_the_queues", ends::exit_polls_the_queues),
+        case(
+            "helper_exit_beside_a_slow_submit",
+            ends::helper_exit_beside_a_slow_submit,
+        ),
+        case(
+            "helper_exit_with_a_submitting_waker",
+            ends::helper_exit_with_a_submitting_waker,
+        ),
+        case(
+            "later_functions_can_close_a_queue",
+            ends::later_functions_can_close_a_queue,
+        ),
+        case(
+            "later_functions_can_start_threads",
+            ends::later_functions_can_start_threads,
+        ),
+        case(
+            "helper_start_threads_at_the_end",
+            ends::helper_start_threads_at_the_end,
+        ),
+        case(
+            "later_functions_can_wait_for_tasks",
+            ends::later_functions_can_wait_for_tasks,
+        ),
+        case("helper_await_at_the_end", ends::helper_await_at_the_end),
+        case(
+            "helper_close_queue_after_the_wait",
+            ends::helper_close_queue_after_the_wait,
+        ),
+        case(
+            "helper_exit_with_operations",
+            ends::helper_exit_with_operations,
+        ),
+        case(
+            "helper_exit_while_submitting",
+            ends::helper_exit_while_submitting,
         ),
     ]);
     #[cfg(target_os = "linux")]

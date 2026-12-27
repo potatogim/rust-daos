@@ -104,7 +104,11 @@ fi
 
 mkdir -p "$work/logs" "$work/bdev"
 docker rm -f "$name" >/dev/null 2>&1 || true
+# Few ports for outgoing connections, so that new processes soon get those of
+# ended ones: a process that leaves replies of the servers behind when it ends
+# then makes a later case fail. The setting is one of the container's network.
 docker run -d --name "$name" --init --privileged \
+    --sysctl net.ipv4.ip_local_port_range="40000 41999" \
     --ulimit memlock=-1:-1 --ulimit core=-1:-1 \
     -e DAOS_BDEV_EXCLUDE="$exclude" \
     -e DAOS_POOL -e DAOS_CONT \

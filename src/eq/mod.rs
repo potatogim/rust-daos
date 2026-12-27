@@ -209,6 +209,7 @@ pub use stats::EqStats;
 pub use timer::Timeout;
 
 pub(crate) use queue::EqInner;
+pub(crate) use reap::Later;
 
 /// After the store of `submits_closed` by a `close_all` or `shutdown`: take
 /// and release the mutex of every queue, so that a submit that read the
@@ -233,6 +234,40 @@ pub(crate) fn pass_queues(registry: &crate::conn::Registry) {
     registry.hook("QueuesPassed", &());
     // The references go with no lock held.
     drop(queues);
+}
+
+/// Every queue of `registry` that can have an operation in flight; `None`
+/// when the lists are locked now.
+fn queues_now(registry: &crate::conn::Registry) -> Option<Vec<std::sync::Arc<EqInner>>> {
+    let lists = registry.deferred.try_queues()?;
+    let live = lists.live.iter().filter_map(std::sync::Weak::upgrade);
+    Some(live.chain(lists.held.iter().cloned()).collect())
+}
+
+/// At the end of the process: whether an operation of a queue is in flight or
+/// a queue is polled. Only looks, and waits for no lock.
+pub(crate) fn look(registry: &crate::conn::Registry) -> crate::ending::Seen {
+    use crate::ending::Seen;
+    let Some(queues) = queues_now(registry) else {
+        return Seen::Busy;
+    };
+    let mut all = Seen::Settled;
+    for q in &queues {
+        match reap::look(q) {
+            Seen::Settled => {}
+            Seen::Busy if all == Seen::Queued => {}
+            seen => all = seen,
+        }
+    }
+    all
+}
+
+/// At the end of the process, on a thread made for it: poll once every queue
+/// that has an operation in flight and is not polled now.
+pub(crate) fn drive(registry: &crate::conn::Registry, later: &mut Later) {
+    for q in queues_now(registry).iter().flatten() {
+        reap::drive(q, later);
+    }
 }
 
 #[cfg(all(test, feature = "mock"))]

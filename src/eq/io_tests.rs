@@ -1368,6 +1368,118 @@ fn close_waits_for_a_submit_in_progress() {
     assert_eq!(destroys(&s.m), 1);
 }
 
+/// The end of the process reads the count of calls and then looks at the
+/// queues. A submit that ends between the two is seen in its queue, and one
+/// that ends after both was counted.
+#[test]
+fn end_of_process_sees_a_submit_that_ends_meanwhile() {
+    use crate::ending::{look, Seen};
+    // The count is one of the process.
+    let name = "eq::io_tests::end_of_process_sees_a_submit_that_ends_meanwhile";
+    if crate::fork::testing::rerun_alone(name) {
+        return;
+    }
+    let s = setup(&caller(), 0);
+    let registry = s.m.registry();
+    assert_eq!(look(registry, 0), Seen::Settled);
+    let hold = s.m.hold_completions();
+    // A submit that ends at `point` of a look, what that look saw, and the
+    // operation with the counts of its buffer.
+    let submit_until = |point: &'static str| {
+        let (tx, rx) = signal();
+        let (tx2, rx2) = signal();
+        hooks(&s.m).set("SubmitReserved", stop_at(tx, rx2));
+        let (eq, f) = (s.eq.clone(), s.f.clone());
+        let buf = TestBuf::new(vec![1u8; 8]);
+        let counts = Arc::clone(&buf.counts);
+        let t = std::thread::spawn(move || accepted(eq.write_at(&f, buf, 0)));
+        wait(&rx);
+        let op = Arc::new(Mutex::new(None));
+        let (op2, mut t) = (Arc::clone(&op), Some(t));
+        hooks(&s.m).set(point, move |_| {
+            tx2.send(()).unwrap();
+            *op2.lock().unwrap() = Some(t.take().unwrap().join().unwrap());
+        });
+        let seen = look(registry, 0);
+        let op = op.lock().unwrap().take().unwrap();
+        (seen, op, counts)
+    };
+    let (seen, op, _) = submit_until("EndLooked");
+    assert_eq!(seen, Seen::Busy);
+    assert_eq!(look(registry, 0), Seen::Queued);
+    hold.release_all();
+    reap(op).result.unwrap();
+    let (seen, mut op, counts) = submit_until("EndBetweenLooks");
+    assert_eq!(seen, Seen::Queued);
+    // The thread made for it takes the results in, and nothing of the user
+    // runs: no waker, and no destructor of a buffer without an `Op`.
+    let (w, w2) = (Counting::new(), Counting::new());
+    assert!(poll_once(&mut op, &w).is_pending());
+    drop(op);
+    let mut alive = accepted(s.eq.write_at(&s.f, vec![2u8; 8], 8));
+    assert!(poll_once(&mut alive, &w2).is_pending());
+    let mut later = crate::eq::Later::default();
+    crate::eq::drive(registry, &mut later);
+    assert_eq!(look(registry, 0), Seen::Queued);
+    hold.release_all();
+    crate::eq::drive(registry, &mut later);
+    assert_eq!(look(registry, 0), Seen::Settled);
+    assert!(alive.is_done());
+    assert_eq!((w.wakes(), w2.wakes(), counts.drops()), (0, 0, 0));
+    // That happens when the held threads go on.
+    later.run();
+    assert_eq!((w.wakes(), w2.wakes(), counts.drops()), (1, 1, 1));
+}
+
+/// A queue whose only entries are stuck is not polled, and a poll that was
+/// in progress is waited for at the end of the process.
+#[test]
+fn queue_with_only_stuck_entries_is_not_polled() {
+    use crate::ending::Seen;
+    for mode in MODES {
+        let s = setup(&EqOptions::new().reaper(mode), 0);
+        s.m.complete_inline(true);
+        let pause = Arc::new(s.m.pause_next("daos_eq_poll"));
+        // The operation completes in its submit, beside a poll in progress.
+        let (tx, rx) = channel();
+        {
+            let (eq, pause) = (s.eq.clone(), Arc::clone(&pause));
+            hooks(&s.m).set("SubmitTesting", move |_| {
+                if mode == Reaper::Caller {
+                    let eq = eq.clone();
+                    tx.send(std::thread::spawn(move || eq.poll(ZERO))).unwrap();
+                }
+                assert!(pause.wait_entered(LIMIT));
+            });
+        }
+        s.m.fail_next("daos_event_fini", -1012);
+        let op = accepted(s.eq.write_at(&s.f, vec![1u8; 8], 0));
+        assert!(op.is_done());
+        assert_eq!(s.eq.stats().stuck, 1);
+        let registry = s.m.registry();
+        assert_eq!(crate::eq::look(registry), Seen::Busy);
+        pause.release();
+        if mode == Reaper::Caller {
+            rx.recv().unwrap().join().unwrap().unwrap();
+        }
+        assert!(until(|| crate::eq::look(registry) == Seen::Settled));
+        let polls = s.m.calls("daos_eq_poll");
+        if mode == Reaper::Caller {
+            s.eq.poll(Duration::from_millis(30)).unwrap();
+        } else {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(s.m.calls("daos_eq_poll"), polls);
+        // The next operation is polled for as before.
+        s.m.complete_inline(false);
+        reap(accepted(s.eq.write_at(&s.f, vec![1u8; 8], 0)))
+            .result
+            .unwrap();
+        assert!(s.m.calls("daos_eq_poll") > polls);
+        std::mem::forget(op);
+    }
+}
+
 #[test]
 fn mount_and_container_close_with_an_operation() {
     use crate::cont::{Container, ContainerOptions};
@@ -1575,8 +1687,15 @@ fn tests_without_a_blocking_poll_are_not_counted() {
     let op = accepted(s.eq.write_at(&s.f, vec![1u8; 8], 0));
     assert!(op.is_done());
     assert_eq!(s.eq.stats().tests_beside_poll, 0);
+    // The end of the process waits for the poll although nothing is in
+    // flight.
+    assert_eq!(crate::eq::look(s.m.registry()), crate::ending::Seen::Busy);
     pause.release();
     rx.recv().unwrap().join().unwrap().unwrap();
+    assert_eq!(
+        crate::eq::look(s.m.registry()),
+        crate::ending::Seen::Settled
+    );
     assert_eq!(s.m.calls("daos_eq_poll"), polls + 1);
     assert_eq!(s.eq.stats().tests_beside_poll, 0);
 

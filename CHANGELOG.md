@@ -9,12 +9,22 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 
-## [0.2.1] - 2026-12-27
+## [0.2.1] - 2026-12-28
 
 Fixes only; the API is the one of 0.2.0.
 
 ### Fixed
 
+- A process that ended while threads of it were inside DAOS calls, or with
+  operations of an event queue in flight, could harm other processes. The
+  servers try to deliver the replies for up to two minutes, and a new process of
+  the same node that got the same port took them for replies to itself: it
+  found existing keys missing, got errors such as `DER_CANCELED` and
+  `DER_NOMEM`, or crashed. When `main` returns or `exit` is called, the crate
+  now lets no other thread begin a DAOS call and waits for what is in progress,
+  at most five seconds. In a test with DAOS 2.6.4 and few ports, 17 of 48 later
+  processes got a wrong reply before, and none of 60 now. A process that is
+  killed, aborts or calls `_exit` still leaves replies behind.
 - A process that ended while threads of it were inside DAOS calls could crash
   with SIGSEGV: where mercury loads its network plugins from files of their
   own, a destructor closes them, which removed the code that those threads
@@ -30,6 +40,11 @@ Fixes only; the API is the one of 0.2.0.
   allocated memory before they checked the process, and in a child made with a
   raw `clone` of a multithreaded process could wait on a lock of the allocator
   for ever. They return `Error::Forked` there without a call of the allocator.
+- With Rust 1.84 to 1.86, `shutdown` and `Eq::new` could panic in a function
+  registered with `atexit` when they had to start the first thread of the
+  crate or the thread of the queue.
+- A queue in which only operations were left whose `daos_event_fini` had failed
+  was still polled, for as long as it was open.
 
 ### Changed
 

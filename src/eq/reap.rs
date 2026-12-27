@@ -18,6 +18,7 @@ use super::queue::{EqInner, QueueState};
 use super::stats::Counters;
 use crate::conn::{ContConn, Work};
 use crate::dfs::{MountRef, SlotUse};
+use crate::ending::Seen;
 use crate::error::{Error, Result};
 use crate::gate::Deadline;
 use crate::obj::ObjInner;
@@ -326,10 +327,58 @@ pub(crate) fn pass<'a>(
     (s, done, result)
 }
 
+/// Nothing is in flight but stuck entries, which no poll returns: the queue is
+/// not polled.
+fn nothing_runs(s: &QueueState) -> bool {
+    s.table.values().all(|e| e.stuck)
+}
+
+/// What `q` has in flight, for the end of the process. A poll counts as well.
+pub(crate) fn look(q: &EqInner) -> Seen {
+    match q.try_lock() {
+        Some(s) if !nothing_runs(&s) => Seen::Queued,
+        Some(s) if !s.polling => Seen::Settled,
+        _ => Seen::Busy,
+    }
+}
+
+/// One poll of `q` at the end of the process, unless nothing is in flight or
+/// another thread polls: the reaper thread can be held in a waker that submits.
+/// Calls no waker and drops no buffer, but leaves them in `later`.
+pub(crate) fn drive(q: &Arc<EqInner>, later: &mut Later) {
+    let s = q.lock();
+    if nothing_runs(&s) || s.polling {
+        return;
+    }
+    let mut after = After::default();
+    drop(pass(q, s, 0, &mut after));
+    let rest = After {
+        blocks: std::mem::take(&mut after.blocks),
+        wakers: std::mem::take(&mut after.wakers),
+        ..After::default()
+    };
+    after.run(q);
+    if !rest.blocks.is_empty() || !rest.wakers.is_empty() {
+        later.0.push((Arc::clone(q), rest));
+    }
+}
+
+/// What [`drive`] left to do: wakers to call and buffers to drop.
+#[derive(Default)]
+pub(crate) struct Later(Vec<(Arc<EqInner>, After)>);
+
+impl Later {
+    pub(crate) fn run(self) {
+        for (q, after) in self.0 {
+            after.run(&q);
+        }
+    }
+}
+
 /// The loop of the callers in caller mode (`Eq::poll`, `Op::wait`, the
 /// drain of `Eq::close`): until `cond` holds (given the state and the
 /// number finalised by this loop) or the deadline, poll when the ownership
-/// is free and the table is not empty, else wait. Returns the number
+/// is free and something is in flight, else wait. Returns the number
 /// finalised by this loop. A failed poll (counted by the pass) ends the
 /// loop with its error unless `retry`; with `retry` the loop waits one
 /// slice, as the reaper thread does, and goes on until the deadline.
@@ -345,7 +394,7 @@ pub(crate) fn caller_loop(
         if cond(&s, n) {
             return Ok(n);
         }
-        if !s.polling && !s.table.is_empty() {
+        if !s.polling && !nothing_runs(&s) {
             let expired = deadline.expired();
             let timeout = if expired {
                 0
@@ -396,10 +445,7 @@ pub(crate) fn start(q: &Arc<EqInner>) -> bool {
         return false;
     }
     let q2 = Arc::clone(q);
-    std::thread::Builder::new()
-        .name(q.options.name().to_string())
-        .spawn(move || run(q2))
-        .is_ok()
+    crate::ending::spawn_named(q.options.name().to_string(), move || run(q2))
 }
 
 /// The loop of the reaper thread. It holds the queue until it leaves.
@@ -411,7 +457,12 @@ fn run(q: Arc<EqInner>) {
         if s.reaper_may_leave() {
             break;
         }
-        if s.table.is_empty() {
+        if s.polling {
+            // `drive` polls, at the end of the process.
+            s = q.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if nothing_runs(&s) {
             // Nothing in flight: wait.
             #[cfg(all(test, feature = "mock"))]
             if !reported {
@@ -434,7 +485,7 @@ fn run(q: Arc<EqInner>) {
             drop(s);
             q.backend.registry().hook("ReaperBeforePoll", &());
             s = q.lock();
-            if s.reaper_may_leave() || s.table.is_empty() {
+            if s.reaper_may_leave() || s.polling || nothing_runs(&s) {
                 continue;
             }
         }
