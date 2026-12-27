@@ -50,6 +50,10 @@ export RUST_DAOS_REQUIRE_OVERLAP=1
 export RUST_DAOS_EQ_LOG_DIR=/build/eq-logs
 mkdir -p "$RUST_DAOS_EQ_LOG_DIR"
 
+# Install a package of the distribution. The server of the DAOS packages, which
+# cannot be reached from some runners, is not asked.
+add() { dnf -y -q --disablerepo=daos-packages install "$1"; }
+
 # The image is rebuilt only when its Dockerfile changes, so its stable
 # toolchain can be months old; the other CI jobs use the current stable.
 build() {
@@ -59,7 +63,7 @@ build() {
     # The C compiler builds the probe library of real_daos. The job runs as
     # root in its own container, so it can add one if the image lacks it.
     if ! command -v "${CC:-cc}" >/dev/null; then
-        dnf -y install gcc
+        add gcc
     fi
     cargo test --no-run --lib --features eq --test real_daos --test real_daos_obj
 }
@@ -85,7 +89,7 @@ stacks() {
         echo "== $core of $exe"
         keep "$core" "core.$pid"
         keep "$exe" "core.$pid.program"
-        command -v gdb >/dev/null || dnf -y -q install gdb >/dev/null || continue
+        command -v gdb >/dev/null || add gdb >/dev/null || continue
         gdb -batch -nx -ex 'info registers' -ex 'x/8i $pc' -ex 'info threads' \
             -ex 'thread apply all backtrace' -ex 'info sharedlibrary' \
             "$exe" "$core" 2>&1 || true
@@ -107,13 +111,15 @@ suite() {
     # the same for DAOS 2.6.0 to 2.8.1.
     local seen=/build/symbols-seen.txt recorded=abi/symbols-installed.txt
     rm -f "$seen"
-    # diff compares the two lists below. The job runs as root in its own
-    # container, so it can add diffutils if the image lacks it.
-    if ! command -v diff >/dev/null; then
-        dnf -y install diffutils
-    fi
     RUST_DAOS_SYMBOLS_OUT=$seen run_suite "$1"
-    diff -u "$recorded" "$seen"
+    # The image has no diff.
+    local changed
+    changed=$(LC_ALL=C comm -3 <(LC_ALL=C sort "$recorded") <(LC_ALL=C sort "$seen"))
+    if [ -n "$changed" ]; then
+        echo "only in $recorded, or (indented) only in DAOS $DAOS_VERSION:"
+        echo "$changed"
+        return 1
+    fi
     echo "symbols of DAOS $DAOS_VERSION match $recorded"
 }
 
