@@ -390,8 +390,8 @@ fn queue_creation_and_admission() {
     let r = call.join().unwrap();
     assert_eq!(*seen.lock().unwrap(), Some(1));
     assert_eq!(r.remaining.queues, 1, "{r:?}");
-    assert!(until(|| destroys(&m) == 1 && m.stats().queues_open == 0));
-    assert_eq!(orphans(&m), 0);
+    assert!(until(|| destroys(&m) == 1 && orphans(&m) == 0));
+    assert_eq!(m.stats().queues_open, 0);
     // The one job was the orphan job of the leaving call.
     assert_eq!(submitted(&m), 1);
 }
