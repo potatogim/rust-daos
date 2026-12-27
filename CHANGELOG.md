@@ -9,6 +9,10 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-27
+
+Fixes only; the API is the one of 0.2.0.
+
 ### Fixed
 
 - A process that ended while threads of it were inside DAOS calls could crash
@@ -490,7 +494,8 @@ complete list. New with the calls of this version:
   enumeration memory allocated inside libdfs.
 - No `Container::set_label`, named snapshots, event queues.
 
-[Unreleased]: https://github.com/potatogim/rust-daos/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/potatogim/rust-daos/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/potatogim/rust-daos/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/potatogim/rust-daos/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/potatogim/rust-daos/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/potatogim/rust-daos/compare/v0.1.0...v0.1.1
