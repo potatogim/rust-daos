@@ -3814,7 +3814,9 @@ mod ends {
         }
         let (ctl, dfs) = register_and_mount(last);
         ctl.eq_mode(2);
-        ctl.eq_delay(20);
+        ctl.eq_delay(1);
+        // Nothing completes before its waker is there.
+        ctl.eq_hold(true);
         let q = QUEUE.get_or_init(|| Eq::new(&EqOptions::new()).unwrap());
         let mut op = q
             .write_at(&dfs.create("/first").unwrap(), vec![1u8; 8], 0)
@@ -3823,6 +3825,7 @@ mod ends {
         assert!(Pin::new(&mut op)
             .poll(&mut Context::from_waker(&waker))
             .is_pending());
+        assert_eq!(ctl.eq_release(1), 1);
         assert!(wait_for(|| BLOCKED.load(Ordering::SeqCst)));
         // Only the end of the process polls for this one.
         let file = dfs.create("/awaited").unwrap();
@@ -3837,6 +3840,7 @@ mod ends {
             GOT.store(true, Ordering::SeqCst);
         });
         assert!(wait_for(|| WAITS.load(Ordering::SeqCst)));
+        assert_eq!(ctl.eq_release(1), 1);
         std::mem::forget((op, dfs));
         std::process::exit(0);
     }
