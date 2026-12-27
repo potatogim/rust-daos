@@ -7,6 +7,7 @@
 #   ci/daos/test.sh real_daos          run one suite
 #   ci/daos/test.sh real_daos_obj      ... and compare the exported symbols
 #                                      with the recorded list
+#   ci/daos/test.sh repeat <case> <n>  run one case of real_daos <n> times
 #   ci/daos/test.sh                    all of the above
 
 set -euo pipefail
@@ -65,25 +66,29 @@ build() {
 }
 fork() { cargo test --lib fork::tests::; }
 # The stacks of every process that crashed, from the core files that up.sh
-# asked for. A core file is named core.<pid>.<program, with ! for />.
+# asked for. A core file is named core.<pid>.<program, with ! for />. It goes
+# to the logs together with the program.
 stacks() {
-    local core exe
+    local core pid exe
     for core in /var/cores/core.*; do
         [ -e "$core" ] || continue
         command -v gdb >/dev/null || dnf -y -q install gdb >/dev/null
         exe=${core##*/core.}
+        pid=${exe%%.*}
         exe=${exe#*.}
         exe=${exe//!//}
         echo "== $core of $exe"
         gdb -batch -nx -ex 'info registers' -ex 'x/8i $pc' -ex 'info threads' \
             -ex 'thread apply all backtrace' -ex 'info sharedlibrary' \
             "$exe" "$core" 2>&1 || true
+        gzip -1 -c "$core" >"/var/log/daos/core.$pid.gz" || true
+        gzip -1 -c "$exe" >"/var/log/daos/core.$pid.program.gz" || true
         rm -f "$core"
     done
 }
-# run_suite <suite>
+# run_suite <suite> [arguments of cargo test...]
 run_suite() {
-    if ! cargo test --features eq --test "$1"; then
+    if ! cargo test --features eq --test "$@"; then
         stacks
         return 1
     fi
@@ -107,10 +112,22 @@ suite() {
     echo "symbols of DAOS $DAOS_VERSION match $recorded"
 }
 
+# A crash or a hang that depends on the timing of threads can stay away from
+# a single run. The output of a run that passed is left out.
+repeat() {
+    local i
+    unset RUST_DAOS_SHOW_OUTPUT
+    for ((i = 1; i <= $2; i++)); do
+        echo "run $i of $2"
+        run_suite real_daos -- --exact "$1"
+    done
+}
+
 case ${1:-all} in
 build) build ;;
 fork) fork ;;
 real_daos | real_daos_obj) suite "$1" ;;
+repeat) repeat "$2" "$3" ;;
 all)
     build
     fork

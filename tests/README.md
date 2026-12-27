@@ -198,9 +198,14 @@ Linux 9 container on the runner for each release:
   fails, the stacks of every process that crashed are printed from its core
   file, which `up.sh` makes the kernel write to `/var/cores` of the container
   (CI only: `DAOS_CT_HOST_PREP=1` changes `kernel.core_pattern` of the host).
+- `ci/daos/test.sh repeat <case> <n>`: runs one case of `real_daos` `<n>`
+  times. The CI repeats `eq_file_io`, reads and writes on one and on four
+  event queues, 15 times: it crashed once in the CI, and a single run says
+  little about that.
 - `ci/daos/down.sh`: stops DAOS, removes the container and puts back the host
   settings `up.sh` changed (see below). On failure the job uploads the server,
-  engine, agent and client logs as `daos-logs-<version>`.
+  engine, agent and client logs, and the core files with their programs, as
+  `daos-logs-<version>`.
 
 What this CI does not cover: one engine with one rank, so no replication,
 erasure code or rebuild; the `ofi+tcp` provider only; insecure transport; the
