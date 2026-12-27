@@ -17,11 +17,11 @@ Fixes only; the API is the one of 0.2.0.
 
 - A process that ended while threads of it were inside DAOS calls could crash
   with SIGSEGV: where mercury loads its network plugins from files of their
-  own, a destructor closes them, and the code went that those threads were
-  running. The crate now tries to keep the loaded `libna_plugin_*` libraries
-  in memory until the process has ended. With six threads that read, 35 of 60
-  processes crashed on DAOS 2.6.4 and 33 of 60 on DAOS 2.8.1 before, and none
-  of 60 and 200 now.
+  own, a destructor closes them, which removed the code that those threads
+  were running. The crate now tries to keep the loaded `libna_plugin_*`
+  libraries in memory until the process has ended. In a test with six reading
+  threads, 35 of 60 processes crashed on DAOS 2.6.4 and 33 of 60 on DAOS 2.8.1
+  before; now none of 60 and none of 200 did.
 - `Pool::destroy_container` with `force` could remove a POSIX container of the
   same label while `Pool::create_container` was setting it up. The two calls
   now wait for each other when one process makes them with the same pool and
