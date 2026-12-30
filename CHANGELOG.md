@@ -9,6 +9,159 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-30
+
+Fixes only; the API is the one of 0.2.0.
+
+### Fixed
+
+- Creating a file or directory could replace an existing one with an empty one
+  and lose its content. On DAOS 2.6 and 2.8 the requests by which libdfs
+  creates an entry do not see a name that a replacing `Dfs::rename` or
+  `Dfs::rename_dir` has just left (DAOS-20232), for a time that no setting
+  limits. In tests on DAOS 2.6.4 and 2.8.1, `OpenOptions::create` and
+  `create_new` and `Dfs::create_dir`, called right after a replace, lost the
+  entry in all of 40 tries. `Dfs::write`, `Dfs::create`, `Dfs::writer` and
+  `create_dir_all` were affected as well, on every mount. The crate now looks
+  for the name first: an existing file is opened, and emptied only by the calls
+  that do so with every file, and `create_new` and `create_dir` return `EEXIST`.
+- `remove_file`, `remove_all` and `remove_dir_all` on a mount without a
+  distributed transaction (DTX) emptied a file with such a name and then
+  returned `ENOENT`, and `Dfs::rename` left it under two names. They now return
+  `Error::Unsupported`, and the file keeps its content and its one name, except
+  for a removal in a full pool (see below). The entry can be removed or moved
+  through a mount with DTX. A recursive removal ends at such an entry: what it
+  removed before stays removed, also the entries of a directory with such a
+  name.
+- `remove_dir_all` and `remove_all` on DAOS 2.6.0 to 2.6.4 left data in the
+  pool that no name leads to: the recursion of libdfs passes over entries. In a
+  test, 20 of 40 files kept their data. The crate now removes the entries of a
+  tree itself on DAOS 2.6, and on every mount without DTX. What earlier
+  removals left is not cleaned up.
+- `Kv::put_if_absent` and an object update with `Cond::DKEY_INSERT` or
+  `AKEY_INSERT` could overwrite a value that exists. The servers of DAOS 2.6.0
+  to 2.8.1 take a key for absent after one transaction has removed it and
+  written it again (DAOS-20232): in a test on DAOS 2.6.4 and 2.8.0 each of the
+  three overwrote 20 of 20 such values. A punch with `Cond::PUNCH` and an
+  update with `DKEY_UPDATE` or `AKEY_UPDATE` did not find such a key.
+- `Container::array_create` could replace the cell and chunk size of an array
+  that exists, and so make its data unreadable, for the same reason: when one
+  transaction had removed and written again the value that holds them. Only a
+  program that writes to an array through `Object` or another library does that.
+- An object update with `Cond::AKEY_INSERT` or `AKEY_UPDATE` could overwrite
+  akeys that exist, or write ones that do not, in more cases. DAOS before 2.8.1
+  ignores these conditions beside one on the dkey, for an object of an
+  erasure-code class and for larger updates in a container with deduplication
+  (DAOS-19258). On objects of the key-value and array types the servers of every
+  release ignore `AKEY_INSERT`. In a transaction libdaos takes all akeys of an
+  update for absent when one of them is.
+- An object fetch with several akeys answered for the first one only on an
+  object of a key-value or array type, and reported success: in pools made with
+  DAOS 2.6 and later a dkey has one value there, whatever the name of the akey.
+  `Fetch` now returns `Error::InvalidArgument` for more than one akey on such an
+  object, and so does `Update`, which the servers refused. `daos::obj` describes
+  these objects.
+- Three calls ended the engine that holds the key (DAOS-20014, in every release
+  so far; seen in tests on DAOS 2.6.4 and 2.8.0): `Kv::put_if_absent` in a
+  transaction and, on an object of the types of key-value objects and arrays,
+  `Object::punch_dkey_with` with `Cond::PUNCH` in a transaction and the commit
+  after a listing with `Object::akeys_in`. `akeys_in` now returns
+  `Error::Unsupported` there, except in a snapshot transaction.
+- `daos::mock` passed over entries of a listing when others were removed
+  between two list calls, and gave a written file the time of a `rename` as the
+  one of its last modification. Its commit of a transaction replaced each object
+  as a whole, and what other threads had written to the object meanwhile was
+  lost. It kept a value for each akey also on the objects that have one for a
+  dkey, and took updates that the servers refuse: records in the place of a
+  single value and the reverse, records of another size than those that are
+  there, and an akey that is named twice.
+
+### Changed
+
+- An open with `create` of a file that exists no longer looks at the object
+  class of the call or of the directory. It failed with `EINVAL` when the pool
+  could not use that class, and could end the process in
+  `reserve_grp_by_rf`. In the same way `create_new`, `create_dir` and
+  `create_dir_with` now return `EEXIST` for an existing name, and
+  `create_dir_all` succeeds for an existing directory, before libdfs looks at
+  the class. What `create_dir_with` itself refuses, an erasure-code class and a
+  library older than DAOS 2.6.4, still comes first. A program that relied on
+  `EINVAL` before it removes the old file should check the class first. For a
+  class with a fixed number of groups `Container::generate_oid` returns an error
+  when the pool cannot place it. For one with as many groups as fit (`SX`,
+  `*_GX`) it can end the process in the same function, see "Known limitations"
+  in the README.
+- In a pool without free space for metadata an open with `create` and without
+  `truncate` now opens an existing file, and `create_dir_all` succeeds for an
+  existing directory. Until now libdfs asked for the space of a new entry
+  first, so both failed with `ENOSPC`. The other calls that create keep that
+  answer and leave an existing entry alone: `create_new`, `create_dir`,
+  `create_dir_with` and, for an entry that is no directory, `create_dir_all`
+  return `ENOSPC` there and not `EEXIST`, and `Dfs::create`, `Dfs::write`,
+  `Dfs::write_with`, `Dfs::writer` and an open with `create` and `truncate`
+  return it before they empty the file. The crate asks the servers for the
+  space itself, with a request that they refuse in any case. (DAOS before
+  2.8.1 stores 88 bytes beside the entry instead when the directory has an
+  erasure-code class. The crate then removes them again; if that fails they
+  stay until the entry is removed, and libdfs does not read them.) An open
+  with `truncate` and without `create` now does the same; until now it could
+  fail with `ENOSPC` there after it had removed all but the first chunk of the
+  file. This cannot find every lack of space (see `OpenOptions::truncate`),
+  and as before it does not cover the space for data: when only that is
+  missing, an existing file is emptied and the write fails, see "Rules that
+  protect data" in the README.
+- `Kv::put_if_absent`, `Container::array_create`, updates with a condition and
+  punches with `Cond::PUNCH` look for the key with a fetch and then write or
+  punch without a condition, in one transaction. Without a transaction of the
+  caller, and always in `array_create`, the call makes one, commits it, and
+  starts again when DAOS asks for a restart. So these calls take longer, and
+  their errors can have the `op` of a call for the transaction. As every read
+  in a transaction, a condition does not see what the same transaction wrote.
+  A condition on the dkey and one on the akeys can be used together on every
+  release. `Cond` has the details.
+- `remove_file`, `remove_dir`, `remove_dir_all` and, on DAOS 2.6 and without
+  DTX, `remove_all` look for the entry with `dfs_lookup_rel` and not with
+  `dfs_stat`, which also reads the size. So `remove_file` can now remove a file
+  that has lost data together with a target of the pool. The error of a missing
+  entry has `op` `"dfs_lookup_rel"` in the first three; in `remove_all` it stays
+  `"dfs_remove"`.
+- One more request is made to create a file or directory, also when the call
+  finds the name and empties the file or returns `EEXIST`. On a mount without
+  DTX the crate opens each file that it removes, and before a removal or a move
+  sets the owning group of the file to the one it has (`dfs_osetattr`). The
+  times of its last change and of its last access (`Metadata::changed` and
+  `accessed`) can move forward by that, also when the call fails; the one of its
+  last modification stays. It can undo a change of the group that another client
+  makes at the same time, and an entry that another client creates under the
+  name at that moment can get and keep the group of the old file. The request
+  needs free space for metadata in the pool: without it a move fails with
+  `ENOSPC`, and a removal goes on without the check. A mount with DTX makes no
+  such request. With a library that lacks `dfs_osetattr`, `dfs_lookup_rel` or
+  `dfs_obj2id`, the calls return `Error::MissingSymbol`, and so do those that
+  look for free space with one that lacks `dfs_obj2id` or the object functions
+  of libdaos; every release of DAOS 2.6 and 2.8 has them. Removing takes longer
+  by that: in a test with files of 4 KiB and 1 MiB on DAOS 2.8.1 without DTX, 16
+  to 28% fewer files were removed per second than with 0.2.1.
+- `daos::mock` treats the names that a replace left as the servers do, and
+  the recursion of its `dfs_remove` passes over entries as DAOS 2.6.0 to 2.6.4
+  does. Its `Container::generate_oid` and the creation of a directory refuse a
+  class that does not fit its pool of 8 targets, as creating a file did before.
+  An erasure-code class given for the directories of a container is dropped for
+  the default there, as DAOS 2.6.5 and 2.8 do.
+- The documentation says that DAOS 2.6 is affected by the names that a replace
+  leaves, that `set_dir_defaults` (DAOS 2.6.4 and later) returns `ENOENT`, or
+  `ENOSPC` in a full pool, for a directory that has just replaced another one,
+  that the balanced mode is not meant for production before DAOS 3, that
+  `EffectiveConsistency::Dtx` holds for each libdfs call and not for a method
+  that takes several, and that `effective_consistency` can answer `NoDtx` for a
+  mount with DTX on a release after 2.8.1 (DAOS-20070). `Dfs::rename` describes
+  how to replace a file without DTX, and what happens to a file that another
+  client creates under the new name during the call. `File::read_at`,
+  `Array::read_at` and the README say that a read can miss a part of the data,
+  and succeed, while another client removes, replaces or shortens the file or
+  the array. `daos::obj` says that a punched key can keep its kind of value and
+  its record size for some time.
+
 ## [0.2.1] - 2026-12-28
 
 Fixes only; the API is the one of 0.2.0.
@@ -509,7 +662,8 @@ complete list. New with the calls of this version:
   enumeration memory allocated inside libdfs.
 - No `Container::set_label`, named snapshots, event queues.
 
-[Unreleased]: https://github.com/potatogim/rust-daos/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/potatogim/rust-daos/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/potatogim/rust-daos/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/potatogim/rust-daos/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/potatogim/rust-daos/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/potatogim/rust-daos/compare/v0.1.1...v0.1.2

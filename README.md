@@ -313,12 +313,46 @@ fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
   old one, also for readers that have it open: they get no more data, and
   `Dfs::read` can return an empty file. [`Dfs::rename`][rename] has the rules,
   the recovery and an example that publishes a file in one step.
+- Do not read a file while another client removes, replaces or truncates it.
+  The servers read each chunk on its own, on every mount, so a read can succeed
+  with its full length and zeros in the place of what is gone already. The name
+  can still be there then, and an unchanged size does not prove that the data is
+  complete. When clients cannot agree on this, store a checksum with the data
+  ([`File::read_at`][read_at]). The same holds for an `Array`.
+- For some time after `rename` or `rename_dir` replaced an entry on DAOS 2.6 or
+  2.8, another program that creates a file or directory of that name through
+  libdfs can put an empty one in its place, and on a mount without DTX a
+  removal empties the file and fails. This crate, from 0.2.2 on, checks the
+  name first: `OpenOptions::create` opens the existing file, `create_new` and
+  `create_dir` return `EEXIST`, and removing or moving it without DTX is
+  refused (see the limitations below). A call that empties an existing file
+  still does so: `Dfs::create`, `Dfs::write`, `Dfs::write_with` and
+  `Dfs::writer`, and an open with `truncate`.
+- Do not empty or remove a file before its new content is stored. When the pool
+  has no space for the data, both can succeed, and the write that follows fails
+  with `ENOSPC`. An open that empties a file, and the methods that make one,
+  first ask whether there is space for metadata, and leave the file alone when
+  there is none. That cannot find every lack of space, and then such an open can
+  fail after it has removed a part of the old content, see
+  [`OpenOptions::truncate`][truncate]. So write the new content under another
+  name first. On a mount with DTX put it in place with `rename`. Without DTX
+  remove the old file then, and move the new one to the name. When either step
+  returns an error, keep the new file and look at both names before you clean
+  up: the old file can be empty already, the move can be done, or it can have
+  left two names for one object, and then removing either empties the other.
+  [`Dfs::layout`][layout] gives the same `object_id` for both in that case.
+  [`Dfs::rename`][rename] has the steps and the recovery.
 - A call belongs to a transaction only when it is given one, also inside the
   closure of `Container::transaction`: `Some(tx)` as the argument, `.tx(tx)`
   on an `update` or `fetch` builder, `dkeys_in`, `akeys_in` or `keys_in` for a
   listing. Without it the call takes effect on its own, and an abort does not
-  undo it. (In the in-memory backend a commit can overwrite such a write to
-  the same object, see [`daos::mock`][mock].)
+  undo it.
+- The conditional inserts of DAOS 2.6 and 2.8 can overwrite a value that exists:
+  a key counts as absent for them after one transaction has removed it and
+  written it again. `Kv::put_if_absent`, `Container::array_create` and the
+  conditions of updates and punches in this crate do not depend on them from
+  0.2.2 on ([`Cond`][cond]). Other programs that write to the same objects can,
+  and so do earlier versions of this crate.
 - `Container::transaction` runs its closure again when the transaction has to
   restart. Keep out of it what must not happen twice. An error with `op`
   `"daos_tx_close"` comes after a successful commit: the changes are stored.
@@ -427,11 +461,37 @@ DFS:
 - Symbolic links are neither created nor moved. libdfs follows a link with an
   absolute value only in the root directory, and never one whose value ends
   with a `..` component (see [paths][path]).
-- On DAOS 2.8.1, use a mount with DTX to remove or move a name that `rename`
-  or `rename_dir` has put in place of an existing one. On a mount without DTX,
-  such as a default dfuse mount, removing a file under such a name returns
-  `ENOENT` and leaves the name, but its content is gone; a recursive removal
-  can stop in the same way. Moving such a file leaves both names.
+- On DAOS 2.6 and 2.8, an entry that `rename` or `rename_dir` has put in place
+  of an existing one can for some time be removed and moved only through a
+  mount with DTX. On a mount without it these calls return `Error::Unsupported`,
+  and a file keeps its content (but see the next item for a full pool). A
+  recursive removal ends there: the entries it came to before are gone, also
+  those of a directory put in place that way. On a default dfuse mount the
+  removal of such a file returns `ENOENT` and leaves the name, but its content
+  is gone. [`Dfs::rename`][rename] says how long this was seen to last.
+  The defaults of such a directory cannot be set meanwhile, on any mount:
+  `set_dir_defaults`, which needs DAOS 2.6.4 or later, returns `ENOENT`, or
+  `ENOSPC` in a full pool.
+- On a mount without DTX the request that checks the name of a file needs free
+  space for metadata in the pool. When it fails with `ENOSPC`, a move fails with
+  it, and a removal goes on without the check: if `rename` had put the file in
+  place of another one a short time before, it is emptied, its name stays, and
+  the call returns `Error::Unsupported`. The error does not tell whether the
+  file still has its content.
+- The same request, also made before a move without DTX, sets the owning group
+  that the file had. When another client changes the group or creates a new
+  entry under the name at that moment, the entry can end up with the old group.
+  Do not reuse a name for another group while its file is removed or moved, or
+  use a mount with DTX.
+- The balanced mode, which replacing a file and moving a directory need, is not
+  tested much in DAOS and not meant for production before DAOS 3, as a DAOS
+  developer writes in DAOS-20070.
+- `effective_consistency` can answer `NoDtx` for a container created balanced
+  on a DAOS release after 2.8.1, although the mount has DTX. Ask for
+  `Consistency::Balanced` there.
+- `remove_dir_all` and `remove_all` list a tree and remove its entries one by
+  one on a mount without DTX and on DAOS 2.6. In a test on DAOS 2.8.1 this took
+  about a fifth longer than the recursion of libdfs on the same mount.
 - A move of a directory by another process is not noticed by cached directory
   handles: paths below the old name keep working for a while. Set
   [`dir_cache_capacity`][dircache] to 0 when other processes move directories
@@ -445,6 +505,10 @@ Objects:
 - Key queries are passed on only where the answer of the library can be relied
   on; others return `Unsupported` ([`Object::query_key`][query_key] has the
   table).
+- On objects of the key-value and array types a dkey has one value, whatever the
+  name of the akey: a value under another name replaces it. An `update` or
+  `fetch` takes one akey there, and `akeys_in` lists only in a snapshot
+  transaction ([`daos::obj`][obj] says why).
 - On erasure-code objects some key types cannot be listed (`Unsupported`):
   lexical keys, and akeys when only one of dkeys and akeys are integers.
   libdaos would return many keys more than once, or can end the process.
@@ -469,13 +533,12 @@ System:
   gets there when it loses one. It can happen when libdaos chooses a class
   with as many groups as fit (`SX`, `*_GX`, the default of files) or one that
   needs more targets than are left: when an object id is generated, and when a
-  file is created or opened with `create`, also one that exists. A program
-  that only reads can meet it in `Dfs::attributes`, in `Dfs::layout` of a
-  directory, and at a mount with the balanced flag while `DFS_USE_DTX` turns
-  DTX off, where neither the directory nor the container has a file class of
-  its own. The crate cannot turn this into an error. The source of 2.6.5 has
-  the same check in the same place, where it was not tried; 2.6.4 does not
-  have it.
+  file is created. A program that only reads can meet it in `Dfs::attributes`,
+  in `Dfs::layout` of a directory, and at a mount with the balanced flag while
+  `DFS_USE_DTX` turns DTX off, where neither the directory nor the container
+  has a file class of its own. The crate cannot turn this into an error. The
+  source of 2.6.5 has the same check in the same place, where it was not
+  tried; 2.6.4 does not have it.
 - Event queues have no asynchronous form of listings, metadata calls,
   transactions and connects, and an operation takes no transaction and no
   condition.
@@ -623,7 +686,10 @@ Origin sign-off.
 [rename]: https://docs.rs/daos/0.2/daos/struct.Dfs.html#method.rename
 [rename_dir]: https://docs.rs/daos/0.2/daos/struct.Dfs.html#method.rename_dir
 [layout]: https://docs.rs/daos/0.2/daos/struct.Dfs.html#method.layout
+[truncate]: https://docs.rs/daos/0.2/daos/struct.OpenOptions.html#method.truncate
+[read_at]: https://docs.rs/daos/0.2/daos/struct.File.html#method.read_at
 [query_key]: https://docs.rs/daos/0.2/daos/obj/struct.Object.html#method.query_key
+[cond]: https://docs.rs/daos/0.2/daos/obj/struct.Cond.html
 [set_len]: https://docs.rs/daos/0.2/daos/struct.File.html#method.set_len
 [dircache]: https://docs.rs/daos/0.2/daos/struct.ConnectOptions.html#structfield.dir_cache_capacity
 [processes]: https://docs.rs/daos/0.2/daos/#processes
