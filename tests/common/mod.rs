@@ -20,6 +20,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use daos::obj::{u64_key, Cond, Object, ObjectId, ObjectType, OpenMode, Recx};
+use daos::tx::TxMode;
+use daos::{Container, Error};
+
 /// Exit status a case uses to report "skipped".
 pub const SKIP: i32 = 77;
 
@@ -1815,4 +1819,397 @@ pub fn path_of_len(prefix: &str, n: usize) -> String {
         p.push_str(&"x".repeat(take));
     }
     p
+}
+
+/// Updates of `o` with every combination of conditions, for keys that are there
+/// and keys that are not: refused or stored as a whole. Without `akeys` the
+/// dkeys get one akey only.
+pub fn check_conditions(c: &Container, o: &Object, in_tx: bool, akeys: bool) {
+    let int = o.id().object_type() == Some(ObjectType::ArrayByte);
+    let key = |i: u64| {
+        if int {
+            u64_key(i).to_vec()
+        } else {
+            vec![b'k', i as u8]
+        }
+    };
+    let (d, none) = (key(1), key(2));
+    let one = [Recx::new(7, 3)];
+    let update = |dkey: &[u8], names: &[&[u8]], cond: Cond| {
+        let tx = in_tx.then(|| c.tx(TxMode::ReadWrite).unwrap());
+        let mut u = o.update(dkey).cond(cond);
+        for a in names {
+            u = match int {
+                true => u.records(a, 1, &one, b"new"),
+                false => u.single(a, b"new"),
+            };
+        }
+        if let Some(tx) = &tx {
+            u = u.tx(tx);
+        }
+        let r = u.execute();
+        if let Some(mut tx) = tx {
+            // A condition that does not hold leaves the transaction open.
+            tx.commit().unwrap();
+            tx.close().unwrap();
+        }
+        r
+    };
+    let get = |dkey: &[u8], akey: &[u8]| {
+        let mut b = *b"---";
+        match int {
+            true => o.read_records(None, dkey, akey, 1, 7, &mut b).map(drop),
+            false => o.get_single(None, dkey, akey, &mut b).map(drop),
+        }
+        .unwrap();
+        b
+    };
+    let (a, b): (&[u8], &[u8]) = (b"0", b"1");
+    let conds = [
+        Cond::NONE,
+        Cond::DKEY_INSERT,
+        Cond::DKEY_UPDATE,
+        Cond::AKEY_INSERT,
+        Cond::AKEY_UPDATE,
+        Cond::DKEY_INSERT | Cond::DKEY_UPDATE,
+        Cond::DKEY_INSERT | Cond::AKEY_INSERT,
+        Cond::DKEY_INSERT | Cond::AKEY_UPDATE,
+        Cond::DKEY_UPDATE | Cond::AKEY_INSERT,
+        Cond::DKEY_UPDATE | Cond::AKEY_UPDATE,
+        Cond::AKEY_INSERT | Cond::AKEY_UPDATE,
+    ];
+    let has = |cond: Cond, of: Cond| cond.bits() & of.bits() != 0;
+    let lists: [&[&[u8]]; 4] = [&[a], &[b], &[a, b], &[b, a]];
+    let lists = &lists[..if akeys { 4 } else { 1 }];
+    for cond in conds {
+        for (dkey, there) in [(&d, true), (&none, false)] {
+            for names in lists {
+                o.punch(None).unwrap();
+                match int {
+                    true => o.write_records(None, &d, a, 1, 7, b"old").unwrap(),
+                    false => o.put_single(None, &d, a, b"old").unwrap(),
+                }
+                let exists = |name: &&[u8]| there && *name == a;
+                let refused = [
+                    (Cond::DKEY_INSERT, there, true),
+                    (Cond::DKEY_UPDATE, !there, false),
+                    (Cond::AKEY_INSERT, names.iter().any(exists), true),
+                    (Cond::AKEY_UPDATE, !names.iter().all(exists), false),
+                ]
+                .into_iter()
+                .find(|(of, fails, _)| has(cond, *of) && *fails);
+                let r = update(dkey, names, cond);
+                let what = format!("{cond:?} {names:?} there: {there} in a transaction: {in_tx}");
+                match (&r, refused) {
+                    (Ok(()), None) => {}
+                    (Err(e), Some((_, _, insert))) => {
+                        assert!(e.is_already_exists() || e.is_not_found(), "{what}: {e}");
+                        // With several that do not hold either error is right.
+                        if cond.bits().count_ones() == 1 {
+                            assert_eq!(e.is_already_exists(), insert, "{what}: {e}");
+                        }
+                    }
+                    _ => panic!("{what}: {r:?}"),
+                }
+                for (key, name) in [(&d, a), (&d, b), (&none, a), (&none, b)] {
+                    if !akeys && name == b {
+                        continue;
+                    }
+                    let want = match () {
+                        () if r.is_ok() && key == dkey && names.contains(&name) => b"new",
+                        () if key == &d && name == a => b"old",
+                        () => b"---",
+                    };
+                    assert_eq!(&get(key, name), want, "{what}: {key:?} {name:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Punches of `o`, which has no keys, on the condition that the key exists,
+/// for values of both kinds.
+pub fn check_conditional_punches(c: &Container, o: &Object, in_tx: bool) {
+    let ty = o.id().object_type().unwrap();
+    let key = |i: u64| {
+        if ty.dkey_is_u64() {
+            u64_key(i).to_vec()
+        } else {
+            format!("k{i}").into_bytes()
+        }
+    };
+    let what = format!("{ty:?}, in a transaction: {in_tx}");
+    let missing = |r: Result<(), Error>| {
+        assert!(matches!(&r, Err(e) if e.is_not_found()), "{what}: {r:?}");
+    };
+    let akeys: [&[u8]; 2] = [b"a", b"b"];
+    let has_akeys = ty == ObjectType::MultiHashed;
+    for i in 0..4 {
+        match i % 2 {
+            0 => o.put_single(None, &key(i), b"0", b"v"),
+            _ => o.write_records(None, &key(i), b"0", 1, 500, b"v"),
+        }
+        .unwrap();
+    }
+    if has_akeys {
+        o.put_single(None, b"d", b"a", b"v").unwrap();
+        o.write_records(None, b"d", b"b", 1, 500, b"v").unwrap();
+        o.put_single(None, b"d", b"c", b"v").unwrap();
+    }
+    let tx = in_tx.then(|| c.tx(TxMode::ReadWrite).unwrap());
+    let t = tx.as_ref();
+    for i in 0..2 {
+        o.punch_dkey_with(t, Cond::PUNCH, &key(i))
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+    missing(o.punch_dkey_with(t, Cond::PUNCH, &key(9)));
+    if has_akeys {
+        missing(o.punch_akeys_with(t, Cond::PUNCH, b"d", &[b"c", b"none"]));
+        o.punch_akeys_with(t, Cond::PUNCH, b"d", &akeys)
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+    if let Some(mut tx) = tx {
+        tx.commit().unwrap();
+        tx.close().unwrap();
+    }
+    let mut left: Vec<Vec<u8>> = o.dkeys().unwrap().map(|k| k.unwrap()).collect();
+    let mut want = vec![key(2), key(3)];
+    if has_akeys {
+        want.push(b"d".to_vec());
+        let akeys: Vec<_> = o.akeys(b"d").unwrap().map(|k| k.unwrap()).collect();
+        assert_eq!(akeys, [b"c".to_vec()], "{what}");
+    }
+    left.sort();
+    want.sort();
+    assert_eq!(left, want, "{what}");
+    o.punch(None).unwrap();
+}
+
+/// `o` keeps one value for a dkey, whatever the name of the akey, and takes one
+/// akey in a request.
+pub fn check_one_value(o: &Object) {
+    let ty = o.id().object_type().unwrap();
+    let d = if ty.dkey_is_u64() {
+        u64_key(7).to_vec()
+    } else {
+        b"d".to_vec()
+    };
+    let refused = |r: Result<(), Error>| {
+        assert!(
+            matches!(&r, Err(Error::InvalidArgument(_))),
+            "{ty:?}: {r:?}"
+        );
+    };
+    let u = o.update(&d).single(b"a", b"one").single(b"b", b"two");
+    refused(u.execute());
+    assert_eq!(o.dkeys().unwrap().count(), 0);
+    o.put_single(None, &d, b"a", b"one").unwrap();
+    let (mut x, mut y) = ([0u8; 3], [0u8; 3]);
+    let f = o.fetch(&d).single(b"a", &mut x).single(b"b", &mut y);
+    refused(f.execute().map(drop));
+    // The second name leads to the same value.
+    o.put_single(None, &d, b"b", b"two").unwrap();
+    for name in [b"a", b"b", b"c"] {
+        let v = o.get_single_vec(None, &d, name).unwrap();
+        assert_eq!(v.as_deref(), Some(&b"two"[..]), "{ty:?}");
+    }
+    // No akey can be punched.
+    let r = o.punch_akeys(None, &d, &[b"a"]);
+    assert!(
+        matches!(&r, Err(e) if e.der().is_some_and(|c| c.name() == "DER_INVAL")),
+        "{ty:?}: {r:?}"
+    );
+    // A value of the other kind is refused and does not count as there.
+    let r = o.write_records(None, &d, b"a", 1, 0, b"x");
+    println!("{ty:?}: records in the place of a single value: {r:?}");
+    assert!(r.is_err(), "{ty:?}");
+    let v = o.get_single_vec(None, &d, b"a").unwrap();
+    assert_eq!(v.as_deref(), Some(&b"two"[..]), "{ty:?}");
+}
+
+/// A key that holds records exists for the insert of a single value, and the
+/// reverse, and a transaction with such an insert keeps what else it wrote.
+pub fn check_other_kind(c: &Container, ty: ObjectType, id: ObjectId) {
+    let o = c.object(id, OpenMode::ReadWrite).unwrap();
+    let key = |i: u64| {
+        if ty.dkey_is_u64() {
+            u64_key(i).to_vec()
+        } else {
+            format!("k{i}").into_bytes()
+        }
+    };
+    // The servers can refuse the other kind under a key also after a punch, so
+    // each kind has a key of its own.
+    let (records, single, other) = (key(1), key(2), key(3));
+    let first = [Recx::new(0, 3)];
+    let code = |r: Result<(), Error>| match r {
+        Ok(()) => "stored",
+        Err(e) => e.der().map_or("no DER code", |c| c.name()),
+    };
+    for (stored_records, in_tx, cond) in [false, true]
+        .into_iter()
+        .flat_map(|r| [(r, false), (r, true)])
+        .flat_map(|(r, t)| {
+            [
+                Cond::DKEY_INSERT,
+                Cond::DKEY_UPDATE,
+                Cond::AKEY_INSERT,
+                Cond::AKEY_UPDATE,
+            ]
+            .map(|cond| (r, t, cond))
+        })
+    {
+        let what = format!("{ty:?} {cond:?} over records: {stored_records}, in a tx: {in_tx}");
+        o.punch(None).unwrap();
+        let d = if stored_records { &records } else { &single };
+        match stored_records {
+            true => o.write_records(None, d, b"0", 1, 0, b"old"),
+            false => o.put_single(None, d, b"0", b"old"),
+        }
+        .unwrap();
+        let tx = in_tx.then(|| c.tx(TxMode::ReadWrite).unwrap());
+        o.put_single(tx.as_ref(), &other, b"0", b"kept").unwrap();
+        let mut u = o.update(d).cond(cond);
+        u = match stored_records {
+            true => u.single(b"0", b"new"),
+            false => u.records(b"0", 1, &first, b"new"),
+        };
+        if let Some(tx) = &tx {
+            u = u.tx(tx);
+        }
+        let r = code(u.execute());
+        let insert = cond == Cond::DKEY_INSERT || cond == Cond::AKEY_INSERT;
+        let end = match tx {
+            None => r,
+            Some(mut tx) => {
+                assert_eq!(r, if insert { "DER_EXIST" } else { "stored" }, "{what}");
+                let end = code(tx.commit());
+                tx.close().unwrap();
+                end
+            }
+        };
+        let want = match (insert, in_tx) {
+            (true, false) => "DER_EXIST",
+            (true, true) => "stored",
+            (false, _) => "DER_NO_PERM",
+        };
+        assert_eq!(end, want, "{what}");
+        let mut b = *b"---";
+        match stored_records {
+            true => o.read_records(None, d, b"0", 1, 0, &mut b).map(drop),
+            false => o.get_single(None, d, b"0", &mut b).map(drop),
+        }
+        .unwrap();
+        assert_eq!(&b, b"old", "{what}");
+        let kept = o.get_single_vec(None, &other, b"0").unwrap();
+        assert_eq!(kept.is_some(), !in_tx || insert, "{what}");
+    }
+    if ty != ObjectType::KvHashed {
+        return;
+    }
+    // A key-value call sees single values only, and replaces nothing else.
+    o.punch(None).unwrap();
+    let d = &records;
+    o.write_records(None, d, b"0", 1, 0, b"old").unwrap();
+    let kv = c.kv(id, OpenMode::ReadWrite).unwrap();
+    assert_eq!(code(kv.put(None, "k1", b"new")), "DER_NO_PERM");
+    let r = kv.put_if_absent(None, "k1", b"new");
+    assert_eq!(code(r.map(drop)), "DER_NO_PERM");
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    assert!(kv.put_if_absent(Some(&tx), "k1", b"new").unwrap());
+    assert_eq!(code(tx.commit()), "DER_NO_PERM");
+    tx.close().unwrap();
+    let mut b = *b"---";
+    o.read_records(None, d, b"0", 1, 0, &mut b).unwrap();
+    assert_eq!(&b, b"old");
+}
+
+/// Updates of `o`, an object with akeys and without keys, that the servers
+/// refuse: at once, or in a transaction at its commit, which stores nothing.
+pub fn check_refused_updates(c: &Container, o: &Object) {
+    let two = [Recx::new(0, 2)];
+    let name = |r: Result<(), Error>| r.unwrap_err().der().unwrap().name().to_string();
+    // An akey twice.
+    for i in 0..3 {
+        let twice = || {
+            let u = o.update(b"d");
+            match i {
+                0 => u.single(b"a", b"v").records(b"a", 1, &two, b"rr"),
+                1 => u.records(b"a", 1, &two, b"rr").single(b"a", b"v"),
+                _ => u.single(b"a", b"v").single(b"a", b"w"),
+            }
+        };
+        assert_eq!(name(twice().execute()), "DER_NO_PERM", "{i}");
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        o.put_single(Some(&tx), b"e", b"a", b"v").unwrap();
+        twice().tx(&tx).execute().unwrap();
+        assert_eq!(name(tx.commit()), "DER_NO_PERM", "{i}");
+        tx.close().unwrap();
+        assert_eq!(o.dkeys().unwrap().count(), 0, "{i}");
+    }
+    // Records of another size than those that are there, or that another writer
+    // stored before the commit.
+    o.write_records(None, b"d", b"a", 1, 0, b"one").unwrap();
+    let other_size = |tx, akey: &[u8]| o.write_records(tx, b"d", akey, 2, 8, b"22");
+    assert_eq!(name(other_size(None, b"a")), "DER_INVAL");
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    o.put_single(Some(&tx), b"e", b"a", b"v").unwrap();
+    other_size(Some(&tx), b"b").unwrap();
+    o.write_records(None, b"d", b"b", 1, 0, b"one").unwrap();
+    assert_eq!(name(tx.commit()), "DER_INVAL");
+    tx.close().unwrap();
+    for akey in [b"a", b"b"] {
+        let mut b = *b"---";
+        o.read_records(None, b"d", akey, 1, 0, &mut b).unwrap();
+        assert_eq!(&b, b"one");
+    }
+    assert_eq!(o.dkeys().unwrap().count(), 1);
+}
+
+/// The akeys of an object that has one value for a dkey are listed in a
+/// snapshot transaction only. `false`: other objects are listed in any.
+pub fn check_akey_listing_in_a_transaction(c: &Container, o: &Object, refused: bool) {
+    let what = o.id().object_type();
+    let ty = what.unwrap();
+    let (d, e) = match ty.dkey_is_u64() {
+        true => (u64_key(7).to_vec(), u64_key(8).to_vec()),
+        false => (b"d".to_vec(), b"e".to_vec()),
+    };
+    let (d, e) = (&d[..], &e[..]);
+    // A single value and records; the listing of an object with one value for a
+    // dkey shows the kind that belongs to its type.
+    let array = matches!(
+        ty,
+        ObjectType::Array | ObjectType::ArrayAttr | ObjectType::ArrayByte
+    );
+    let (single, records) = if array { (e, d) } else { (d, e) };
+    o.put_single(None, single, b"0", b"v").unwrap();
+    o.write_records(None, records, b"0", 1, 0, b"r").unwrap();
+    assert_eq!(o.dkeys().unwrap().count(), 2, "{what:?}");
+    assert_eq!(o.akeys(d).unwrap().count(), 1, "{what:?}");
+    let other = usize::from(!refused);
+    assert_eq!(o.akeys(e).unwrap().count(), other, "{what:?}");
+    let v = o.get_single_vec(None, single, b"0").unwrap();
+    assert_eq!(v.as_deref(), Some(&b"v"[..]), "{what:?}");
+    let mut b = *b"-";
+    o.read_records(None, records, b"0", 1, 0, &mut b).unwrap();
+    assert_eq!(&b, b"r", "{what:?}");
+    for mode in [TxMode::ReadWrite, TxMode::ReadOnly] {
+        let mut tx = c.tx(mode).unwrap();
+        match o.akeys_in(&tx, d) {
+            Ok(keys) => assert!(!refused && keys.count() == 1, "{what:?}"),
+            Err(e) => assert!(
+                refused && matches!(e, Error::Unsupported { .. }),
+                "{what:?}: {e}"
+            ),
+        }
+        tx.commit().unwrap();
+        tx.close().unwrap();
+    }
+    let s = c.create_snapshot().unwrap();
+    let tx = c.snapshot_tx(s.epoch).unwrap();
+    assert_eq!(o.akeys_in(&tx, d).unwrap().count(), 1, "{what:?}");
+    assert_eq!(o.akeys_in(&tx, e).unwrap().count(), other, "{what:?}");
+    tx.close().unwrap();
+    c.destroy_snapshot(s.epoch).unwrap();
 }

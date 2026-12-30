@@ -40,11 +40,18 @@
 //! they lose cells. When the zero cell of the new end cannot be allocated,
 //! `set_size` fails with `DER_NOMEM` and changes nothing.
 //!
-//! A transaction keeps a copy of every object it writes, made at its first
-//! write to the object, and its commit stores the copy as a whole. What was
-//! written into the object in between without the transaction, by another
-//! thread or an event queue, is lost then, also under other keys; DAOS keeps
-//! both.
+//! A commit makes the changes of the transaction over what other threads and
+//! event queues stored meanwhile, or none of them when one is refused. Of the
+//! conflicts that make DAOS ask for a restart it finds two: the transaction
+//! wrote something, and a key that a conditional fetch of it looked for is there
+//! at the commit and was not before, or the reverse; and it created an array that
+//! another one created first. The conditions of updates and punches,
+//! [`Kv::put_if_absent`](crate::Kv::put_if_absent) and
+//! [`Container::array_create`](crate::Container::array_create) rely on that.
+//!
+//! A punched key is gone at once. The servers keep its history for some time,
+//! and can refuse the other kind of value or records of another size under the
+//! key until then; here such an update is stored.
 //!
 //! Pool `"missing"` and containers whose name starts with `"missing"` do not
 //! exist (`-DER_NONEXIST`); containers whose name starts with `"plain"` exist
@@ -2233,7 +2240,7 @@ impl MemDfs {
             // completion, as the library uses them while it runs.
             "daos_kv_get" => {
                 let (size, buf) = (p.args[2] as *mut u64, p.args[3] as *mut u8);
-                return unsafe { self.daos.lock().kv_get(oh, none, key, size, buf) };
+                return unsafe { self.daos.lock().kv_get(oh, none, 0, key, size, buf) };
             }
             "daos_kv_put" => {
                 let (len, value) = (p.args[2], p.args[3] as *const u8);
@@ -3170,9 +3177,13 @@ unsafe impl Raw for MemDfs {
             return self.launch_kv(ev, "daos_kv_get", th, flags, args);
         }
         #[cfg(not(feature = "eq"))]
-        let _ = (ev, flags);
+        let _ = ev;
         // SAFETY: pointers from the caller.
-        unsafe { self.daos.lock().kv_get(oh, th, key, size, buf.cast()) }
+        unsafe {
+            self.daos
+                .lock()
+                .kv_get(oh, th, flags, key, size, buf.cast())
+        }
     }
 
     unsafe fn daos_kv_remove(
@@ -3222,18 +3233,18 @@ unsafe impl Raw for MemDfs {
         &self,
         coh: daos_handle_t,
         oid: daos_obj_id_t,
-        _th: daos_handle_t,
+        th: daos_handle_t,
         cell_size: u64,
         chunk_size: u64,
         oh: *mut daos_handle_t,
         _ev: *mut c_void,
     ) -> c_int {
-        if let Some(rc) = self.enter("daos_array_create") {
+        if let Some(rc) = self.enter_tx("daos_array_create", th) {
             return rc;
         }
         self.daos
             .lock()
-            .array_create(coh, oid, cell_size, chunk_size, oh)
+            .array_create(coh, oid, th, cell_size, chunk_size, oh)
     }
 
     unsafe fn daos_array_open(

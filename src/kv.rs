@@ -59,7 +59,7 @@ use crate::tx::{self, Tx};
 /// The akey under which `daos_kv_*` stores every value (`"0"`).
 pub const KV_AKEY: &[u8] = b"0";
 
-const DER_EXIST: i32 = -1004;
+const DER_NONEXIST: i32 = -1005;
 const DER_REC2BIG: i32 = -2013;
 
 /// An open key-value object. Cheap to clone; `Send + Sync`; every call
@@ -177,40 +177,51 @@ impl Kv {
         Ok(rc)
     }
 
-    fn put_flags(&self, tx: Option<&Tx<'_>>, key: &str, value: &[u8], flags: u64) -> Result<i32> {
+    /// Store `value` under `key` (`daos_kv_put`).
+    pub fn put(&self, tx: Option<&Tx<'_>>, key: &str, value: &[u8]) -> Result<()> {
         let k = ckey(key)?;
         check_value(value.len())?;
         let inner = &self.inner;
         // SAFETY: live handle (gate held in `call`); NUL-terminated key and
         // the caller's value, alive for the blocking call; libdaos only reads
         // them; ev NULL.
-        self.call(tx, true, |th| unsafe {
+        let rc = self.call(tx, true, |th| unsafe {
             inner.cont.backend.daos_kv_put(
                 inner.oh,
                 th,
-                flags,
+                0,
                 k.as_ptr(),
                 value.len() as u64,
                 value.as_ptr().cast(),
                 std::ptr::null_mut(),
             )
-        })
-    }
-
-    /// Store `value` under `key` (`daos_kv_put`).
-    pub fn put(&self, tx: Option<&Tx<'_>>, key: &str, value: &[u8]) -> Result<()> {
-        let rc = self.put_flags(tx, key, value, 0)?;
+        })?;
         put_result(&self.inner.cont.native, rc)
     }
 
-    /// Store `value` only when `key` does not exist
-    /// (`DAOS_COND_KEY_INSERT`); `false` when it exists.
+    /// Store `value` only when `key` does not exist; `false` when it exists.
+    ///
+    /// The key is looked for, and the value stored, in one transaction: `tx`, or
+    /// one that the call makes for itself and commits. In `tx` a key that the
+    /// same transaction wrote is not found. The conditional insert of DAOS is
+    /// not used; [`Cond`](crate::obj::Cond) tells why, and what the transaction
+    /// means for the errors.
+    ///
+    /// A key under which the object API stored records and not a single value is
+    /// not found either. The servers refuse to replace them (`DER_NO_PERM`): the
+    /// call fails, or the commit of `tx`.
     pub fn put_if_absent(&self, tx: Option<&Tx<'_>>, key: &str, value: &[u8]) -> Result<bool> {
-        match self.put_flags(tx, key, value, sys::DAOS_COND_KEY_INSERT)? {
-            0 => Ok(true),
-            DER_EXIST => Ok(false),
-            rc => Err(self.inner.cont.noted(Error::daos("daos_kv_put", rc))),
-        }
+        ckey(key)?;
+        check_value(value.len())?;
+        tx::within(tx, &self.inner.cont, |tx| {
+            // `DAOS_COND_KEY_GET`: also an empty value counts.
+            let flags = sys::DAOS_COND_DKEY_FETCH;
+            match self.raw_get(Some(tx), key, None, flags)?.0 {
+                0 => Ok(false),
+                DER_NONEXIST => self.put(Some(tx), key, value).map(|()| true),
+                rc => Err(self.inner.cont.noted(Error::daos("daos_kv_get", rc))),
+            }
+        })
     }
 
     /// One `daos_kv_get`: `buf` NULL for a size probe. Returns (rc, size).
@@ -219,6 +230,7 @@ impl Kv {
         tx: Option<&Tx<'_>>,
         key: &str,
         buf: Option<&mut [u8]>,
+        flags: u64,
     ) -> Result<(i32, u64)> {
         let k = ckey(key)?;
         let (ptr, mut size) = match buf {
@@ -233,7 +245,7 @@ impl Kv {
             inner.cont.backend.daos_kv_get(
                 inner.oh,
                 th,
-                0,
+                flags,
                 k.as_ptr(),
                 &mut size,
                 ptr,
@@ -245,7 +257,7 @@ impl Kv {
 
     /// Size of the value of `key`; `None` when absent (or empty).
     pub fn size(&self, tx: Option<&Tx<'_>>, key: &str) -> Result<Option<u64>> {
-        let (rc, size) = self.raw_get(tx, key, None)?;
+        let (rc, size) = self.raw_get(tx, key, None, 0)?;
         match get_result(&self.inner.cont.native, rc, size, None) {
             Ok(_) => Ok(None),
             Err(Error::BufferTooSmall { needed, .. }) => Ok(Some(needed)),
@@ -292,11 +304,11 @@ impl Kv {
         buf: &mut [u8],
     ) -> Result<Option<usize>> {
         let (rc, size, cap) = if buf.is_empty() {
-            let (rc, size) = self.raw_get(tx, key, None)?;
+            let (rc, size) = self.raw_get(tx, key, None, 0)?;
             (rc, size, None)
         } else {
             let cap = buf.len() as u64;
-            let (rc, size) = self.raw_get(tx, key, Some(buf))?;
+            let (rc, size) = self.raw_get(tx, key, Some(buf), 0)?;
             (rc, size, Some(cap))
         };
         get_result(&self.inner.cont.native, rc, size, cap)

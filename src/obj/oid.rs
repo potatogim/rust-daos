@@ -212,7 +212,8 @@ pub enum ObjectType {
     AkeyLexical,
     /// Lexical dkeys and akeys.
     MultiLexical,
-    /// Flat KV with hashed keys (the `daos::kv` API).
+    /// Flat KV with hashed keys (the `daos::kv` API). Has [one value for a
+    /// dkey](crate::obj#one-value-for-a-dkey), as all types from here on.
     KvHashed,
     /// Flat KV with integer keys (object API only, see `daos::kv`).
     KvUint64,
@@ -319,6 +320,11 @@ impl ObjectType {
             self,
             ObjectType::Array | ObjectType::ArrayAttr | ObjectType::ArrayByte
         )
+    }
+
+    /// The servers keep one value for a dkey, whatever the name of the akey.
+    pub(crate) fn one_value(self) -> bool {
+        self.is_kv() || self.is_array()
     }
 }
 

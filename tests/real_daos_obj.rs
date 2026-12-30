@@ -1150,6 +1150,378 @@ fn objects() {
     assert_eq!(o.dkeys().unwrap().count(), 0);
 }
 
+/// The conditions of an update, on objects whose servers keep the values
+/// under akeys and on objects of the types that have one value for a dkey.
+fn update_conditions() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    for ty in [
+        ObjectType::MultiHashed,
+        ObjectType::KvHashed,
+        ObjectType::ArrayByte,
+    ] {
+        for in_tx in [false, true] {
+            println!("{ty:?}, in a transaction: {in_tx}");
+            let id = oid(&c, ty, ObjectClass::UNKNOWN);
+            let o = c.object(id, OpenMode::ReadWrite).unwrap();
+            check_conditions(&c, &o, in_tx, ty == ObjectType::MultiHashed);
+        }
+    }
+    c.close(T).unwrap();
+}
+
+/// The same on an erasure-code object.
+fn multi_engine_update_conditions_on_erasure_code() {
+    let (_e, pool) = setup();
+    require_engines(&pool, 3, "EC_2P1G1");
+    let tc = TestCont::create(
+        &pool,
+        "",
+        ContainerCreate::new()
+            .redundancy_factor(1)
+            .redundancy_level(RedundancyLevel::Rank),
+    );
+    let c = tc.open();
+    for in_tx in [false, true] {
+        let id = oid(&c, ObjectType::MultiHashed, ObjectClass::EC_2P1G1);
+        let o = c.object(id, OpenMode::ReadWrite).unwrap();
+        check_conditions(&c, &o, in_tx, true);
+        // The records of `a` are on one data shard. The insert names records on
+        // the other one first, of `a` and of an akey that does not exist.
+        let cell = 1 << 20;
+        let (first, second) = ([Recx::new(0, 3)], [Recx::new(cell, 3)]);
+        let array = oid(&c, ObjectType::ArrayByte, ObjectClass::EC_2P1G1);
+        let array = c.object(array, OpenMode::ReadWrite).unwrap();
+        let int = u64_key(1);
+        type Item<'a> = (&'a [u8], &'a [Recx]);
+        let one: &[Item<'_>] = &[(b"a", &first)];
+        let two: &[Item<'_>] = &[(b"b", &first), (b"a", &second)];
+        for (o, d, items) in [(&o, &b"d"[..], one), (&o, b"d", two), (&array, &int, one)] {
+            for cond in [Cond::DKEY_INSERT, Cond::AKEY_INSERT] {
+                let what = format!("{cond:?} of {} akeys, in a tx: {in_tx}", items.len());
+                o.punch(None).unwrap();
+                o.write_records(None, d, b"a", 1, cell, b"old").unwrap();
+                let tx = in_tx.then(|| c.tx(TxMode::ReadWrite).unwrap());
+                let mut u = o.update(d).cond(cond);
+                for (akey, recxs) in items {
+                    u = u.records(akey, 1, recxs, b"new");
+                }
+                if let Some(tx) = &tx {
+                    u = u.tx(tx);
+                }
+                let r = u.execute();
+                assert!(
+                    matches!(&r, Err(e) if e.is_already_exists()),
+                    "{what}: {r:?}"
+                );
+                if let Some(mut tx) = tx {
+                    tx.commit().unwrap();
+                    tx.close().unwrap();
+                }
+                let mut b = *b"---";
+                o.read_records(None, d, b"a", 1, cell, &mut b).unwrap();
+                assert_eq!(&b, b"old", "{what}");
+            }
+        }
+        for ty in [ObjectType::MultiHashed, ObjectType::ArrayByte] {
+            check_other_kind(&c, ty, oid(&c, ty, ObjectClass::EC_2P1G1));
+        }
+        check_array_create(&c, ObjectClass::EC_2P1G1);
+    }
+    c.close(T).unwrap();
+}
+
+/// Servers of DAOS 2.6.0 to 2.8.1 take a key for absent that one transaction
+/// removed and wrote again (DAOS-20232).
+fn conditions_on_replaced_keys() {
+    const N: usize = 20;
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let object = |ty| {
+        c.object(oid(&c, ty, ObjectClass::UNKNOWN), OpenMode::ReadWrite)
+            .unwrap()
+    };
+    let kv = c
+        .kv(
+            oid(&c, ObjectType::KvHashed, ObjectClass::UNKNOWN),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    let (many, one) = (
+        object(ObjectType::MultiHashed),
+        object(ObjectType::KvHashed),
+    );
+    for i in 0..N {
+        let key = format!("k{i}");
+        let k = key.as_bytes();
+        // `many` has the key as a dkey and as an akey.
+        let put = |tx: Option<&daos::Tx<'_>>, v: &[u8]| {
+            kv.put(tx, &key, v)?;
+            one.put_single(tx, k, KV_AKEY, v)?;
+            many.put_single(tx, k, b"a", v)?;
+            many.put_single(tx, b"d", k, v)
+        };
+        put(None, b"old").unwrap();
+        c.transaction(TxMode::ReadWrite, |tx| {
+            kv.remove(Some(tx), &key)?;
+            one.punch_dkeys(Some(tx), &[k])?;
+            many.punch_dkeys(Some(tx), &[k])?;
+            many.punch_akeys(Some(tx), b"d", &[k])?;
+            put(Some(tx), b"new")
+        })
+        .unwrap();
+        for in_tx in [false, true] {
+            let tx = in_tx.then(|| c.tx(TxMode::ReadWrite).unwrap());
+            let tx = tx.as_ref();
+            assert!(!kv.put_if_absent(tx, &key, b"lost").unwrap());
+            for (o, dkey, akey, cond) in [
+                (&one, k, KV_AKEY, Cond::DKEY_INSERT),
+                (&one, k, KV_AKEY, Cond::AKEY_INSERT),
+                (&many, k, b"a", Cond::DKEY_INSERT),
+                (&many, b"d", k, Cond::AKEY_INSERT),
+            ] {
+                let mut u = o.update(dkey).single(akey, b"lost").cond(cond);
+                if let Some(tx) = tx {
+                    u = u.tx(tx);
+                }
+                let r = u.execute();
+                assert!(
+                    matches!(&r, Err(e) if e.is_already_exists()),
+                    "{key} {cond:?}: {r:?}"
+                );
+            }
+        }
+        let new = Some(b"new".to_vec());
+        assert_eq!(kv.get(None, &key).unwrap(), new);
+        assert_eq!(one.get_single_vec(None, k, KV_AKEY).unwrap(), new);
+        assert_eq!(many.get_single_vec(None, k, b"a").unwrap(), new);
+        assert_eq!(many.get_single_vec(None, b"d", k).unwrap(), new);
+        // They are found for a punch as well.
+        one.punch_dkey_with(None, Cond::PUNCH, k).unwrap();
+        many.punch_dkey_with(None, Cond::PUNCH, k).unwrap();
+        many.punch_akeys_with(None, Cond::PUNCH, b"d", &[k])
+            .unwrap();
+        for (o, dkey, akey) in [(&one, k, KV_AKEY), (&many, k, b"a"), (&many, b"d", k)] {
+            assert_eq!(o.get_single_vec(None, dkey, akey).unwrap(), None);
+        }
+    }
+    c.close(T).unwrap();
+}
+
+/// A condition on the dkey alone, in a transaction, on objects with one value
+/// for a dkey: a request of libdaos that names no akey ends the engine there
+/// (DAOS-20014).
+fn dkey_conditions_in_a_transaction() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let kv = c
+        .kv(
+            oid(&c, ObjectType::KvHashed, ObjectClass::UNKNOWN),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    kv.put(None, "there", b"old").unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    assert!(!kv.put_if_absent(Some(&tx), "there", b"new").unwrap());
+    assert!(kv.put_if_absent(Some(&tx), "new", b"new").unwrap());
+    // The transaction does not find what it wrote itself.
+    assert!(kv.put_if_absent(Some(&tx), "new", b"newer").unwrap());
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(kv.get(None, "there").unwrap().unwrap(), b"old");
+    assert_eq!(kv.get(None, "new").unwrap().unwrap(), b"newer");
+
+    for ty in [
+        ObjectType::KvHashed,
+        ObjectType::KvUint64,
+        ObjectType::ArrayByte,
+        ObjectType::MultiHashed,
+    ] {
+        let o = c
+            .object(oid(&c, ty, ObjectClass::UNKNOWN), OpenMode::ReadWrite)
+            .unwrap();
+        for in_tx in [false, true] {
+            check_conditional_punches(&c, &o, in_tx);
+        }
+    }
+    c.close(T).unwrap();
+}
+
+/// A key exists whatever kind of value it holds.
+fn a_key_with_the_other_kind_of_value_exists() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    for ty in [
+        ObjectType::MultiHashed,
+        ObjectType::KvHashed,
+        ObjectType::ArrayByte,
+    ] {
+        println!("{ty:?}");
+        check_other_kind(&c, ty, oid(&c, ty, ObjectClass::UNKNOWN));
+    }
+    c.close(T).unwrap();
+}
+
+fn updates_that_the_servers_refuse() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let id = oid(&c, ObjectType::MultiHashed, ObjectClass::UNKNOWN);
+    check_refused_updates(&c, &c.object(id, OpenMode::ReadWrite).unwrap());
+    c.close(T).unwrap();
+}
+
+/// `array_create` leaves an array alone, also one whose sizes a transaction
+/// removed and wrote again, and one of several threads creates a new one.
+fn an_array_is_created_once() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    check_array_create(&c, ObjectClass::UNKNOWN);
+    c.close(T).unwrap();
+}
+
+fn check_array_create(c: &Container, class: ObjectClass) {
+    // libdaos keeps the sizes under this dkey and akey.
+    let (d, akey) = (u64_key(0), b"0");
+    for i in 0..20u64 {
+        let id = oid(c, ObjectType::Array, class);
+        let a = c.array_create(id, 4, 1024).unwrap();
+        a.write_at(None, 0, b"data").unwrap();
+        let o = c.object(id, OpenMode::ReadWrite).unwrap();
+        let sizes = o.get_single_vec(None, &d, akey).unwrap().unwrap();
+        c.transaction(TxMode::ReadWrite, |tx| {
+            o.punch_dkeys(Some(tx), &[&d])?;
+            o.put_single(Some(tx), &d, akey, &sizes)
+        })
+        .unwrap();
+        let r = c.array_create(id, 1, 64).map(drop);
+        assert!(matches!(&r, Err(e) if e.is_already_exists()), "{i}: {r:?}");
+        let a = c.array_open(id, OpenMode::ReadOnly).unwrap();
+        assert_eq!((a.cell_size(), a.chunk_size()), (4, 1024), "{i}");
+        let mut b = [0u8; 4];
+        a.read_at(None, 0, &mut b).unwrap();
+        assert_eq!(&b, b"data", "{i}");
+        // A new one.
+        let id = oid(c, ObjectType::Array, class);
+        let start = Barrier::new(4);
+        let made: Vec<u64> = std::thread::scope(|s| {
+            let threads: Vec<_> = (1..=4u64)
+                .map(|cell| {
+                    let (c, start) = (&c, &start);
+                    s.spawn(move || {
+                        start.wait();
+                        match c.array_create(id, cell, 16) {
+                            Ok(a) => Some(a.cell_size()),
+                            Err(e) if e.is_already_exists() => None,
+                            Err(e) => panic!("{e}"),
+                        }
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .filter_map(|t| t.join().unwrap())
+                .collect()
+        });
+        let a = c.array_open(id, OpenMode::ReadOnly).unwrap();
+        assert_eq!(made, [a.cell_size()], "{i}");
+    }
+}
+
+/// Objects of the key-value and array types have one value for a dkey.
+fn one_value_for_a_dkey() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    for ty in [
+        ObjectType::KvHashed,
+        ObjectType::KvUint64,
+        ObjectType::KvLexical,
+        ObjectType::ArrayByte,
+    ] {
+        println!("{ty:?}");
+        let id = oid(&c, ty, ObjectClass::UNKNOWN);
+        check_one_value(&c.object(id, OpenMode::ReadWrite).unwrap());
+        let id = oid(&c, ty, ObjectClass::UNKNOWN);
+        let o = c.object(id, OpenMode::ReadWrite).unwrap();
+        check_akey_listing_in_a_transaction(&c, &o, true);
+    }
+    let id = oid(&c, ObjectType::MultiHashed, ObjectClass::UNKNOWN);
+    let o = c.object(id, OpenMode::ReadWrite).unwrap();
+    check_akey_listing_in_a_transaction(&c, &o, false);
+    c.close(T).unwrap();
+}
+
+/// Of several threads that insert a key in transactions of their own one stores
+/// it, and none loses what it put under another key.
+fn concurrent_inserts() {
+    const KEYS: usize = 40;
+    const THREADS: u8 = 6;
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let id = oid(&c, ObjectType::KvHashed, ObjectClass::UNKNOWN);
+    let many = oid(&c, ObjectType::MultiHashed, ObjectClass::UNKNOWN);
+    let start = Barrier::new(THREADS.into());
+    let won: Vec<(usize, Option<u8>)> = thread::scope(|s| {
+        let threads: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let (c, start) = (&c, &start);
+                s.spawn(move || {
+                    let kv = c.kv(id, OpenMode::ReadWrite).unwrap();
+                    let o = c.object(many, OpenMode::ReadWrite).unwrap();
+                    let mine = [t];
+                    let mut won = Vec::new();
+                    for i in 0..KEYS {
+                        start.wait();
+                        kv.put(None, &format!("own-{t}-{i}"), &[t]).unwrap();
+                        let key = format!("k{i}");
+                        if kv.put_if_absent(None, &key, &[t]).unwrap() {
+                            won.push((i, Some(t)));
+                        }
+                        let u = o.update(b"d").single(key.as_bytes(), &mine);
+                        match u.cond(Cond::AKEY_INSERT).execute() {
+                            Ok(()) => won.push((KEYS + i, Some(t))),
+                            Err(e) => assert!(e.is_already_exists(), "{key}: {e}"),
+                        }
+                    }
+                    won
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect()
+    });
+    let kv = c.kv(id, OpenMode::ReadWrite).unwrap();
+    let o = c.object(many, OpenMode::ReadWrite).unwrap();
+    for i in 0..KEYS {
+        let key = format!("k{i}");
+        for (n, stored) in [
+            (i, kv.get(None, &key).unwrap()),
+            (
+                KEYS + i,
+                o.get_single_vec(None, b"d", key.as_bytes()).unwrap(),
+            ),
+        ] {
+            let by: Vec<_> = won.iter().filter(|w| w.0 == n).map(|w| w.1).collect();
+            assert_eq!(by, [stored.map(|v| v[0])], "{key}");
+        }
+    }
+    assert_eq!(
+        kv.keys().unwrap().count(),
+        KEYS * (usize::from(THREADS) + 1)
+    );
+    drop((kv, o));
+    c.close(T).unwrap();
+}
+
 /// Correctness of key enumeration on a populated object. Inserts run on
 /// several threads sharing one `Object`, which also covers concurrent updates
 /// on one handle. `RUST_DAOS_ENUM_KEYS` raises the key count (default 2,000;
@@ -4565,6 +4937,23 @@ fn main() {
         ),
         case("shared_connection_handles", shared_connection_handles),
         case("objects", objects),
+        case("update_conditions", update_conditions),
+        case("conditions_on_replaced_keys", conditions_on_replaced_keys),
+        case(
+            "dkey_conditions_in_a_transaction",
+            dkey_conditions_in_a_transaction,
+        ),
+        case(
+            "a_key_with_the_other_kind_of_value_exists",
+            a_key_with_the_other_kind_of_value_exists,
+        ),
+        case(
+            "updates_that_the_servers_refuse",
+            updates_that_the_servers_refuse,
+        ),
+        case("an_array_is_created_once", an_array_is_created_once),
+        case("one_value_for_a_dkey", one_value_for_a_dkey),
+        case("concurrent_inserts", concurrent_inserts),
         case("enumeration", enumeration),
         case("integer_keys_and_types", integer_keys_and_types),
         case(
@@ -4579,6 +4968,10 @@ fn main() {
         case(
             "multi_engine_record_extent_on_erasure_code",
             multi_engine_record_extent_on_erasure_code,
+        ),
+        case(
+            "multi_engine_update_conditions_on_erasure_code",
+            multi_engine_update_conditions_on_erasure_code,
         ),
         case(
             "helper_dkey_query_of_a_wide_object",

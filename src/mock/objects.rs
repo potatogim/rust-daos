@@ -5,10 +5,11 @@
 //! arrays, transactions and snapshots.
 //!
 //! Model: per container a map from object id to dkeys, akeys and values
-//! (single values, or records by index). Transactions write to a copy of
-//! the objects they touch and publish them at commit (the whole object, the
-//! last writer wins, also over writes to other keys that ended meanwhile; a
-//! conflict is simulated with fault injection on `daos_tx_commit`). A
+//! (single values, or records by index). Transactions keep their changes and
+//! make them at the commit, over what other writers stored meanwhile. The
+//! commit asks for a restart when a key that a conditional fetch of the
+//! transaction looked for came or went; any other conflict is simulated with
+//! fault injection on `daos_tx_commit`. A
 //! snapshot is a copy of the container's objects. Arrays keep cells by index;
 //! byte arrays zero holes and fill the read counters, other arrays leave
 //! holes untouched and write garbage into the counters, so a crate that
@@ -134,6 +135,57 @@ const DER_ALREADY: c_int = 1008;
 const DER_NOMEM: c_int = 1009;
 const DER_TX_RESTART: c_int = 2025;
 
+/// A change to an object. It returns 0, or the error with which the servers
+/// refuse it, and then has changed nothing.
+type Change = Box<dyn Fn(&mut ObjData) -> c_int + Send>;
+
+/// What a transaction wrote to one object.
+pub(super) struct Staged {
+    /// The object as it was at the first write, with the changes.
+    copy: ObjData,
+    /// The epoch the object had then.
+    base: Option<u64>,
+    changes: Vec<Change>,
+    /// The error of the first change that was refused, or 0. The commit fails
+    /// with it.
+    refused: c_int,
+}
+
+/// A key that a conditional fetch looks for.
+pub(super) struct Look {
+    oid: (u64, u64),
+    dkey: Vec<u8>,
+    akey: Vec<u8>,
+    /// Whether the condition is on the dkey, and not on the akey.
+    on_dkey: bool,
+    /// The kind of value that is asked for (`DAOS_IOD_*`).
+    kind: u32,
+}
+
+impl Look {
+    /// Whether the key is in `o`. An akey with a value of the other kind is not
+    /// found, nor is a dkey that has one value and holds the other kind.
+    ///
+    /// On an object of an erasure-code class a request for records goes to one
+    /// data shard. It is taken here for one without the dkey, and then a shard
+    /// is asked that looks for the akey as well.
+    fn finds(&self, o: Option<&ObjData>) -> bool {
+        let Some(akeys) = o.and_then(|o| o.dkeys.get(&self.dkey)) else {
+            return false;
+        };
+        let of_kind = |v: &Value| match v {
+            Value::Single(_) => self.kind == sys::DAOS_IOD_SINGLE,
+            Value::Records(..) => self.kind == sys::DAOS_IOD_ARRAY,
+        };
+        let ec = crate::obj::ObjectId::new(self.oid.0, self.oid.1).is_erasure_coded();
+        match self.on_dkey {
+            true if one_value(self.oid) => akeys.values().any(of_kind),
+            true if !ec || self.kind == sys::DAOS_IOD_SINGLE => true,
+            _ => akeys.get(&self.akey).is_some_and(of_kind),
+        }
+    }
+}
+
 pub(super) struct TxHandle {
     pub(super) cont: [u8; 16],
     /// The container handle it was opened with.
@@ -141,8 +193,10 @@ pub(super) struct TxHandle {
     pub(super) status: TxStatus,
     pub(super) read_only: bool,
     pub(super) snapshot: Option<u64>,
-    /// Copies of the objects this transaction wrote.
-    pub(super) writes: Store,
+    /// What this transaction wrote, by object.
+    pub(super) writes: HashMap<(u64, u64), Staged>,
+    /// What its conditional fetches looked for, and whether it was there.
+    pub(super) looks: Vec<(Look, bool)>,
     pub(super) epoch: u64,
 }
 
@@ -212,6 +266,27 @@ fn dkey_int(oid: (u64, u64)) -> bool {
 
 fn akey_int(oid: (u64, u64)) -> bool {
     matches!(otype(oid), 3 | 4)
+}
+
+/// The types that have one value for a dkey, a listing shows its akey as "0".
+fn one_value(oid: (u64, u64)) -> bool {
+    matches!(otype(oid), 8..=13)
+}
+
+/// Whether a listing shows the value of a dkey: the servers look for records on
+/// the array types and for a single value on the key-value types.
+fn listed(oid: (u64, u64), akeys: &BTreeMap<Vec<u8>, Value>) -> bool {
+    let array = matches!(otype(oid), 11..=13);
+    let of_type = |v: &Value| matches!(v, Value::Records(..)) == array;
+    !one_value(oid) || akeys.values().all(of_type)
+}
+
+/// The name under which a value is kept.
+fn kept_akey(oid: (u64, u64), akey: Vec<u8>) -> Vec<u8> {
+    match one_value(oid) {
+        true => b"0".to_vec(),
+        false => akey,
+    }
 }
 
 /// Bytes of a key iov. Integer keys must be 8 bytes at an aligned address.
@@ -286,32 +361,87 @@ impl DaosInner {
         }
     }
 
-    /// The object for a write: the transaction's copy, or the container's.
-    fn write_view(&mut self, th: daos_handle_t, cont: [u8; 16], oid: (u64, u64)) -> &mut ObjData {
+    /// Change an object: in the transaction, or for good.
+    fn change(
+        &mut self,
+        th: daos_handle_t,
+        cont: [u8; 16],
+        oid: (u64, u64),
+        f: impl Fn(&mut ObjData) + Send + 'static,
+    ) {
+        self.try_change(th, cont, oid, move |o| {
+            f(o);
+            0
+        });
+    }
+
+    /// [`change`](Self::change) with one that can be refused: at once, or in a
+    /// transaction at its commit.
+    fn try_change(
+        &mut self,
+        th: daos_handle_t,
+        cont: [u8; 16],
+        oid: (u64, u64),
+        f: impl Fn(&mut ObjData) -> c_int + Send + 'static,
+    ) -> c_int {
         self.objs.epoch += 1;
         let epoch = self.objs.epoch;
-        let o = if th.cookie != 0 {
-            let store = self.objs.conts.entry(cont).or_default();
-            let current = store.objects.get(&oid).cloned();
-            let t = self
-                .objs
-                .txs
-                .get_mut(&th.cookie)
-                .expect("checked by tx_check");
-            t.writes
-                .entry(oid)
-                .or_insert_with(|| current.unwrap_or_default())
-        } else {
-            self.objs
-                .conts
-                .entry(cont)
-                .or_default()
-                .objects
-                .entry(oid)
-                .or_default()
-        };
-        o.epoch = epoch;
-        o
+        let objects = &mut self.objs.conts.entry(cont).or_default().objects;
+        if th.cookie == 0 {
+            let o = objects.entry(oid).or_default();
+            let rc = f(o);
+            if rc != 0 {
+                return rc;
+            }
+            o.epoch = epoch;
+            return 0;
+        }
+        let t = self
+            .objs
+            .txs
+            .get_mut(&th.cookie)
+            .expect("checked by tx_check");
+        let s = t.writes.entry(oid).or_insert_with(|| {
+            let current = objects.get(&oid);
+            Staged {
+                copy: current.cloned().unwrap_or_default(),
+                base: current.map(|o| o.epoch),
+                changes: Vec::new(),
+                refused: 0,
+            }
+        });
+        let rc = f(&mut s.copy);
+        if s.refused == 0 {
+            s.refused = rc;
+        }
+        s.copy.epoch = epoch;
+        s.changes.push(Box::new(f));
+        0
+    }
+
+    /// The object as a write in `th` builds on it.
+    fn written(&self, th: daos_handle_t, cont: [u8; 16], oid: (u64, u64)) -> Option<&ObjData> {
+        let staged = self
+            .objs
+            .txs
+            .get(&th.cookie)
+            .and_then(|t| t.writes.get(&oid));
+        match staged {
+            Some(s) => Some(&s.copy),
+            None => self.objs.conts.get(&cont)?.objects.get(&oid),
+        }
+    }
+
+    /// Look for a key as a conditional fetch does. A transaction keeps the
+    /// answer for its commit.
+    fn look(&mut self, th: daos_handle_t, cont: [u8; 16], look: Look) -> bool {
+        let found = look.finds(self.read_view(th, cont, look.oid));
+        if let Some(t) = self.objs.txs.get_mut(&th.cookie) {
+            if t.snapshot.is_none() {
+                t.looks.push((look, found));
+            }
+        }
+        found
     }
 
     /// The container of a handle the servers know.
@@ -483,6 +613,7 @@ impl DaosInner {
                 Ok(a) => a,
                 Err(rc) => return rc,
             };
+            let a = kept_akey(oid, a);
             let exists_a = self
                 .read_view(th, cont, oid)
                 .and_then(|o| o.dkeys.get(&d))
@@ -520,34 +651,41 @@ impl DaosInner {
         self.objs
             .bytes_written
             .fetch_add(stored as u64, Ordering::Relaxed);
-        let o = self.write_view(th, cont, oid);
-        let akeys = o.dkeys.entry(d).or_default();
-        for (a, recs, data) in puts {
-            match recs {
-                None => {
-                    akeys.insert(a, Value::Single(data));
+        self.try_change(th, cont, oid, move |o| {
+            // The servers refuse an akey that is named twice, one kind of value
+            // in the place of the other, and records of another size.
+            let there = o.dkeys.get(&d);
+            for (i, (a, recs, _)) in puts.iter().enumerate() {
+                if puts[..i].iter().any(|(b, ..)| a == b) {
+                    return -DER_NO_PERM;
                 }
-                Some((size, recxs)) => {
-                    let v = akeys
-                        .entry(a)
-                        .or_insert_with(|| Value::Records(size, BTreeMap::new()));
-                    if let Value::Single(_) = v {
-                        *v = Value::Records(size, BTreeMap::new());
-                    }
-                    if let Value::Records(_, m) = v {
-                        let mut off = 0usize;
-                        for r in recxs {
-                            for k in 0..r.rx_nr {
-                                let s = size as usize;
-                                m.insert(r.rx_idx + k, data[off..off + s].to_vec());
-                                off += s;
-                            }
+                match (there.and_then(|m| m.get(a)), recs) {
+                    (None, _) | (Some(Value::Single(_)), None) => {}
+                    (Some(Value::Records(old, _)), Some((new, _))) if old == new => {}
+                    (Some(Value::Records(..)), Some(_)) => return -DER_INVAL,
+                    _ => return -DER_NO_PERM,
+                }
+            }
+            let akeys = o.dkeys.entry(d.clone()).or_default();
+            for (a, recs, data) in &puts {
+                let Some((size, recxs)) = recs else {
+                    akeys.insert(a.clone(), Value::Single(data.clone()));
+                    continue;
+                };
+                let v = akeys
+                    .entry(a.clone())
+                    .or_insert_with(|| Value::Records(*size, BTreeMap::new()));
+                if let Value::Records(_, m) = v {
+                    let mut records = data.chunks_exact(*size as usize);
+                    for r in recxs {
+                        for (k, record) in (r.rx_idx..r.rx_idx + r.rx_nr).zip(&mut records) {
+                            m.insert(k, record.to_vec());
                         }
                     }
                 }
             }
-        }
-        0
+            0
+        })
     }
 
     pub(super) unsafe fn obj_fetch(
@@ -578,15 +716,27 @@ impl DaosInner {
             .read_view(th, cont, oid)
             .and_then(|o| o.dkeys.get(&d))
             .cloned();
-        if flags & sys::DAOS_COND_DKEY_FETCH != 0 && akeys.is_none() {
-            return -DER_NONEXIST;
+        if flags & sys::DAOS_COND_DKEY_FETCH != 0 {
+            // SAFETY: at least one iod from the caller.
+            let iod = unsafe { &*iods };
+            let name = match unsafe { key_bytes(&iod.iod_name, aint) } {
+                Ok(a) => a,
+                Err(e) => return e,
+            };
+            let look = Look {
+                oid,
+                dkey: d.clone(),
+                akey: kept_akey(oid, name),
+                on_dkey: true,
+                kind: iod.iod_type,
+            };
+            if !self.look(th, cont, look) {
+                return -DER_NONEXIST;
+            }
         }
         let mut rc = 0;
         // Bytes are counted as they are copied: a later key of the same
         // call can still fail it.
-        let count = |n: usize| {
-            self.objs.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
-        };
         for i in 0..nr as usize {
             // SAFETY: nr iods (and sgls when not NULL) from the caller.
             let iod = unsafe { &mut *iods.add(i) };
@@ -594,10 +744,23 @@ impl DaosInner {
                 Ok(a) => a,
                 Err(e) => return e,
             };
-            let v = akeys.as_ref().and_then(|m| m.get(&a));
-            if flags & sys::DAOS_COND_AKEY_FETCH != 0 && v.is_none() {
-                return -DER_NONEXIST;
+            let a = kept_akey(oid, a);
+            if flags & sys::DAOS_COND_AKEY_FETCH != 0 {
+                let look = Look {
+                    oid,
+                    dkey: d.clone(),
+                    akey: a.clone(),
+                    on_dkey: false,
+                    kind: iod.iod_type,
+                };
+                if !self.look(th, cont, look) {
+                    return -DER_NONEXIST;
+                }
             }
+            let v = akeys.as_ref().and_then(|m| m.get(&a));
+            let count = |n: usize| {
+                self.objs.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+            };
             match iod.iod_type {
                 sys::DAOS_IOD_SINGLE => {
                     let value: &[u8] = match v {
@@ -669,6 +832,10 @@ impl DaosInner {
             Ok(v) => v,
             Err(rc) => return rc,
         };
+        // Where the servers have no akeys, they punch none.
+        if akeys.is_some() && one_value(oid) {
+            return -DER_INVAL;
+        }
         let dint = dkey_int(oid);
         let aint = matches!(otype(oid), 3 | 4);
         let mut dk = Vec::new();
@@ -709,30 +876,30 @@ impl DaosInner {
                 return -DER_NONEXIST;
             }
         }
-        let o = self.write_view(th, cont, oid);
-        match (dkeys, parent) {
-            (None, None) => {
+        let whole = dkeys.is_none();
+        self.change(th, cont, oid, move |o| match &parent {
+            None if whole => {
                 o.dkeys.clear();
                 o.cells.clear();
                 o.chunks.clear();
                 o.size = 0;
             }
-            (Some(_), _) => {
-                for d in dk {
-                    o.dkeys.remove(&d);
-                }
-            }
-            (None, Some(p)) => {
-                if let Some(m) = o.dkeys.get_mut(&p) {
-                    for a in ak {
-                        m.remove(&a);
+            Some(p) if whole => {
+                if let Some(m) = o.dkeys.get_mut(p) {
+                    for a in &ak {
+                        m.remove(a);
                     }
                     if m.is_empty() {
-                        o.dkeys.remove(&p);
+                        o.dkeys.remove(p);
                     }
                 }
             }
-        }
+            _ => {
+                for d in &dk {
+                    o.dkeys.remove(d);
+                }
+            }
+        });
         0
     }
 
@@ -786,6 +953,8 @@ impl DaosInner {
         }
         let max = *nr as usize;
         let view = self.read_view(th, cont, oid);
+        let akeys = dkey.as_ref().and_then(|d| view?.dkeys.get(d));
+        let akeys = akeys.filter(|m| listed(oid, m));
         // Of many keys libdaos asks each shard for a part, with a part of
         // the buffer. It ends the process in an assertion when that part has
         // no bytes, and a key that does not fit it is too big.
@@ -797,7 +966,7 @@ impl DaosInner {
             assert!(part > 0, "{cap} bytes for {shards} shards");
             let first = match &dkey {
                 None => view.and_then(|o| listing::next_key(anchor, o.dkeys.keys())),
-                Some(d) => view.and_then(|o| listing::next_key(anchor, o.dkeys.get(d)?.keys())),
+                Some(_) => akeys.and_then(|m| listing::next_key(anchor, m.keys())),
             };
             if let Some(key) = first.filter(|k| k.len() > part) {
                 // SAFETY: at least one descriptor.
@@ -811,7 +980,7 @@ impl DaosInner {
                 Some(m) => listings.page(anchor, m.keys(), max, cap),
                 None => listings.page(anchor, std::iter::empty(), max, cap),
             },
-            Some(d) => match view.and_then(|o| o.dkeys.get(d)) {
+            Some(_) => match akeys {
                 Some(m) => listings.page(anchor, m.keys(), max, cap),
                 None => listings.page(anchor, std::iter::empty(), max, cap),
             },
@@ -1043,18 +1212,22 @@ impl DaosInner {
         self.objs
             .bytes_written
             .fetch_add(v.len() as u64, Ordering::Relaxed);
-        let o = self.write_view(th, cont, oid);
-        o.dkeys
-            .entry(k)
-            .or_default()
-            .insert(b"0".to_vec(), Value::Single(v));
-        0
+        self.try_change(th, cont, oid, move |o| {
+            let akeys = o.dkeys.entry(k.clone()).or_default();
+            // As for an update.
+            if let Some(Value::Records(..)) = akeys.get(&b"0"[..]) {
+                return -DER_NO_PERM;
+            }
+            akeys.insert(b"0".to_vec(), Value::Single(v.clone()));
+            0
+        })
     }
 
     pub(super) unsafe fn kv_get(
         &mut self,
         oh: daos_handle_t,
         th: daos_handle_t,
+        flags: u64,
         key: *const c_char,
         size: *mut u64,
         buf: *mut u8,
@@ -1068,12 +1241,25 @@ impl DaosInner {
         }
         // SAFETY: from the caller.
         let k = unsafe { CStr::from_ptr(key) }.to_bytes().to_vec();
-        let v: Vec<u8> = match self
+        let akeys = self
             .read_view(th, cont, oid)
             .and_then(|o| o.dkeys.get(&k))
-            .and_then(|m| m.get(&b"0"[..]))
-        {
-            Some(Value::Single(v)) => v.clone(),
+            .cloned();
+        // `DAOS_COND_KEY_GET`.
+        if flags & sys::DAOS_COND_DKEY_FETCH != 0 {
+            let look = Look {
+                oid,
+                dkey: k.clone(),
+                akey: b"0".to_vec(),
+                on_dkey: true,
+                kind: sys::DAOS_IOD_SINGLE,
+            };
+            if !self.look(th, cont, look) {
+                return -DER_NONEXIST;
+            }
+        }
+        let v = match akeys.and_then(|mut m| m.remove(&b"0"[..])) {
+            Some(Value::Single(v)) => v,
             _ => Vec::new(),
         };
         // SAFETY: in/out size and a buffer of *size bytes.
@@ -1109,7 +1295,9 @@ impl DaosInner {
         }
         // SAFETY: from the caller.
         let k = unsafe { CStr::from_ptr(key) }.to_bytes().to_vec();
-        self.write_view(th, cont, oid).dkeys.remove(&k);
+        self.change(th, cont, oid, move |o| {
+            o.dkeys.remove(&k);
+        });
         0
     }
 
@@ -1118,8 +1306,7 @@ impl DaosInner {
             Ok(v) => v,
             Err(rc) => return rc,
         };
-        let o = self.write_view(th, cont, oid);
-        *o = ObjData::default();
+        self.change(th, cont, oid, |o| *o = ObjData::default());
         0
     }
 
@@ -1129,6 +1316,7 @@ impl DaosInner {
         &mut self,
         coh: daos_handle_t,
         oid: daos_obj_id_t,
+        th: daos_handle_t,
         cell: u64,
         chunk: u64,
         oh: *mut daos_handle_t,
@@ -1140,20 +1328,37 @@ impl DaosInner {
         if otype((oid.lo, oid.hi)) != 11 || cell == 0 || chunk == 0 {
             return -DER_INVAL;
         }
-        let objs = &mut self.objs.conts.entry(cont).or_default().objects;
-        let o = objs.entry((oid.lo, oid.hi)).or_default();
-        if o.array_meta.is_some() {
+        match self.tx_check(th, cont) {
+            Ok(Some((true, _))) => return -DER_NO_PERM,
+            Ok(_) => {}
+            Err(rc) => return rc,
+        }
+        let id = (oid.lo, oid.hi);
+        if self
+            .read_view(th, cont, id)
+            .is_some_and(|o| o.array_meta.is_some())
+        {
             return -DER_EXIST;
         }
-        o.array_meta = Some((cell, chunk));
-        self.obj_open(
+        let rc = self.obj_open(
             coh,
             oid,
             sys::DAOS_OO_RW,
             oh,
             ObjKind::Array,
             Some((cell, chunk)),
-        )
+        );
+        if rc != 0 {
+            return rc;
+        }
+        self.try_change(th, cont, id, move |o| {
+            // Made by another call before the commit.
+            if o.array_meta.is_some() {
+                return -DER_TX_RESTART;
+            }
+            o.array_meta = Some((cell, chunk));
+            0
+        })
     }
 
     fn array_handle(&self, oh: daos_handle_t) -> Result<(u64, bool), c_int> {
@@ -1195,11 +1400,7 @@ impl DaosInner {
         // object as a write in this transaction builds on it, or as a read
         // sees it.
         let held = if write {
-            self.objs
-                .txs
-                .get(&th.cookie)
-                .and_then(|t| t.writes.get(&oid))
-                .or_else(|| self.objs.conts.get(&cont)?.objects.get(&oid))
+            self.written(th, cont, oid)
         } else {
             self.read_view(th, cont, oid)
         };
@@ -1230,23 +1431,25 @@ impl DaosInner {
             self.objs
                 .bytes_written
                 .fetch_add(limit as u64, Ordering::Relaxed);
-            let o = self.write_view(th, cont, oid);
-            let mut off = 0usize;
-            'cells: for r in rgs {
-                for k in 0..r.rg_len {
-                    let take = cs.min(limit.saturating_sub(off));
-                    if take == 0 {
-                        break 'cells;
+            self.change(th, cont, oid, move |o| {
+                let mut off = 0usize;
+                'cells: for r in &rgs {
+                    for k in 0..r.rg_len {
+                        let take = cs.min(limit.saturating_sub(off));
+                        if take == 0 {
+                            break 'cells;
+                        }
+                        o.chunks.insert((r.rg_idx + k) / chunk);
+                        // A cell that gets only some of its bytes keeps the
+                        // others: what it held, or zero.
+                        let c = o.cells.entry(r.rg_idx + k).or_default();
+                        c.resize(cs, 0);
+                        c[..take].copy_from_slice(&data[off..off + take]);
+                        off += cs;
+                        o.size = o.size.max(r.rg_idx + k + 1);
                     }
-                    o.chunks.insert((r.rg_idx + k) / chunk);
-                    // A cell that gets only some of its bytes keeps the
-                    // others: what it held, or zero.
-                    let c = o.cells.entry(r.rg_idx + k).or_insert_with(|| vec![0u8; cs]);
-                    c[..take].copy_from_slice(&data[off..off + take]);
-                    off += cs;
-                    o.size = o.size.max(r.rg_idx + k + 1);
                 }
-            }
+            });
             let rc = partial.map_or(0, |(_, rc)| rc);
             self.partial_failed(th, rc);
             return rc;
@@ -1355,17 +1558,21 @@ impl DaosInner {
                     zero.resize(len, 0);
                 }
                 let last = n.checked_sub(1).map(|i| i / chunk);
-                let o = self.write_view(th, cont, oid);
-                o.cells
-                    .retain(|k, _| *k < n || !listed.contains(&(k / chunk)));
-                o.chunks
-                    .retain(|c| !listed.contains(c) || *c == 0 || last.is_some_and(|l| *c <= l));
-                if let (Some(l), false) = (last, has_end) {
-                    o.cells.insert(n - 1, zero);
-                    o.chunks.insert(l);
-                }
-                o.size = o.cells.keys().next_back().map_or(0, |k| k + 1);
-                Ok((o.size, o.epoch))
+                self.change(th, cont, oid, move |o| {
+                    let stays =
+                        |c: &u64| !listed.contains(c) || *c == 0 || last.is_some_and(|l| *c <= l);
+                    o.cells
+                        .retain(|k, _| *k < n || !listed.contains(&(k / chunk)));
+                    o.chunks.retain(stays);
+                    if let (Some(l), false) = (last, has_end) {
+                        o.cells.insert(n - 1, zero.clone());
+                        o.chunks.insert(l);
+                    }
+                    o.size = o.cells.keys().next_back().map_or(0, |k| k + 1);
+                });
+                Ok(self
+                    .written(th, cont, oid)
+                    .map_or((0, 0), |o| (o.size, o.epoch)))
             }
             None => Ok(self
                 .read_view(th, cont, oid)
@@ -1393,20 +1600,21 @@ impl DaosInner {
             "array punch with zero ranges reached the backend"
         );
         let rgs = unsafe { std::slice::from_raw_parts(iod.arr_rgs, iod.arr_nr as usize) }.to_vec();
-        let o = self.write_view(th, cont, oid);
-        for r in rgs {
-            let gone: Vec<u64> = o
-                .cells
-                .range(r.rg_idx..r.rg_idx.saturating_add(r.rg_len))
-                .map(|(k, _)| *k)
-                .collect();
-            for k in gone {
-                o.cells.remove(&k);
+        self.change(th, cont, oid, move |o| {
+            for r in &rgs {
+                let gone: Vec<u64> = o
+                    .cells
+                    .range(r.rg_idx..r.rg_idx.saturating_add(r.rg_len))
+                    .map(|(k, _)| *k)
+                    .collect();
+                for k in gone {
+                    o.cells.remove(&k);
+                }
             }
-        }
-        // The size ends with the last cell that is left: libdaos reads it
-        // from the extents a key query sees, which passes over holes.
-        o.size = o.cells.keys().next_back().map_or(0, |k| k + 1);
+            // The size ends with the last cell that is left: libdaos reads it
+            // from the extents a key query sees, which passes over holes.
+            o.size = o.cells.keys().next_back().map_or(0, |k| k + 1);
+        });
         0
     }
 
@@ -1465,7 +1673,8 @@ impl DaosInner {
                 status: TxStatus::Open,
                 read_only: flags & sys::DAOS_TF_RDONLY != 0 || snapshot.is_some(),
                 snapshot,
-                writes: Store::new(),
+                writes: HashMap::new(),
+                looks: Vec::new(),
                 epoch,
             },
         );
@@ -1474,18 +1683,60 @@ impl DaosInner {
         0
     }
 
+    /// What a commit makes of the objects that others changed meanwhile, or
+    /// the error of one that the servers refuse.
+    ///
+    /// An open transaction with changes sends them at the commit: through a
+    /// container handle the servers forgot that fails. One without changes is
+    /// taken as committed here; DAOS checks the reads of such a one as well.
+    fn commit_check(&self, th: daos_handle_t) -> Result<Store, c_int> {
+        let t = match self.objs.txs.get(&th.cookie) {
+            Some(t) if t.status == TxStatus::Open && !t.writes.is_empty() => t,
+            _ => return Ok(Store::new()),
+        };
+        if !self.cont_live(t.coh) {
+            return Err(-DER_NO_HDL);
+        }
+        let objects = self.objs.conts.get(&t.cont).map(|c| &c.objects);
+        let now = |oid: &(u64, u64)| objects.and_then(|m| m.get(oid));
+        if t.looks
+            .iter()
+            .any(|(l, found)| l.finds(now(&l.oid)) != *found)
+        {
+            return Err(-DER_TX_RESTART);
+        }
+        let mut merged = Store::new();
+        for (oid, s) in &t.writes {
+            let there = now(oid);
+            if there.map(|o| o.epoch) == s.base {
+                if s.refused != 0 {
+                    return Err(s.refused);
+                }
+                continue;
+            }
+            // Another writer was there: change what it left.
+            let mut o = there.cloned().unwrap_or_default();
+            for f in &s.changes {
+                let rc = f(&mut o);
+                if rc != 0 {
+                    return Err(rc);
+                }
+            }
+            merged.insert(*oid, o);
+        }
+        Ok(merged)
+    }
+
     pub(super) fn tx_end(&mut self, th: daos_handle_t, op: &str) -> c_int {
-        // An open transaction with staged writes sends them at the commit:
-        // through a container handle the servers forgot that fails, and
-        // nothing is stored. One without writes is committed locally
-        // (dc_tx_commit in 2.8.1), whatever became of the handle.
-        let sends =
-            self.objs.txs.get(&th.cookie).and_then(|t| {
-                (t.status == TxStatus::Open && !t.writes.is_empty()).then_some(t.coh)
-            });
-        if op == "commit" && sends.is_some_and(|c| !self.cont_live(c)) {
-            self.tx_commit_failed(th, -DER_NO_HDL);
-            return -DER_NO_HDL;
+        let mut merged = Store::new();
+        if op == "commit" {
+            merged = match self.commit_check(th) {
+                Ok(m) => m,
+                Err(rc) => {
+                    self.tx_commit_failed(th, rc);
+                    return rc;
+                }
+            };
         }
         let t = match self.objs.txs.get_mut(&th.cookie) {
             Some(t) => t,
@@ -1505,17 +1756,22 @@ impl DaosInner {
                 let writes = std::mem::take(&mut t.writes);
                 let cont = t.cont;
                 let objs = &mut self.objs.conts.entry(cont).or_default().objects;
-                for (k, v) in writes {
-                    objs.insert(k, v);
+                objs.extend(writes.into_iter().map(|(oid, s)| (oid, s.copy)));
+                for (oid, mut o) in merged {
+                    self.objs.epoch += 1;
+                    o.epoch = self.objs.epoch;
+                    objs.insert(oid, o);
                 }
             }
             "abort" => {
                 t.status = TxStatus::Aborted;
                 t.writes.clear();
+                t.looks.clear();
             }
             "restart" => {
                 t.status = TxStatus::Open;
                 t.writes.clear();
+                t.looks.clear();
             }
             "close" => {
                 self.objs.txs.remove(&th.cookie);
@@ -1531,6 +1787,7 @@ impl DaosInner {
         if let Some(t) = self.objs.txs.get_mut(&th.cookie) {
             if rc != 0 && t.status == TxStatus::Open {
                 t.writes.clear();
+                t.looks.clear();
                 t.status = if rc == -DER_TX_RESTART {
                     TxStatus::Failed
                 } else {

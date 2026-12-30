@@ -284,10 +284,9 @@ fn kv_round_trip_through_a_queue() {
     }
 }
 
-/// The commit of the backend stores the object as the transaction has it: a
-/// put of another key that a queue made in between is gone (DAOS keeps it).
+/// A commit keeps what a queue put under another key in between.
 #[test]
-fn commit_of_the_backend_replaces_the_whole_object() {
+fn commit_keeps_what_a_queue_put_meanwhile() {
     use daos::cont::{Container, ContainerOptions};
     use daos::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
     use daos::tx::TxMode;
@@ -309,7 +308,7 @@ fn commit_of_the_backend_replaces_the_whole_object() {
     tx.commit().unwrap();
     tx.close().unwrap();
     assert_eq!(kv.get(None, "a").unwrap().as_deref(), Some(&b"1"[..]));
-    assert_eq!(kv.get(None, "b").unwrap(), None);
+    assert_eq!(kv.get(None, "b").unwrap().as_deref(), Some(&b"2"[..]));
     eq.close(T5).unwrap();
 }
 

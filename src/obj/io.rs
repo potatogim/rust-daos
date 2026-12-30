@@ -26,19 +26,24 @@
 
 use std::ops::BitOr;
 
+use super::exists::Kind;
 use super::key::Key;
-use super::Object;
+use super::{Object, ObjectType};
 use crate::array::noted;
 use crate::conn::Native;
 use crate::error::{Error, Result};
 use crate::sys::{self, d_iov_t, d_sg_list_t, daos_iod_t, daos_recx_t};
 use crate::tx::{self, Tx};
 
-/// Most akeys in one update or fetch.
+/// Most akeys in one update or fetch. An object of a key-value or array type
+/// takes [one](crate::obj#one-value-for-a-dkey).
 pub const MAX_AKEYS: usize = 64;
 
 /// `-DER_REC2BIG`.
 const REC2BIG: i32 = -2013;
+/// `-DER_EXIST` and `-DER_NONEXIST`.
+const EXIST: i32 = -1004;
+const NONEXIST: i32 = -1005;
 
 /// A record extent (`daos_recx_t`): `count` records starting at `index`.
 #[repr(C)]
@@ -67,6 +72,30 @@ const _: () = {
 
 /// Conditional flags of an update, a fetch or a punch (`DAOS_COND_*`).
 /// Combine with `|`.
+///
+/// The condition of an update or a punch is looked at with fetches, and the
+/// change follows without a condition, all in one transaction: that of the
+/// call, or one that the call makes for itself and commits. DAOS has
+/// conditional updates and punches too, but 2.6.0 to 2.8.1 take a key for
+/// absent that was removed and written again in one transaction (DAOS-20232),
+/// and those before 2.8.1 ignore the conditions on the akeys in some requests
+/// (DAOS-19258). They overwrite values that `INSERT` protects.
+///
+/// - A condition on a key costs one or two requests more, for the dkey and for
+///   each akey. Without a transaction there is a commit as well.
+/// - As every read in a transaction, a condition sees what was committed
+///   before, and not what the same transaction wrote.
+/// - Without a transaction the call starts again when DAOS asks for a restart,
+///   as [`Container::transaction`](crate::Container::transaction) does. The
+///   `op` of its errors can be that of a call for the transaction. When only
+///   the close of that transaction fails, the change is stored and the call
+///   succeeds; [`Container::close`](crate::Container::close) returns the error.
+/// - An update is stored when all of its conditions hold, and otherwise
+///   nothing of it is. `DKEY_INSERT` together with `DKEY_UPDATE` never holds,
+///   nor does `AKEY_INSERT` together with `AKEY_UPDATE`.
+/// - A key exists also when it holds the other kind of value, records and not a
+///   single value or the reverse. The servers refuse to store this kind there
+///   (`DER_NO_PERM`); in a transaction of the caller the commit fails with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct Cond(u64);
 
@@ -82,7 +111,9 @@ impl Cond {
     pub const DKEY_INSERT: Cond = Cond(sys::DAOS_COND_DKEY_INSERT);
     /// Update the dkey only if it exists (`DER_NONEXIST` otherwise).
     pub const DKEY_UPDATE: Cond = Cond(sys::DAOS_COND_DKEY_UPDATE);
-    /// Fetch the dkey only if it exists (`DER_NONEXIST` otherwise).
+    /// Fetch the dkey only if it exists (`DER_NONEXIST` otherwise). On an object
+    /// of an erasure-code class libdaos can return that also when the dkey exists
+    /// and the akeys do not.
     pub const DKEY_FETCH: Cond = Cond(sys::DAOS_COND_DKEY_FETCH);
     /// Insert the akeys; fail with `DER_EXIST` if one exists.
     pub const AKEY_INSERT: Cond = Cond(sys::DAOS_COND_AKEY_INSERT);
@@ -91,9 +122,23 @@ impl Cond {
     /// Fetch the akeys only if they exist.
     pub const AKEY_FETCH: Cond = Cond(sys::DAOS_COND_AKEY_FETCH);
 
+    /// The conditions an update can have.
+    const ON_UPDATE: Cond =
+        Cond(Cond::DKEY_INSERT.0 | Cond::DKEY_UPDATE.0 | Cond::AKEY_INSERT.0 | Cond::AKEY_UPDATE.0);
+
     /// The flag bits.
     pub fn bits(self) -> u64 {
         self.0
+    }
+
+    /// Whether this holds one of the flags of `of`.
+    fn has(self, of: Cond) -> bool {
+        self.0 & of.0 != 0
+    }
+
+    /// Whether this holds no flag that is not in `of`.
+    fn only(self, of: Cond) -> bool {
+        self.0 & !of.0 == 0
     }
 }
 
@@ -102,6 +147,21 @@ impl BitOr for Cond {
     fn bitor(self, rhs: Cond) -> Cond {
         Cond(self.0 | rhs.0)
     }
+}
+
+/// Check the number of akeys of a request. Where a dkey has one value the
+/// servers refuse an update of several akeys, and answer a fetch of them with
+/// the first one only and without an error.
+fn check_akeys(obj: &Object, n: usize, wrong: &'static str) -> Result<()> {
+    if n == 0 || n > MAX_AKEYS {
+        return Err(Error::InvalidArgument(wrong));
+    }
+    if n > 1 && obj.id().object_type().is_some_and(ObjectType::one_value) {
+        return Err(Error::InvalidArgument(
+            "a dkey of an object of a key-value or array type has one value",
+        ));
+    }
+    Ok(())
 }
 
 /// Check a record request: non-zero record size and counts, and a buffer of
@@ -212,9 +272,7 @@ impl<'a> Update<'a> {
     pub fn execute(self) -> Result<()> {
         let obj = &self.obj.inner;
         obj.cont.stamp.check()?;
-        if self.items.is_empty() || self.items.len() > MAX_AKEYS {
-            return Err(Error::InvalidArgument("an update has 1 to 64 akeys"));
-        }
+        check_akeys(self.obj, self.items.len(), "an update has 1 to 64 akeys")?;
         let (dkey_int, akey_int) = self.obj.key_types();
         let dkey = Key::new(self.dkey, dkey_int)?;
         let mut akeys = Vec::with_capacity(self.items.len());
@@ -266,27 +324,64 @@ impl<'a> Update<'a> {
                 sg_iovs: iov,
             })
             .collect();
-        let th = tx::th(self.tx, &obj.cont, true)?;
         let mut dkey_iov = dkey.iov();
-        let _pass = obj.enter()?;
-        // SAFETY: live object handle (gate held); the dkey, akeys, iods,
-        // recx lists, iovs and sgls all live in this frame (or are the
-        // caller's borrowed slices) until the blocking call returns; libdaos
-        // only reads them on update; ev NULL.
-        let rc = unsafe {
-            obj.cont.backend.daos_obj_update(
-                obj.oh,
-                th,
-                self.cond.bits(),
-                &mut dkey_iov,
-                iods.len() as u32,
-                iods.as_mut_ptr(),
-                sgls.as_mut_ptr(),
-                std::ptr::null_mut(),
-            )
+        let mut store = |tx: Option<&Tx<'_>>, flags: u64| {
+            let th = tx::th(tx, &obj.cont, true)?;
+            let _pass = obj.enter()?;
+            // SAFETY: live object handle (gate held); the dkey, akeys, iods,
+            // recx lists, iovs and sgls all live in the calling frame (or are
+            // the caller's borrowed slices) until the blocking call returns;
+            // libdaos only reads them on update; ev NULL.
+            let rc = unsafe {
+                obj.cont.backend.daos_obj_update(
+                    obj.oh,
+                    th,
+                    flags,
+                    &mut dkey_iov,
+                    iods.len() as u32,
+                    iods.as_mut_ptr(),
+                    sgls.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            };
+            tx::note(tx, rc);
+            update_result(&obj.cont.native, rc)
         };
-        tx::note(self.tx, rc);
-        update_result(&obj.cont.native, rc)
+        // libdaos refuses the conditions of a punch and of a fetch on an
+        // update.
+        if !self.cond.only(Cond::ON_UPDATE) || self.cond == Cond::NONE {
+            return store(self.tx, self.cond.bits());
+        }
+        tx::within(self.tx, &obj.cont, |tx| {
+            self.look(tx, &dkey, &akeys)?;
+            store(Some(tx), Cond::NONE.bits())
+        })
+    }
+
+    /// Return the error of the first condition that does not hold.
+    fn look(&self, tx: &Tx<'_>, dkey: &Key<'_>, akeys: &[Key<'_>]) -> Result<()> {
+        let check = |insert, update, exists: &dyn Fn() -> Result<bool>| {
+            let (insert, update) = (self.cond.has(insert), self.cond.has(update));
+            let rc = match (insert || update) && exists()? {
+                true if insert => EXIST,
+                false if update => NONEXIST,
+                _ => return Ok(()),
+            };
+            update_result(&self.obj.inner.cont.native, rc)
+        };
+        check(Cond::DKEY_INSERT, Cond::DKEY_UPDATE, &|| {
+            self.obj.has_dkey(tx, dkey)
+        })?;
+        for (akey, it) in akeys.iter().zip(&self.items) {
+            let kind = match it {
+                UpdateItem::Single(..) => Kind::Single,
+                UpdateItem::Records(_, _, recxs, _) => Kind::Records(recxs[0].index),
+            };
+            check(Cond::AKEY_INSERT, Cond::AKEY_UPDATE, &|| {
+                self.obj.has_akey(tx, dkey, akey, kind)
+            })?;
+        }
+        Ok(())
     }
 }
 
@@ -413,9 +508,7 @@ impl<'a> Fetch<'a> {
     pub fn execute(mut self) -> Result<FetchOutput> {
         let obj = self.obj.inner.clone();
         obj.cont.stamp.check()?;
-        if self.items.is_empty() || self.items.len() > MAX_AKEYS {
-            return Err(Error::InvalidArgument("a fetch has 1 to 64 akeys"));
-        }
+        check_akeys(self.obj, self.items.len(), "a fetch has 1 to 64 akeys")?;
         let (dkey_int, akey_int) = self.obj.key_types();
         let dkey = Key::new(self.dkey, dkey_int)?;
         let empties = self

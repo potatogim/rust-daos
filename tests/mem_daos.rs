@@ -4,10 +4,16 @@
 //! Pools, containers, objects, key-value objects, arrays and transactions
 //! over the in-memory backend (feature `mock`). No DAOS needed.
 
+mod common;
+
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::{
+    check_akey_listing_in_a_transaction, check_conditional_punches, check_conditions,
+    check_one_value, check_other_kind, check_refused_updates,
+};
 use daos::array::ArrayRange;
 use daos::cont::{ContainerCreate, ContainerOptions, Layout, RedundancyLevel};
 use daos::kv::KV_AKEY;
@@ -1298,6 +1304,501 @@ fn punch_conditions_are_checked_first() {
         Err(Error::Closed)
     ));
     assert_eq!(calls(), before);
+}
+
+/// Every combination of conditions of an update, for keys that are there and
+/// keys that are not, in and outside a transaction.
+#[test]
+fn conditions_of_an_update() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    for (ty, class) in [
+        (ObjectType::MultiHashed, ObjectClass::SX),
+        (ObjectType::MultiHashed, ObjectClass::EC_2P1G1),
+        (ObjectType::KvHashed, ObjectClass::S1),
+        (ObjectType::ArrayByte, ObjectClass::S1),
+    ] {
+        for in_tx in [false, true] {
+            let o = c
+                .object(oid_of(&c, ty, class), OpenMode::ReadWrite)
+                .unwrap();
+            check_conditions(&c, &o, in_tx, ty == ObjectType::MultiHashed);
+        }
+    }
+}
+
+#[test]
+fn conditional_punches_of_both_kinds_of_values() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    for ty in [
+        ObjectType::KvHashed,
+        ObjectType::KvUint64,
+        ObjectType::ArrayByte,
+        ObjectType::MultiHashed,
+    ] {
+        let o = c.object(oid(&c, ty), OpenMode::ReadWrite).unwrap();
+        for in_tx in [false, true] {
+            check_conditional_punches(&c, &o, in_tx);
+        }
+    }
+}
+
+#[test]
+fn one_value_for_a_dkey() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    for ty in [
+        ObjectType::KvHashed,
+        ObjectType::KvUint64,
+        ObjectType::KvLexical,
+        ObjectType::ArrayByte,
+    ] {
+        check_one_value(&c.object(oid(&c, ty), OpenMode::ReadWrite).unwrap());
+    }
+}
+
+#[test]
+fn a_key_with_the_other_kind_of_value_exists() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    for ty in [
+        ObjectType::MultiHashed,
+        ObjectType::KvHashed,
+        ObjectType::ArrayByte,
+    ] {
+        check_other_kind(&c, ty, oid(&c, ty));
+    }
+}
+
+/// A change is refused also when the value of the other kind comes from the
+/// same transaction, or from another writer before the commit. Nothing of the
+/// transaction is stored then.
+#[test]
+fn a_commit_replaces_no_value_of_the_other_kind() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let p = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    for own in [true, false] {
+        o.punch(None).unwrap();
+        p.punch(None).unwrap();
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        p.put_single(Some(&tx), b"d", b"a", b"v").unwrap();
+        if own {
+            o.put_single(Some(&tx), b"d", b"a", b"one").unwrap();
+        }
+        o.write_records(Some(&tx), b"d", b"a", 1, 0, b"two")
+            .unwrap();
+        if !own {
+            o.put_single(None, b"d", b"a", b"one").unwrap();
+            p.put_single(None, b"e", b"a", b"v").unwrap();
+        }
+        let e = tx.commit().unwrap_err();
+        assert_eq!(e.der().unwrap().name(), "DER_NO_PERM");
+        tx.close().unwrap();
+        assert_eq!(p.get_single_vec(None, b"d", b"a").unwrap(), None);
+        let left = o.get_single_vec(None, b"d", b"a").unwrap();
+        assert_eq!(left.is_some(), !own);
+    }
+}
+
+#[test]
+fn updates_that_the_servers_refuse() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let id = oid(&c, ObjectType::MultiHashed);
+    check_refused_updates(&c, &c.object(id, OpenMode::ReadWrite).unwrap());
+}
+
+/// An array is created in a transaction, once, and a failed commit leaves
+/// neither the array nor a handle.
+#[test]
+fn an_array_is_created_once() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let (id, none) = (oid(&c, ObjectType::Array), oid(&c, ObjectType::Array));
+    mem.fail_next("daos_tx_commit", -2025);
+    let a = c.array_create(id, 4, 16).unwrap();
+    assert_eq!(mem.calls("daos_array_create"), 2);
+    a.write_at(None, 0, b"kept").unwrap();
+    let e = c.array_create(id, 1, 64).unwrap_err();
+    assert!(e.is_already_exists(), "{e}");
+    let a = c.array_open(id, OpenMode::ReadOnly).unwrap();
+    assert_eq!((a.cell_size(), a.chunk_size()), (4, 16));
+    mem.fail_next("daos_tx_commit", -1007);
+    assert_eq!(
+        c.array_create(none, 1, 64)
+            .unwrap_err()
+            .der()
+            .unwrap()
+            .value(),
+        1007
+    );
+    assert!(c
+        .array_open(none, OpenMode::ReadOnly)
+        .unwrap_err()
+        .is_not_found());
+    // Another call creates the array between the look and the commit.
+    let id = oid(&c, ObjectType::Array);
+    let pause = mem.pause_next("daos_tx_commit");
+    let late = thread::scope(|s| {
+        let late = s.spawn(|| c.array_create(id, 1, 64).map(|a| a.cell_size()));
+        let entered = pause.wait_entered(T);
+        let first = c.array_create(id, 4, 16).map(|a| a.cell_size());
+        pause.release();
+        assert!(entered, "the first call never came to its commit");
+        assert_eq!(first.unwrap(), 4);
+        late.join().unwrap()
+    });
+    assert!(matches!(&late, Err(e) if e.is_already_exists()), "{late:?}");
+    let a = c.array_open(id, OpenMode::ReadOnly).unwrap();
+    assert_eq!((a.cell_size(), a.chunk_size()), (4, 16));
+    for _ in 0..50 {
+        let id = oid(&c, ObjectType::Array);
+        let start = std::sync::Barrier::new(4);
+        let made: Vec<u64> = std::thread::scope(|s| {
+            let threads: Vec<_> = (1..=4u64)
+                .map(|cell| {
+                    let (c, start) = (&c, &start);
+                    s.spawn(move || {
+                        start.wait();
+                        match c.array_create(id, cell, 16) {
+                            Ok(a) => Some(a.cell_size()),
+                            Err(e) if e.is_already_exists() => None,
+                            Err(e) => panic!("{e}"),
+                        }
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .filter_map(|t| t.join().unwrap())
+                .collect()
+        });
+        let a = c.array_open(id, OpenMode::ReadOnly).unwrap();
+        assert_eq!(made, [a.cell_size()]);
+    }
+    drop(a);
+    c.close(Duration::from_secs(30)).unwrap();
+}
+
+#[test]
+fn akeys_of_one_value_are_not_listed_in_a_transaction() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    for (ty, refused) in [
+        (ObjectType::KvHashed, true),
+        (ObjectType::KvUint64, true),
+        (ObjectType::KvLexical, true),
+        (ObjectType::ArrayByte, true),
+        (ObjectType::MultiHashed, false),
+    ] {
+        let o = c.object(oid(&c, ty), OpenMode::ReadWrite).unwrap();
+        check_akey_listing_in_a_transaction(&c, &o, refused);
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        let before = mem.calls("daos_obj_list_akey");
+        drop(o.akeys_in(&tx, &u64_key(7)).map(|k| k.count()));
+        assert_eq!(mem.calls("daos_obj_list_akey") == before, refused);
+        tx.abort().unwrap();
+        tx.close().unwrap();
+    }
+}
+
+/// A dkey is found by an insert that names another akey first, also when the
+/// records of that one belong on another data shard.
+#[test]
+fn a_dkey_is_found_whatever_the_update_names() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let id = oid_of(&c, ObjectType::MultiHashed, ObjectClass::EC_2P1G1);
+    let o = c.object(id, OpenMode::ReadWrite).unwrap();
+    o.write_records(None, b"d", b"a", 1, 0, b"old").unwrap();
+    let first = [Recx::new(0, 3)];
+    let update = |cond| {
+        let u = o.update(b"d").records(b"b", 1, &first, b"new");
+        u.records(b"a", 1, &first, b"new").cond(cond).execute()
+    };
+    let e = update(Cond::DKEY_INSERT).unwrap_err();
+    assert!(e.is_already_exists(), "{e}");
+    let mut b = *b"---";
+    o.read_records(None, b"d", b"a", 1, 0, &mut b).unwrap();
+    assert_eq!(&b, b"old");
+    update(Cond::DKEY_UPDATE).unwrap();
+    o.punch_dkey_with(None, Cond::PUNCH, b"d").unwrap();
+}
+
+/// The answer of a call is that of its committed transaction, also when the
+/// transaction cannot be closed. The close of the container returns that.
+#[test]
+fn a_failed_close_does_not_hide_the_answer() {
+    for there in [false, true] {
+        let mem = backend();
+        let c = cont(&mem, "objs");
+        let kv = c
+            .kv(oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite)
+            .unwrap();
+        if there {
+            kv.put(None, "k", b"old").unwrap();
+        }
+        mem.fail_next("daos_tx_close", -1012);
+        assert_eq!(kv.put_if_absent(None, "k", b"new").unwrap(), !there);
+        let v = kv.get(None, "k").unwrap();
+        assert_eq!(v.as_deref(), Some(if there { &b"old"[..] } else { b"new" }));
+        drop(kv);
+        let e = c.close(Duration::from_secs(30)).unwrap_err();
+        assert_eq!(e.der().unwrap().value(), 1012);
+    }
+}
+
+/// The conditions of an update, a punch and an insert into a key-value object
+/// are never those of DAOS, which its servers take for met when they are not.
+#[test]
+fn conditional_changes_are_transactions() {
+    const RESTART: i32 = -2025;
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let kv = c
+        .kv(oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    type Call<'a> = &'a dyn Fn(Option<&daos::Tx<'_>>) -> Result<(), Error>;
+    let update = |tx: Option<&daos::Tx<'_>>| {
+        let u = o.update(b"u").single(b"a", b"v").cond(Cond::DKEY_INSERT);
+        match tx {
+            Some(tx) => u.tx(tx).execute(),
+            None => u.execute(),
+        }
+    };
+    let calls: [(Call<'_>, &str); 4] = [
+        (&update, "daos_obj_update"),
+        (
+            &|tx| o.punch_dkey_with(tx, Cond::PUNCH, b"d"),
+            "daos_obj_punch_dkeys",
+        ),
+        (
+            &|tx| o.punch_akeys_with(tx, Cond::PUNCH, b"e", &[b"a", b"b"]),
+            "daos_obj_punch_akeys",
+        ),
+        (
+            &|tx| kv.put_if_absent(tx, "k", b"v").map(|new| assert!(new)),
+            "daos_kv_put",
+        ),
+    ];
+    let reset = || {
+        o.punch_dkeys(None, &[b"u"]).unwrap();
+        o.put_single(None, b"d", b"a", b"v").unwrap();
+        o.put_single(None, b"e", b"a", b"v").unwrap();
+        o.put_single(None, b"e", b"b", b"v").unwrap();
+        kv.remove(None, "k").unwrap();
+    };
+    for (call, op) in calls {
+        // One transaction, also when the commit asks for a restart.
+        for restarts in [0, 2] {
+            reset();
+            let count = |op| mem.calls(op);
+            let before = ["daos_tx_open", "daos_tx_commit", "daos_tx_close", op].map(count);
+            for _ in 0..restarts {
+                mem.fail_next("daos_tx_commit", RESTART);
+            }
+            call(None).unwrap();
+            let after = ["daos_tx_open", "daos_tx_commit", "daos_tx_close", op].map(count);
+            let n: Vec<u64> = after.iter().zip(before).map(|(a, b)| a - b).collect();
+            assert_eq!(n, [1, restarts + 1, 1, restarts + 1], "{op}");
+            assert_eq!(mem.open_transactions(), 0);
+        }
+        // An error of any step changes nothing and leaves no transaction.
+        for step in [
+            "daos_tx_open",
+            "daos_obj_fetch",
+            "daos_kv_get",
+            op,
+            "daos_tx_commit",
+        ] {
+            reset();
+            mem.fail_next(step, -1011);
+            let kv_call = op == "daos_kv_put";
+            if step == "daos_kv_get" && !kv_call || step == "daos_obj_fetch" && kv_call {
+                mem.clear_faults();
+                continue;
+            }
+            let r = call(None);
+            assert!(
+                matches!(&r, Err(Error::Daos { op, code, .. }) if *op == step && code.value() == 1011),
+                "{op}, {step}: {r:?}"
+            );
+            assert_eq!(mem.open_transactions(), 0);
+            let there = (
+                o.single_size(None, b"u", b"a").unwrap(),
+                o.single_size(None, b"d", b"a").unwrap(),
+                o.single_size(None, b"e", b"b").unwrap(),
+                kv.size(None, "k").unwrap(),
+            );
+            assert_eq!(there, (None, Some(1), Some(1), None), "{op}, {step}");
+        }
+        // In a transaction of the caller there is no other one, and one that
+        // cannot write is refused before a request.
+        reset();
+        let opens = mem.calls("daos_tx_open");
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        call(Some(&tx)).unwrap();
+        tx.commit().unwrap();
+        tx.close().unwrap();
+        assert_eq!(mem.calls("daos_tx_open"), opens + 1);
+        reset();
+        let tx = c.tx(TxMode::ReadOnly).unwrap();
+        let fetches = mem.calls("daos_obj_fetch") + mem.calls("daos_kv_get");
+        assert!(matches!(call(Some(&tx)), Err(Error::InvalidArgument(_))));
+        assert_eq!(
+            mem.calls("daos_obj_fetch") + mem.calls("daos_kv_get"),
+            fetches
+        );
+        tx.close().unwrap();
+    }
+}
+
+/// A key that another client stores between the look and the commit is not
+/// overwritten, and other keys of the object keep what was stored meanwhile.
+#[test]
+fn a_change_after_the_look_restarts() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let kv = c
+        .kv(oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    assert!(kv.put_if_absent(Some(&tx), "k", b"mine").unwrap());
+    kv.put(None, "k", b"theirs").unwrap();
+    kv.put(None, "other", b"theirs").unwrap();
+    assert!(tx.commit().unwrap_err().is_tx_restart());
+    tx.restart().unwrap();
+    assert!(!kv.put_if_absent(Some(&tx), "k", b"mine").unwrap());
+    assert!(kv.put_if_absent(Some(&tx), "k2", b"mine").unwrap());
+    kv.put(None, "other", b"again").unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    let get = |k| kv.get(None, k).unwrap().unwrap();
+    assert_eq!(
+        [get("k"), get("k2")],
+        [b"theirs".to_vec(), b"mine".to_vec()]
+    );
+    assert_eq!(get("other"), b"again");
+
+    for (dkey, cond) in [
+        (b"new".as_slice(), Cond::AKEY_INSERT),
+        (b"d", Cond::AKEY_UPDATE),
+        (b"d", Cond::DKEY_UPDATE),
+    ] {
+        o.put_single(None, b"d", b"a", b"v").unwrap();
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        let u = o.update(dkey).single(b"a", b"mine").cond(cond);
+        u.tx(&tx).execute().unwrap();
+        match dkey {
+            b"d" => o.punch_dkeys(None, &[b"d"]).unwrap(),
+            _ => o.put_single(None, dkey, b"a", b"theirs").unwrap(),
+        }
+        assert!(tx.commit().unwrap_err().is_tx_restart());
+        drop(tx);
+    }
+    assert_eq!(o.single_size(None, b"d", b"a").unwrap(), None);
+    let mut b = [0u8; 6];
+    o.get_single(None, b"new", b"a", &mut b).unwrap();
+    assert_eq!(&b, b"theirs");
+}
+
+/// A commit makes the changes of the transaction, and no others.
+#[test]
+fn a_commit_keeps_what_others_stored() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let get = |d: &[u8], a: &[u8]| o.get_single_vec(None, d, a).unwrap().unwrap_or_default();
+    let read = |start, len| {
+        let mut b = vec![b'-'; len];
+        o.read_records(None, b"r", b"a", 1, start, &mut b).unwrap();
+        b
+    };
+    for (d, a) in [(b"d", b"a"), (b"d", b"b"), (b"e", b"a"), (b"f", b"a")] {
+        o.put_single(None, d, a, b"old").unwrap();
+    }
+    o.write_records(None, b"r", b"a", 1, 0, b"01234567")
+        .unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    let t = Some(&tx);
+    o.put_single(t, b"d", b"a", b"mine").unwrap();
+    o.punch_akeys(t, b"d", &[b"b"]).unwrap();
+    o.punch_dkeys(t, &[b"f"]).unwrap();
+    o.write_records(t, b"r", b"a", 1, 2, b"xy").unwrap();
+    // Another client writes to the same dkeys, and to other ones.
+    o.put_single(None, b"d", b"c", b"theirs").unwrap();
+    o.put_single(None, b"e", b"a", b"theirs").unwrap();
+    o.punch_akeys(None, b"d", &[b"a"]).unwrap();
+    o.write_records(None, b"r", b"a", 1, 3, b"ZZ").unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(get(b"d", b"a"), b"mine");
+    assert_eq!(get(b"d", b"b"), b"");
+    assert_eq!(get(b"d", b"c"), b"theirs");
+    assert_eq!(get(b"e", b"a"), b"theirs");
+    assert_eq!(get(b"f", b"a"), b"");
+    assert_eq!(read(0, 8), b"01xyZ567");
+
+    let a = c.array_create(oid(&c, ObjectType::Array), 1, 16).unwrap();
+    a.write_at(None, 0, b"0123456789").unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    a.write_at(Some(&tx), 2, b"xy").unwrap();
+    a.punch(Some(&tx), &[ArrayRange::new(8, 2)]).unwrap();
+    a.write_at(None, 40, b"far").unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert_eq!(a.size(None).unwrap(), 43);
+    let mut b = [0u8; 10];
+    a.read_at(None, 0, &mut b).unwrap();
+    assert_eq!(&b, b"01xy4567\0\0");
+    let mut b = [0u8; 3];
+    a.read_at(None, 40, &mut b).unwrap();
+    assert_eq!(&b, b"far");
+}
+
+/// Of several threads that insert a key one stores it, and none loses what
+/// another one put under its own key.
+#[test]
+fn one_insert_of_a_key_succeeds() {
+    const KEYS: usize = 50;
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let kv = c
+        .kv(oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let won: usize = thread::scope(|s| {
+        let threads: Vec<_> = (0..8u8)
+            .map(|t| {
+                let kv = &kv;
+                s.spawn(move || {
+                    let mut won = 0;
+                    for i in 0..KEYS {
+                        kv.put(None, &format!("own-{t}-{i}"), &[t]).unwrap();
+                        won += usize::from(kv.put_if_absent(None, &format!("k{i}"), &[t]).unwrap());
+                    }
+                    won
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).sum()
+    });
+    assert_eq!(won, KEYS);
+    assert_eq!(kv.keys().unwrap().count(), 9 * KEYS);
 }
 
 #[test]

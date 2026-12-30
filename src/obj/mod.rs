@@ -16,6 +16,35 @@
 //! exactly 8 bytes, built with [`u64_key`]; the crate copies it into
 //! aligned storage for the call.
 //!
+//! # One value for a dkey
+//!
+//! Objects of the key-value and array types (from [`ObjectType::KvHashed`] on)
+//! have no akeys on the servers, in pools made with DAOS 2.6 and later. Each
+//! dkey has one value there, a single one or records. The name of the akey in a
+//! request counts for nothing: a value written under another name replaces the
+//! first one, and a fetch under any name finds it. Use one name, such as
+//! [`KV_AKEY`](crate::kv::KV_AKEY). What else is different on these objects:
+//!
+//! - [`Object::akeys`] shows one akey, named `0`, for a single value on the
+//!   key-value types and for records on the array types. For a value of the
+//!   other kind it shows none, although a fetch finds the value and
+//!   [`Object::dkeys`] shows the dkey.
+//! - [`Update`] and [`Fetch`] take one akey only, and return
+//!   [`Error::InvalidArgument`] for more. The servers would answer such a fetch
+//!   with the first akey only and without an error; they refuse the update.
+//! - The servers refuse to punch an akey (`DER_INVAL`). Punch the dkey.
+//! - [`Object::akeys_in`] lists only in a snapshot transaction, and returns
+//!   [`Error::Unsupported`] in any other. The commit of such a listing ends the
+//!   engine that holds the dkey (DAOS-20014).
+//!
+//! # The kind of a value
+//!
+//! The servers refuse a single value for a key that holds records and the
+//! reverse (`DER_NO_PERM`), and records of another size than the stored ones
+//! (`DER_INVAL`). A punch does not change that at once: the key can keep its
+//! kind and record size until the servers have cleaned up its history. Use
+//! another key, or another object, for the new kind.
+//!
 //! # Buffers
 //!
 //! [`Update`] and [`Fetch`] take one dkey and up to [`MAX_AKEYS`] akeys.
@@ -64,6 +93,7 @@
 //! ```
 
 mod alloc;
+mod exists;
 mod handle;
 mod io;
 mod key;
@@ -467,9 +497,20 @@ impl Object {
     }
 
     /// The akeys of `dkey` as seen by a transaction; otherwise as
-    /// [`Object::akeys`].
+    /// [`Object::akeys`]. For objects that have [one value for a
+    /// dkey](crate::obj#one-value-for-a-dkey) [`Error::Unsupported`], except in
+    /// a snapshot transaction.
     pub fn akeys_in<'tx>(&self, tx: &'tx Tx<'tx>, dkey: &[u8]) -> Result<TxKeyIter<'tx>> {
         tx.handle_for(&self.inner.cont, false)?;
+        // The commit sends a listing again, as a fetch without akeys. In a
+        // snapshot transaction nothing is sent.
+        let ty = self.inner.oid.object_type();
+        if !tx.is_snapshot() && ty.is_some_and(ObjectType::one_value) {
+            return Err(Error::Unsupported {
+                what:
+                    "listing the akeys of an object of a key-value or array type in a transaction",
+            });
+        }
         let k = Key::new(dkey, self.key_types().0)?.to_owned_key();
         Ok(TxKeyIter {
             cur: Cursor::open(self.inner.clone(), ListKind::Akeys(k))?,
@@ -534,7 +575,7 @@ impl Object {
             .map(|k| Key::new(k, int))
             .collect::<Result<_>>()?;
         for key in &keys {
-            self.punch_one_dkey(tx, th, Cond::NONE, key)?;
+            self.punch_one_dkey(tx, th, key)?;
         }
         Ok(())
     }
@@ -544,8 +585,8 @@ impl Object {
     /// `cond` is [`Cond::NONE`] or [`Cond::PUNCH`]; any other condition is
     /// [`Error::InvalidArgument`] before any call, because libdaos would
     /// silently ignore it. With [`Cond::PUNCH`] a dkey that does not exist
-    /// is the error of the library (`DER_NONEXIST`,
-    /// [`Error::is_not_found`]) and nothing is punched.
+    /// is a `DER_NONEXIST` error ([`Error::is_not_found`]) and nothing is
+    /// punched. [`Cond`] describes how it is looked for.
     ///
     /// Inside a transaction the existence is read from committed data: a
     /// dkey that was committed before is punched with the transaction (a
@@ -553,21 +594,25 @@ impl Object {
     /// the commit), while a dkey first written in the same transaction is
     /// not found.
     pub fn punch_dkey_with(&self, tx: Option<&Tx<'_>>, cond: Cond, dkey: &[u8]) -> Result<()> {
-        let (th, _pass) = self.begin(tx, true)?;
+        let (th, pass) = self.begin(tx, true)?;
         punch_condition(cond)?;
         let key = Key::new(dkey, self.key_types().0)?;
-        self.punch_one_dkey(tx, th, cond, &key)
+        if cond == Cond::NONE {
+            return self.punch_one_dkey(tx, th, &key);
+        }
+        drop(pass);
+        tx::within(tx, &self.inner.cont, |tx| {
+            if !self.has_dkey(tx, &key)? {
+                return ok(&self.inner.cont, "daos_obj_punch_dkeys", DER_NONEXIST);
+            }
+            let (th, _pass) = self.begin(Some(tx), true)?;
+            self.punch_one_dkey(Some(tx), th, &key)
+        })
     }
 
     /// One `daos_obj_punch_dkeys` call for one key. The caller holds the
     /// gate.
-    fn punch_one_dkey(
-        &self,
-        tx: Option<&Tx<'_>>,
-        th: daos_handle_t,
-        cond: Cond,
-        key: &Key<'_>,
-    ) -> Result<()> {
+    fn punch_one_dkey(&self, tx: Option<&Tx<'_>>, th: daos_handle_t, key: &Key<'_>) -> Result<()> {
         let mut iov = key.iov();
         let inner = &self.inner;
         // SAFETY: live handle (the caller holds the gate); `iov` points
@@ -577,7 +622,7 @@ impl Object {
             inner.cont.backend.daos_obj_punch_dkeys(
                 inner.oh,
                 th,
-                cond.bits(),
+                Cond::NONE.bits(),
                 1,
                 &mut iov,
                 std::ptr::null_mut(),
@@ -599,10 +644,9 @@ impl Object {
     ///
     /// `cond` is [`Cond::NONE`] or [`Cond::PUNCH`]; any other condition is
     /// [`Error::InvalidArgument`] before any call. With [`Cond::PUNCH`] an
-    /// akey that does not exist is the error of the library
-    /// (`DER_NONEXIST`, [`Error::is_not_found`]); the list is one request,
-    /// and the servers stop at the first akey that is missing without
-    /// punching the ones before it.
+    /// akey that does not exist is a `DER_NONEXIST` error
+    /// ([`Error::is_not_found`]) and none of the list is punched. [`Cond`]
+    /// describes how they are looked for.
     ///
     /// Inside a transaction the existence is read from committed data, as
     /// for [`Object::punch_dkey_with`].
@@ -613,7 +657,7 @@ impl Object {
         dkey: &[u8],
         akeys: &[&[u8]],
     ) -> Result<()> {
-        let (th, _pass) = self.begin(tx, true)?;
+        let (th, pass) = self.begin(tx, true)?;
         punch_condition(cond)?;
         if akeys.is_empty() {
             return Ok(());
@@ -624,17 +668,40 @@ impl Object {
             .iter()
             .map(|k| Key::new(k, aint))
             .collect::<Result<_>>()?;
-        let mut iovs: Vec<daos_key_t> = keys.iter().map(Key::iov).collect();
-        let mut div = d.iov();
+        if cond == Cond::NONE {
+            return self.punch_these_akeys(tx, th, &d, &keys);
+        }
+        drop(pass);
+        tx::within(tx, &self.inner.cont, |tx| {
+            for key in &keys {
+                if !self.has_akey(tx, &d, key, exists::Kind::Single)? {
+                    return ok(&self.inner.cont, "daos_obj_punch_akeys", DER_NONEXIST);
+                }
+            }
+            let (th, _pass) = self.begin(Some(tx), true)?;
+            self.punch_these_akeys(Some(tx), th, &d, &keys)
+        })
+    }
+
+    /// One `daos_obj_punch_akeys` call. The caller holds the gate.
+    fn punch_these_akeys(
+        &self,
+        tx: Option<&Tx<'_>>,
+        th: daos_handle_t,
+        dkey: &Key<'_>,
+        akeys: &[Key<'_>],
+    ) -> Result<()> {
+        let mut iovs: Vec<daos_key_t> = akeys.iter().map(Key::iov).collect();
+        let mut div = dkey.iov();
         let inner = &self.inner;
-        // SAFETY: live handle (gate held by `_pass`); `div` and `iovs`
-        // point into `d` and `keys` (aligned integers or the caller's
+        // SAFETY: live handle (the caller holds the gate); `div` and `iovs`
+        // point into `dkey` and `akeys` (aligned integers or the caller's
         // bytes), alive for the call; ev NULL.
         let rc = unsafe {
             inner.cont.backend.daos_obj_punch_akeys(
                 inner.oh,
                 th,
-                cond.bits(),
+                Cond::NONE.bits(),
                 &mut div,
                 iovs.len() as u32,
                 iovs.as_mut_ptr(),

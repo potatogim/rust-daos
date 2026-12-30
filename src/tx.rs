@@ -28,18 +28,23 @@
 //!   [`Object::akeys_in`](crate::Object::akeys_in) and
 //!   [`Kv::keys_in`](crate::Kv::keys_in).
 //!
-//! Any other call is an operation of its own, and an abort does not undo it. (In
-//! the in-memory backend a commit replaces each object the transaction wrote,
-//! which can overwrite such a write to another key of the object.) DFS calls and
-//! the operations of an event queue cannot join a transaction.
+//! Any other call is an operation of its own, and an abort does not undo it.
+//! DFS calls and the operations of an event queue cannot join a transaction.
+//!
+//! An update or a punch with a condition ([`Cond`](crate::obj::Cond)) and
+//! [`Kv::put_if_absent`](crate::Kv::put_if_absent) make a transaction for
+//! themselves when they are given none.
+//! [`Container::array_create`](crate::Container::array_create) always makes one
+//! for itself and cannot join that of the caller.
 //!
 //! # What a transaction reads
 //!
 //! A read in a transaction does not see what the same transaction wrote,
 //! only what was committed before (or, in a snapshot transaction, the
 //! snapshot). This holds for fetches, listings, KV gets, array reads and
-//! sizes and key queries, and for the condition of a punch. Keep a value
-//! that is needed again in the program.
+//! sizes and key queries, and for the conditions of updates and punches: of
+//! two inserts of one key in the same transaction both succeed, and the second
+//! value stays. Keep a value that is needed again in the program.
 //!
 //! [`Array::set_size`](crate::Array::set_size) looks at the array in the same
 //! way. After a write in the same transaction it can return `Ok` and still
@@ -167,8 +172,8 @@ impl fmt::Debug for Tx<'_> {
 }
 
 impl<'c> Tx<'c> {
-    pub(crate) fn open(cont: &'c Container, mode: TxMode) -> Result<Tx<'c>> {
-        let conn = cont.conn.clone();
+    pub(crate) fn open(cont: &'c Arc<ContConn>, mode: TxMode) -> Result<Tx<'c>> {
+        let conn = cont.clone();
         require(conn.backend.as_ref(), Group::Tx)?;
         let _pass = conn.enter()?;
         let flags = match mode {
@@ -512,7 +517,7 @@ pub(crate) fn note(tx: Option<&Tx<'_>>, rc: i32) {
 impl Container {
     /// Open a transaction (`daos_tx_open`). See [`Tx`].
     pub fn tx(&self, mode: TxMode) -> Result<Tx<'_>> {
-        Tx::open(self, mode)
+        Tx::open(&self.conn, mode)
     }
 
     /// Open a read-only transaction that reads the snapshot at `epoch`
@@ -567,32 +572,70 @@ impl Container {
         &self,
         mode: TxMode,
         options: &TxOptions,
-        mut f: impl FnMut(&Tx<'_>) -> Result<T>,
+        f: impl FnMut(&Tx<'_>) -> Result<T>,
     ) -> Result<T> {
-        let mut tx = self.tx(mode)?;
-        let mut restarts: u32 = 0;
-        loop {
-            let err = match f(&tx) {
-                Ok(v) if !tx.needs_restart() => match tx.commit() {
-                    Ok(()) => {
-                        tx.close()?;
-                        return Ok(v);
-                    }
-                    Err(e) => e,
-                },
-                // `f` swallowed a restart error of this transaction.
-                Ok(_) => Error::daos("daos_tx_commit", -crate::DerCode::TX_RESTART.value()),
+        let (value, closed) = run(&self.conn, mode, options, f)?;
+        closed.map(|()| value)
+    }
+}
+
+/// [`Container::transaction_with`] on a connection. After the commit: what `f`
+/// returned, and the result of the close.
+fn run<T>(
+    cont: &Arc<ContConn>,
+    mode: TxMode,
+    options: &TxOptions,
+    mut f: impl FnMut(&Tx<'_>) -> Result<T>,
+) -> Result<(T, Result<()>)> {
+    let mut tx = Tx::open(cont, mode)?;
+    let mut restarts: u32 = 0;
+    loop {
+        let err = match f(&tx) {
+            Ok(v) if !tx.needs_restart() => match tx.commit() {
+                Ok(()) => return Ok((v, tx.close())),
                 Err(e) => e,
-            };
-            let restart = err.is_tx_restart() && tx.needs_restart();
-            if !restart || options.max_restarts.is_some_and(|m| restarts >= m) {
-                let _ = tx.abort();
-                drop(tx);
-                return Err(err);
-            }
-            restarts += 1;
-            tx.restart()?;
+            },
+            // `f` swallowed a restart error of this transaction.
+            Ok(_) => Error::daos("daos_tx_commit", -crate::DerCode::TX_RESTART.value()),
+            Err(e) => e,
+        };
+        let restart = err.is_tx_restart() && tx.needs_restart();
+        if !restart || options.max_restarts.is_some_and(|m| restarts >= m) {
+            let _ = tx.abort();
+            drop(tx);
+            return Err(err);
         }
+        restarts += 1;
+        tx.restart()?;
+    }
+}
+
+/// Run `f`, which reads and then writes, in `tx`, or in a transaction of its
+/// own that is committed when `f` succeeds.
+///
+/// This is how the crate makes a write that depends on whether a key exists.
+/// The conditional writes of DAOS 2.6.0 to 2.8.1 are not used for that: they
+/// take a key for absent that was removed and written again in one transaction
+/// (DAOS-20232), before 2.8.1 they ignore conditions on akeys in some requests
+/// (DAOS-19258), and they can end the client (DAOS-19937) or an engine
+/// (DAOS-20014) when they are part of a transaction. The servers put the transactions of all clients in an
+/// order in which what each one read holds until its writes, and refuse a commit
+/// with `DER_TX_RESTART` when there is no place for it.
+///
+/// A failed close of the own transaction is not an error of the call: the
+/// answer of `f` is committed by then. The connection keeps the failure, and the
+/// close of the container returns it.
+pub(crate) fn within<T>(
+    tx: Option<&Tx<'_>>,
+    cont: &Arc<ContConn>,
+    mut f: impl FnMut(&Tx<'_>) -> Result<T>,
+) -> Result<T> {
+    match tx {
+        Some(tx) => {
+            tx.handle_for(cont, true)?;
+            f(tx)
+        }
+        None => run(cont, TxMode::ReadWrite, &TxOptions::default(), f).map(|(v, _)| v),
     }
 }
 

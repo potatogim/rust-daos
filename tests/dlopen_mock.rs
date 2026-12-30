@@ -2370,6 +2370,33 @@ fn committed_reads_through_the_library() {
     assert_eq!(&buf, b"\0\0\0\0\0\0\0x");
     array_sizes_in_transactions(&c, &a);
     transactions_of_destroy_and_record_akeys(&c);
+    an_array_created_by_two_threads(&c);
+}
+
+/// Two threads that both found no array create it: the commit of the second one
+/// is asked for a restart, and the call finds the array of the first one then.
+fn an_array_created_by_two_threads(c: &Container) {
+    let ctl = MockCtl::open(MockVariant::Full);
+    let id = new_oid(c, ObjectType::Array);
+    let commits = ctl.calls("daos_tx_commit");
+    let restarts = ctl.calls("daos_tx_restart");
+    ctl.set_hold("daos_tx_commit", true);
+    let made = thread::scope(|s| {
+        let create = |cell| s.spawn(move || c.array_create(id, cell, 64).map(|a| a.cell_size()));
+        let threads = [create(1), create(8)];
+        let both = wait_for(|| ctl.calls("daos_tx_commit") == commits + 2);
+        ctl.set_hold("daos_tx_commit", false);
+        let made = threads.map(|t| t.join().unwrap());
+        assert!(both, "the two calls did not meet at the commit");
+        made
+    });
+    let cell = match &made {
+        [Ok(cell), Err(e)] | [Err(e), Ok(cell)] if e.is_already_exists() => *cell,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(ctl.calls("daos_tx_restart"), restarts + 1);
+    let a = c.array_open(id, OpenMode::ReadOnly).unwrap();
+    assert_eq!(a.cell_size(), cell);
 }
 
 /// What libdaos does to the size of a byte array of chunks of 64 cells

@@ -1425,13 +1425,15 @@ static struct arrmeta arrays[MAX_OBJS];
 static struct txh     txs[MAX_TXS];
 
 /* What a transaction does to an array besides its records, applied at the
- * commit: a destroy drops the metadata, any other change marks the epoch.
+ * commit: a destroy drops the metadata, a create makes it (with the cell and
+ * chunk size), any other change marks the epoch.
  * The array is named by container and object id; the table grows. */
 struct pend {
 	uint64_t tx;
 	int      cont;
 	uint64_t lo, hi;
 	int      destroy;
+	uint64_t cell, chunk; /* 0 unless created */
 };
 static struct pend *pends;
 static size_t       npends, cap_pends;
@@ -2819,8 +2821,8 @@ int mock_event_submit(const char *name, void *ev, int is_errno, int (*run)(void 
 
 static int kv_put_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *key,
 			 uint64_t size, const void *buf);
-static int kv_get_locked(daos_handle_t oh, daos_handle_t th, const char *key, uint64_t *size,
-			 void *buf);
+static int kv_get_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *key,
+			 uint64_t *size, void *buf);
 static int kv_remove_locked(daos_handle_t oh, daos_handle_t th, const char *key);
 
 enum kv_op { KV_GET, KV_PUT, KV_REMOVE };
@@ -2847,7 +2849,7 @@ kv_run(void *arg, int go)
 		pthread_mutex_lock(&lock);
 		switch (r->op) {
 		case KV_GET:
-			rc = kv_get_locked(r->oh, (daos_handle_t){0}, r->key, r->size, r->buf);
+			rc = kv_get_locked(r->oh, (daos_handle_t){0}, 0, r->key, r->size, r->buf);
 			break;
 		case KV_PUT:
 			rc = kv_put_locked(r->oh, (daos_handle_t){0}, 0, r->key, r->len, r->buf);
@@ -2915,7 +2917,8 @@ daos_kv_put(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *key,
 }
 
 static int
-kv_get_locked(daos_handle_t oh, daos_handle_t th, const char *key, uint64_t *size, void *buf)
+kv_get_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *key, uint64_t *size,
+	      void *buf)
 {
 	struct objh *o;
 	int          rc = data_check(oh, th, 0, &o);
@@ -2926,6 +2929,9 @@ kv_get_locked(daos_handle_t oh, daos_handle_t th, const char *key, uint64_t *siz
 		return -DER_INVAL;
 	struct rec *r = r_find(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key),
 			       (const uint8_t *)"0", 1, 1, 0);
+	/* DAOS_COND_KEY_GET */
+	if ((flags & COND_DKEY_GET) && !r)
+		return -DER_NONEXIST;
 	uint64_t cap = *size;
 	*size        = r ? r->vlen : 0;
 	if (!buf || cap == 0 || !r)
@@ -2943,8 +2949,7 @@ daos_kv_get(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *key,
 	MOCK_ENTER("daos_kv_get");
 	if (ev)
 		return kv_submit("daos_kv_get", KV_GET, oh, th, flags, key, size, 0, buf, ev);
-	(void)flags;
-	LOCKED(kv_get_locked(oh, th, key, size, buf));
+	LOCKED(kv_get_locked(oh, th, flags, key, size, buf));
 }
 
 static int
@@ -3125,6 +3130,17 @@ arr_room(void)
 	return 0;
 }
 
+/* A new entry for array o and transaction tx; arr_room() made room for it. */
+static struct pend *
+pend_add(struct objh *o, uint64_t tx)
+{
+	if (npends == cap_pends)
+		abort();
+	struct pend *p = &pends[npends++];
+	*p             = (struct pend){.tx = tx, .cont = o->cont, .lo = o->lo, .hi = o->hi};
+	return p;
+}
+
 /* Record a change of array o by transaction tx for its commit, once the
  * change was made; arr_room() made room for it before. */
 static void
@@ -3132,45 +3148,53 @@ arr_pend(struct objh *o, uint64_t tx, int destroy)
 {
 	for (size_t i = 0; i < npends; i++)
 		if (pends[i].tx == tx && pends[i].cont == o->cont && pends[i].lo == o->lo &&
-		    pends[i].hi == o->hi && pends[i].destroy == destroy)
+		    pends[i].hi == o->hi && pends[i].destroy == destroy && !pends[i].cell)
 			return;
-	if (npends == cap_pends)
-		abort();
-	pends[npends].tx      = tx;
-	pends[npends].cont    = o->cont;
-	pends[npends].lo      = o->lo;
-	pends[npends].hi      = o->hi;
-	pends[npends].destroy = destroy;
-	npends++;
+	pend_add(o, tx)->destroy = destroy;
 }
 
 static int
-array_create_locked(daos_handle_t coh, daos_obj_id_t oid, uint64_t cell, uint64_t chunk,
-		    daos_handle_t *oh)
+array_create_locked(daos_handle_t coh, daos_obj_id_t oid, daos_handle_t th, uint64_t cell,
+		    uint64_t chunk, daos_handle_t *oh)
 {
 	struct handle *c = h_find(coh.cookie, H_CONT);
+	struct objh   *o;
+	int            rc;
 
 	if (!c)
 		return -DER_NO_HDL;
 	if (otype(oid.hi) != 11 || !cell || !chunk)
 		return -DER_INVAL;
-	struct arrmeta *m = a_find(c->cont, oid.lo, oid.hi, 1);
-	if (m->cell)
+	/* As in a program for the servers of today: without a transaction they
+	 * can miss the sizes of an array and replace them (DAOS-20232). */
+	if (!th.cookie) {
+		fprintf(stderr, "daos_array_create: called without a transaction\n");
+		abort();
+	}
+	struct arrmeta *m = a_find(c->cont, oid.lo, oid.hi, 0);
+	if (m && m->cell)
 		return -DER_EXIST;
-	m->cell  = cell;
-	m->chunk = chunk;
-	return obj_open_kind(coh, oid, OO_RW, oh, K_ARRAY, cell, chunk);
+	if ((rc = obj_open_kind(coh, oid, OO_RW, oh, K_ARRAY, cell, chunk)))
+		return rc;
+	if ((rc = data_check(*oh, th, 1, &o)) || (rc = arr_room())) {
+		o_find(oh->cookie)->used = 0;
+		c->users--;
+		return rc;
+	}
+	struct pend *p = pend_add(o, th.cookie);
+	p->cell        = cell;
+	p->chunk       = chunk;
+	return 0;
 }
 
 int
 daos_array_create(daos_handle_t coh, daos_obj_id_t oid, daos_handle_t th, uint64_t cell,
 		  uint64_t chunk, daos_handle_t *oh, void *ev)
 {
-	(void)th;
 	MOCK_ENTER("daos_array_create");
 	if (ev || !oh)
 		return -DER_INVAL;
-	LOCKED(array_create_locked(coh, oid, cell, chunk, oh));
+	LOCKED(array_create_locked(coh, oid, th, cell, chunk, oh));
 }
 
 static int
@@ -3657,13 +3681,41 @@ pd_end(uint64_t tx, int commit)
 			i++;
 			continue;
 		}
-		struct arrmeta *m = commit ? a_find(p->cont, p->lo, p->hi, 0) : NULL;
-		if (m && p->destroy)
+		struct arrmeta *m = commit ? a_find(p->cont, p->lo, p->hi, p->cell != 0) : NULL;
+		if (m && p->cell) {
+			m->cell  = p->cell;
+			m->chunk = p->chunk;
+		} else if (m && p->destroy)
 			m->used = 0;
 		else if (m)
 			m->epoch = ++epoch_now;
 		pends[i] = pends[--npends];
 	}
+}
+
+/* The commit of an open transaction fails: its changes are dropped. */
+static void
+tx_fail_locked(struct txh *t, daos_handle_t th, int rc)
+{
+	for (int i = 0; i < MAX_RECS; i++)
+		if (recs[i].used && recs[i].tx == th.cookie)
+			r_drop(&recs[i]);
+	pd_end(th.cookie, 0);
+	t->status = rc == -DER_TX_RESTART ? TXS_FAILED : TXS_ABORTED;
+}
+
+/* Another transaction created an array first that this one creates as well. */
+static int
+tx_conflicts(uint64_t tx)
+{
+	for (size_t i = 0; i < npends; i++) {
+		struct pend    *p = &pends[i];
+		struct arrmeta *m =
+		    p->tx == tx && p->cell ? a_find(p->cont, p->lo, p->hi, 0) : NULL;
+		if (m && m->cell)
+			return 1;
+	}
+	return 0;
 }
 
 /* op: 0 commit, 1 abort, 2 restart, 3 close */
@@ -3687,6 +3739,10 @@ tx_end_locked(daos_handle_t th, int op)
 		return -DER_NO_PERM;
 	if (op == 2 && t->status != TXS_FAILED)
 		return -DER_NO_PERM;
+	if (op == 0 && tx_conflicts(th.cookie)) {
+		tx_fail_locked(t, th, -DER_TX_RESTART);
+		return -DER_TX_RESTART;
+	}
 	for (int i = 0; i < MAX_RECS; i++) {
 		struct rec *r = &recs[i];
 		if (!r->used || r->tx != th.cookie)
@@ -3723,13 +3779,8 @@ tx_commit_failed(daos_handle_t th, int rc)
 {
 	pthread_mutex_lock(&lock);
 	struct txh *t = t_find(th.cookie);
-	if (t && rc != 0 && t->status == TXS_OPEN) {
-		for (int i = 0; i < MAX_RECS; i++)
-			if (recs[i].used && recs[i].tx == th.cookie)
-				r_drop(&recs[i]);
-		pd_end(th.cookie, 0);
-		t->status = rc == -DER_TX_RESTART ? TXS_FAILED : TXS_ABORTED;
-	}
+	if (t && rc != 0 && t->status == TXS_OPEN)
+		tx_fail_locked(t, th, rc);
 	pthread_mutex_unlock(&lock);
 }
 
