@@ -1121,6 +1121,10 @@ impl MemDfs {
             .collect()
     }
 
+    #[cfg_attr(
+        not(any(feature = "eq", all(test, feature = "mock"))),
+        allow(dead_code)
+    )]
     pub(crate) fn stamp(&self) -> Stamp {
         self.stamp
     }
