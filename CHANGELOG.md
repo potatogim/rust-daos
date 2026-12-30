@@ -9,7 +9,7 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 
-## [0.2.2] - 2026-12-30
+## [0.2.2] - 2026-12-31
 
 Fixes only; the API is the one of 0.2.0.
 

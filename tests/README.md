@@ -36,6 +36,7 @@ one line cannot be told apart. The calls added after 0.1:
 | `File::set_len`, `File::punch` | Run against DAOS 2.8.0 and 2.8.1. Sizes one byte past the start of a chunk are refused on every line. | Run against DAOS 2.6.4 and 2.6.5, with the same refusal. | Refused with `Unsupported`; run against each release. |
 | Key listings of erasure-code objects (`Object::dkeys`, `akeys`, `Kv::keys`) | Run against DAOS 2.8.1 (five engines): `dkeys` with `EC_2P1G1`, `EC_2P1G2` and `EC_4P1G1`, `akeys` with `EC_2P1G1`, `Kv::keys` with `EC_2P1G1` and `EC_4P1G1`. | Run against DAOS 2.6.4 (five engines) with the same classes for each; not run on 2.6.5. | Refused with `Unsupported`. |
 | `read_dir_plus` of erasure-code directories | Run against DAOS 2.8.1 (five engines) with `EC_2P1G1`. | Run against DAOS 2.6.4 (five engines) with `EC_2P1G1`; not run on 2.6.5. | Refused with `Unsupported`. |
+| Conditions of updates and punches (`Cond`), `Kv::put_if_absent`, `Container::array_create` | Run against DAOS 2.8.1 (one, three and five engines) and 2.8.0 (one); on objects of `EC_2P1G1` with five engines, and with three of which one was excluded. | Run against DAOS 2.6.4 (one and five engines) and 2.6.5 (one); on objects of `EC_2P1G1` on 2.6.4 with five engines. | Run against DAOS 2.6.0 (one engine). |
 | Event queues (feature `eq`): file, array, key-value and single-value operations | Run against DAOS 2.8.1 (one, three and five engines) and 2.8.0 (one). | Run against DAOS 2.6.4 (one and five engines) and 2.6.5 (one). | Run against each release (one engine). |
 
 The object calls were run with replication (`RP_2*`, `RP_3*`), the
@@ -640,6 +641,7 @@ at the end; a class left out inside a case that passed is not among them.
 | `multi_engine_largest_dkey_of_one_replicated_group` | 3 engines (`RP_3G1`) |
 | `multi_engine_record_extent_on_erasure_code` | 3 engines (`EC_2P1G1`) |
 | `multi_engine_key_query_merge_of_the_library` | 3 engines (`EC_2P1G1`) |
+| `multi_engine_update_conditions_on_erasure_code` | 3 engines (`EC_2P1G1`); conditional updates, also in a transaction, and `array_create` |
 | `multi_engine_directory_ec_defaults` | 3 engines (`EC_2P1G1` as the default of a directory on DAOS 2.8; refused on 2.6) |
 | `multi_engine_container_redundancy_rank` | 2 engines, `rd_fac` 1 at rank level |
 | `multi_engine_container_redundancy_node` | `rd_fac` 2 at node level: 3 engines on 3 nodes; runs only with `RUST_DAOS_TEST_NODES=3` (or more) |
@@ -667,16 +669,16 @@ failure, as it does a C program that cannot be built. The two
 refused; without it their object and KV must both be listed or both be
 refused. The single-engine CI system skips them all.
 
-For 0.2 all 20 `multi_engine_*` cases and the 18 `eq_*` cases of both suites
-were run, and passed, on a DAOS 2.6.4 and a DAOS 2.8.1 system; none was
-skipped. Each system had five engines in three fault domains (two, two and one
-engine), with two targets per engine, which `EC_2P1G2` needs, and a pool that
-spans all five. The 2.8.1 system kept its metadata on a file bdev (MD-on-SSD),
-the 2.6.4 system in memory only. The runs had `RUST_DAOS_TEST_NODES=3`,
-`RUST_DAOS_REQUIRE_EC_LISTING=1`, `RUST_DAOS_REQUIRE_CLASSES=1` and
-`RUST_DAOS_REQUIRE_EQ=1`. The pool had the property `rd_fac:0`: the cases that
-name a class without redundancy need containers whose default redundancy
-factor is 0.
+For 0.2.2 all 21 `multi_engine_*` cases and all cases of both suites that run
+without `--ignored`, the 18 `eq_*` cases among them, were run, and passed, on a
+DAOS 2.6.4 and a DAOS 2.8.1 system; none was skipped. Each system had five
+engines in three fault domains (two, two and one engine), with two targets per
+engine, which `EC_2P1G2` needs, and a pool that spans all five. The 2.8.1
+system kept its metadata on a file bdev (MD-on-SSD), the 2.6.4 system in memory
+only. The runs had `RUST_DAOS_TEST_NODES=3`, `RUST_DAOS_REQUIRE_EC_LISTING=1`,
+`RUST_DAOS_REQUIRE_CLASSES=1` and `RUST_DAOS_REQUIRE_EQ=1`. The pool had the
+property `rd_fac:0`: the cases that name a class without redundancy need
+containers whose default redundancy factor is 0.
 
 ## Manual cases
 
