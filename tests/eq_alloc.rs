@@ -5,11 +5,11 @@
 //! backend (features `mock` and `eq`). The backend allocates in every call
 //! as well, so each number holds the crate and the backend together: the
 //! limits catch an allocation that was added by accident on either path.
-//! A test binary of its own, with one test: the allocator counts for the
-//! whole process.
+//! A test binary of its own, as it has its own allocator, which counts for
+//! each thread: the one that started the test allocates now and then too.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,12 +25,20 @@ const QUEUED: f64 = 12.0;
 
 struct Counting;
 
-static CALLS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static CALLS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// One allocation more on this thread.
+fn count() {
+    // Not at the end of a thread, when the counter may be gone.
+    let _ = CALLS.try_with(|calls| calls.set(calls.get() + 1));
+}
 
 // SAFETY: every call is passed on to the system allocator unchanged.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        CALLS.fetch_add(1, Ordering::Relaxed);
+        count();
         // SAFETY: the caller keeps the rules of `alloc`.
         unsafe { System.alloc(l) }
     }
@@ -41,7 +49,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
-        CALLS.fetch_add(1, Ordering::Relaxed);
+        count();
         // SAFETY: the caller keeps the rules of `realloc`.
         unsafe { System.realloc(p, l, n) }
     }
@@ -55,11 +63,11 @@ fn per_call(n: u64, mut f: impl FnMut()) -> f64 {
     for _ in 0..64 {
         f();
     }
-    let before = CALLS.load(Ordering::SeqCst);
+    let before = CALLS.get();
     for _ in 0..n {
         f();
     }
-    (CALLS.load(Ordering::SeqCst) - before) as f64 / n as f64
+    (CALLS.get() - before) as f64 / n as f64
 }
 
 #[test]

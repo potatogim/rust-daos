@@ -102,8 +102,9 @@ int mock_cont_dfs_attr_store(const unsigned char *uuid, const void *attr, size_t
 int mock_cont_dfs_attr_load(daos_handle_t coh, void *attr, size_t len);
 int mock_class_is_ec(unsigned ord);
 int mock_list_begin(void *anchor, int attaches, int dir);
-int mock_list_page(void *anchor, const size_t *lens, size_t total, size_t max, size_t cap,
-		   size_t *first, size_t *n, uint64_t *need);
+int mock_key_order(const void *a, size_t alen, const void *b, size_t blen);
+int mock_list_page(void *anchor, const void *const *keys, const size_t *lens, size_t total,
+		   size_t max, size_t cap, size_t *first, size_t *n, uint64_t *need);
 long mock_attached(int dir);
 
 #define DFS_BALANCED 4
@@ -156,6 +157,7 @@ struct dfs {
 struct dfs_obj {
 	char     path[4096];
 	uint64_t oid;
+	uint64_t oid_hi;
 	mode_t   mode;
 	int      flags;
 };
@@ -163,6 +165,7 @@ struct entry {
 	char    *path;
 	uint64_t oid;
 	mode_t   mode;
+	gid_t    gid;
 	char    *data;
 	size_t   size;
 	uint32_t cid;       /* object class the entry was made with */
@@ -224,6 +227,7 @@ add(const char *path, mode_t mode)
 	e->path = strdup(path);
 	e->oid  = next_oid++;
 	e->mode = mode;
+	e->gid  = getegid();
 	return e;
 }
 
@@ -298,7 +302,10 @@ fill(struct entry *e, struct stat *st)
 	st->st_mode = e->mode;
 	st->st_size = (off_t)e->size;
 	st->st_uid  = geteuid();
-	st->st_gid  = getegid();
+	st->st_gid  = e->gid;
+	/* A time of its own for each object. */
+	st->st_mtim.tv_sec  = 1000000000 + (time_t)e->oid;
+	st->st_mtim.tv_nsec = 123456789;
 }
 
 int
@@ -474,9 +481,10 @@ dfs_lookup(dfs_t *dfs, const char *path, int flags, dfs_obj_t **obj, mode_t *mod
 	dfs_obj_t *o = calloc(1, sizeof(*o));
 	live_objects++;
 	snprintf(o->path, sizeof(o->path), "%s", norm);
-	o->oid   = e->oid;
-	o->mode  = e->mode;
-	o->flags = flags;
+	o->oid    = e->oid;
+	o->oid_hi = MOCK_OID_HI(e);
+	o->mode   = e->mode;
+	o->flags  = flags;
 	if (mode)
 		*mode = e->mode;
 	if (stbuf)
@@ -515,6 +523,8 @@ dfs_open(dfs_t *dfs, dfs_obj_t *parent, const char *name, mode_t mode, int flags
 			rc = EEXIST;
 		else if (!S_ISREG(e->mode))
 			rc = EINVAL;
+		else if ((flags & O_TRUNC) && dfs->ro)
+			rc = EPERM;
 		else if (flags & O_TRUNC)
 			e->size = 0;
 	} else if (rc == 0) {
@@ -530,10 +540,11 @@ dfs_open(dfs_t *dfs, dfs_obj_t *parent, const char *name, mode_t mode, int flags
 		dfs_obj_t *o = calloc(1, sizeof(*o));
 		live_objects++;
 		snprintf(o->path, sizeof(o->path), "%s", path);
-		o->oid   = e->oid;
-		o->mode  = mode;
-		o->flags = flags;
-		*obj     = o;
+		o->oid    = e->oid;
+		o->oid_hi = MOCK_OID_HI(e);
+		o->mode   = mode;
+		o->flags  = flags;
+		*obj      = o;
 	}
 	pthread_mutex_unlock(&lock);
 	return rc;
@@ -755,7 +766,9 @@ dfs_get_size(dfs_t *dfs, dfs_obj_t *obj, uint64_t *size)
 static int
 cmp_str(const void *a, const void *b)
 {
-	return strcmp(*(char *const *)a, *(char *const *)b);
+	const char *x = *(char *const *)a, *y = *(char *const *)b;
+
+	return mock_key_order(x, strlen(x), y, strlen(y));
 }
 
 /* Give the directory `path` the object class `cid`, as if it had been made
@@ -827,7 +840,8 @@ dfs_iterate(dfs_t *dfs, dfs_obj_t *obj, daos_anchor_t *anchor, uint32_t *nr, siz
 		rc = mock_list_begin(anchor, ec, 1);
 		if (rc)
 			break;
-		if (mock_list_page(anchor, lens, count, *nr - got, size, &first, &n, &need)) {
+		if (mock_list_page(anchor, (const void *const *)names, lens, count, *nr - got, size,
+				   &first, &n, &need)) {
 			rc = E2BIG;
 			break;
 		}
@@ -988,9 +1002,10 @@ dfs_lookup_rel(dfs_t *dfs, dfs_obj_t *parent, const char *name, int flags, dfs_o
 		dfs_obj_t *o = calloc(1, sizeof(*o));
 		live_objects++;
 		snprintf(o->path, sizeof(o->path), "%s", path);
-		o->oid   = e->oid;
-		o->mode  = e->mode;
-		o->flags = flags;
+		o->oid    = e->oid;
+		o->oid_hi = MOCK_OID_HI(e);
+		o->mode   = e->mode;
+		o->flags  = flags;
 		if (mode)
 			*mode = e->mode;
 		if (stbuf)
@@ -1006,22 +1021,16 @@ typedef struct {
 	uint64_t hi;
 } daos_obj_id_t;
 
+/* The id the handle holds, whatever its name leads to by now. */
 int
 dfs_obj2id(dfs_obj_t *obj, daos_obj_id_t *oid)
 {
 	ENTER("dfs_obj2id");
-	int rc;
-
 	if (!obj || !oid)
 		return EINVAL;
-	pthread_mutex_lock(&lock);
-	struct entry *e = obj_entry(obj, &rc);
-	if (e) {
-		oid->lo = e->oid;
-		oid->hi = MOCK_OID_HI(e);
-	}
-	pthread_mutex_unlock(&lock);
-	return rc;
+	oid->lo = obj->oid;
+	oid->hi = obj->oid_hi;
+	return 0;
 }
 
 /* dfs_obj_info_t (daos_fs.h). */
@@ -1221,6 +1230,63 @@ dfs_obj_set_chunk_size(dfs_t *dfs, dfs_obj_t *obj, int flags, uint64_t csize)
 	return rc;
 }
 
+/* The arguments of the last dfs_osetattr, for mock_last_setattr. */
+static char last_setattr[4096 + 128];
+
+/* "<path of the handle>|<flags>|<st_gid>" of the last dfs_osetattr call. */
+size_t
+mock_last_setattr(char *buf, size_t len)
+{
+	size_t n;
+
+	pthread_mutex_lock(&lock);
+	n = strlen(last_setattr);
+	if (n >= len)
+		n = len ? len - 1 : 0;
+	if (len) {
+		memcpy(buf, last_setattr, n);
+		buf[n] = 0;
+	}
+	pthread_mutex_unlock(&lock);
+	return n;
+}
+
+/* Every entry that is there now belongs to the group gid. */
+void
+mock_set_group(unsigned gid)
+{
+	pthread_mutex_lock(&lock);
+	for (size_t i = 0; i < nents; i++)
+		ents[i].gid = (gid_t)gid;
+	pthread_mutex_unlock(&lock);
+}
+
+/* Only DFS_SET_ATTR_GID, which the crate sets to the group the entry has. */
+int
+dfs_osetattr(dfs_t *dfs, dfs_obj_t *obj, struct stat *stbuf, int flags)
+{
+	int rc;
+
+	ENTER("dfs_osetattr");
+	EVENT();
+	if (!dfs || !obj || !stbuf)
+		return EINVAL;
+	if (dfs->ro || (obj->flags & O_ACCMODE) == O_RDONLY)
+		return EPERM;
+	if (flags != 1 << 5)
+		return EINVAL;
+	pthread_mutex_lock(&lock);
+	snprintf(last_setattr, sizeof(last_setattr), "%s|%d|%u", obj->path, flags,
+		 (unsigned)stbuf->st_gid);
+	struct entry *e = obj_entry(obj, &rc);
+	if (e) {
+		e->gid = stbuf->st_gid;
+		fill(e, stbuf);
+	}
+	pthread_mutex_unlock(&lock);
+	return rc;
+}
+
 /* The arguments of the last dfs_punch, for mock_last_punch. */
 static char last_punch[4096 + 128];
 
@@ -1374,8 +1440,8 @@ dfs_readdirplus(dfs_t *dfs, dfs_obj_t *obj, daos_anchor_t *anchor, uint32_t *nr,
 		rc = mock_list_begin(anchor, ec, 1);
 		if (rc)
 			break;
-		if (mock_list_page(anchor, lens, count, *nr - got, (size_t)*nr * 255, &first, &n,
-				   &need)) {
+		if (mock_list_page(anchor, (const void *const *)names, lens, count, *nr - got,
+				   (size_t)*nr * 255, &first, &n, &need)) {
 			rc = E2BIG;
 			break;
 		}

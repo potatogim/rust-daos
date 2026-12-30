@@ -1449,6 +1449,25 @@ impl MockCtl {
         String::from_utf8(buf).unwrap()
     }
 
+    /// The arguments of the last `dfs_osetattr` the mock saw:
+    /// `<path of the handle>|<flags>|<st_gid>`.
+    pub fn last_setattr(&self) -> String {
+        let f: unsafe extern "C" fn(*mut libc::c_char, libc::size_t) -> libc::size_t =
+            self.sym("mock_last_setattr");
+        let mut buf = vec![0u8; 1 << 13];
+        // SAFETY: buffer of the given length.
+        let n = unsafe { f(buf.as_mut_ptr().cast(), buf.len()) };
+        buf.truncate(n);
+        String::from_utf8(buf).unwrap()
+    }
+
+    /// Every entry of the mock belongs to the group `gid` from now on.
+    pub fn set_group(&self, gid: u32) {
+        let f: unsafe extern "C" fn(libc::c_uint) = self.sym("mock_set_group");
+        // SAFETY: a plain value; stored under the lock of the mock.
+        unsafe { f(gid) }
+    }
+
     /// The flags of the last `dfs_mount` that succeeded.
     pub fn last_mount_flags(&self) -> libc::c_int {
         let f: unsafe extern "C" fn() -> libc::c_int = self.sym("mock_last_mount_flags");

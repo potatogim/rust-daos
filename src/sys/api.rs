@@ -769,6 +769,7 @@ raw_api! {
         dfs_obj_set_oclass(dfs: *mut dfs_t, obj: *mut dfs_obj_t, flags: c_int, cid: u32) -> c_int;
         dfs_obj_set_chunk_size(dfs: *mut dfs_t, obj: *mut dfs_obj_t, flags: c_int, csize: u64) -> c_int;
         dfs_punch(dfs: *mut dfs_t, obj: *mut dfs_obj_t, offset: u64, len: u64) -> c_int;
+        dfs_osetattr(dfs: *mut dfs_t, obj: *mut dfs_obj_t, stbuf: *mut stat_t, flags: c_int) -> c_int;
     }
 }
 

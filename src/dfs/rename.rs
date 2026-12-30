@@ -14,7 +14,7 @@ use std::sync::atomic::Ordering;
 
 use super::metadata::FileType;
 use super::walk::{object_id, Last, Walk};
-use super::{Dfs, EffectiveConsistency, Op};
+use super::{remove, Dfs, EffectiveConsistency, Op};
 use crate::error::{Error, Result};
 use crate::path;
 use crate::sys::api::opt;
@@ -59,24 +59,20 @@ impl Dfs {
     ///   [`Consistency::Balanced`](crate::Consistency::Balanced) is not
     ///   enough, because `DFS_USE_DTX=0` overrides it on a container created
     ///   relaxed.
+    ///
+    ///   A file that another client creates under `to` during the call can be
+    ///   lost, also without DTX: libdfs removes what it finds there by then,
+    ///   and the call returns `Ok`. A name that appears later still makes the
+    ///   move fail without DTX, with `EEXIST` and `op` `"dfs_move"`, and `from`
+    ///   stays as it was.
     /// - `to` a regular file: it is replaced. This needs DTX; on any other
     ///   mount the call returns [`Error::Unsupported`] before it changes
     ///   anything. The object of the old destination is emptied: a
     ///   [`File`](crate::File) opened on `to` before the call keeps its
     ///   handle to that object, reads no data afterwards and never sees the
     ///   new content. Readers that must finish with the old content have to
-    ///   be done before the replace. On DAOS 2.8.1 the name that a replace
-    ///   leaves can afterwards be removed or moved only through a mount
-    ///   with DTX: on a mount without it `dfs_remove` and the removal of
-    ///   the old name inside `dfs_move` answer `ENOENT`, although the entry
-    ///   exists and reads normally (the replace removed the name and
-    ///   entered it again in one transaction, and the conditional removal
-    ///   that libdfs uses without DTX does not see it). Such a move leaves
-    ///   both names. A removal of a file leaves the name, but its content is
-    ///   gone: libdfs empties the object before it removes the name. Remove
-    ///   the entry through the mount with DTX. A recursive removal of a
-    ///   directory above such a name can fail in the same way. Clients that
-    ///   mount relaxed, such as a default dfuse mount, are affected too.
+    ///   be done before the replace. See "Names that a replace leaves" below
+    ///   for what other clients can no longer do with the name.
     /// - `from` and `to` name the same entry (the same name in the same
     ///   directory, also when the two paths reach it through different links):
     ///   `Ok`, without a `dfs_move`.
@@ -100,7 +96,8 @@ impl Dfs {
     /// are names of one object. A missing directory on a path is `ENOENT` with
     /// `op` `"dfs_lookup_rel"`, and a failure of the move itself has `op`
     /// `"dfs_move"`. [`Error::MissingSymbol`] when the library lacks
-    /// `dfs_lookup_rel`, `dfs_obj2id`, `dfs_get_symlink_value` or `dfs_move`.
+    /// `dfs_lookup_rel`, `dfs_obj2id`, `dfs_get_symlink_value` or `dfs_move`,
+    /// or on a mount without DTX `dfs_osetattr`.
     ///
     /// The handles opened for the checks are released after the move. When
     /// that fails, the error has `op` `"dfs_release"` although the entry has
@@ -109,6 +106,63 @@ impl Dfs {
     /// Symbolic links in the directories of both paths are followed by this
     /// crate, one component at a time, so links with absolute values work
     /// in any directory.
+    ///
+    /// # Names that a replace leaves
+    ///
+    /// A replace removes the name and enters it again in one transaction.
+    /// On DAOS 2.6.0 to 2.6.5 and 2.8.0 to 2.8.1 (seen on 2.6.4 and 2.8.1;
+    /// DAOS-20232) requests that depend on whether a name exists then take
+    /// it for absent, while lookups, listings, reads and writes work as
+    /// usual. This lasts until the servers have tidied up the history of the
+    /// name, for which nothing sets a limit: in tests it was over after 45
+    /// seconds in which nothing used the pool, and still there after 90
+    /// seconds while other containers of the pool were in use, and after 110
+    /// seconds with a request every two seconds. This crate checks the name
+    /// before it creates, removes or moves an entry:
+    ///
+    /// - Creating, on every mount, also with DTX: libdfs would put a new
+    ///   empty file or directory in place of the entry, and the old content
+    ///   would be lost. The crate looks for the name first, so
+    ///   [`create`](crate::OpenOptions::create) opens the existing file (and
+    ///   empties it only with `truncate`, as [`Dfs::create`] and
+    ///   [`Dfs::write`] do), and [`create_new`](crate::OpenOptions::create_new) and
+    ///   [`create_dir`](Dfs::create_dir) return `EEXIST`.
+    /// - Removing or moving the entry on a mount without DTX: libdfs would
+    ///   answer `ENOENT`, with the file already emptied or with a second
+    ///   name entered. The crate returns [`Error::Unsupported`], and a file
+    ///   keeps its content and its one name; only a removal in a full pool
+    ///   empties it, see [`remove_file`](Dfs::remove_file). A recursive
+    ///   removal can have removed other entries before it meets this one, and
+    ///   a directory with such a name has lost its entries by then, see
+    ///   [`remove_dir_all`](Dfs::remove_dir_all). Remove or move the entry
+    ///   through a mount with DTX; in a pool that is in use, waiting may not
+    ///   help.
+    ///
+    ///   The check writes to the metadata of the pool, and may move the times
+    ///   of the last change and of the last access of the file forward, also
+    ///   when the call fails later. It sets the owning group that the file
+    ///   had, by the name: it can undo a change of the group that another
+    ///   client makes at the same time, and an entry that another client puts
+    ///   there at that moment can get and keep the group of the old one. In a
+    ///   pool without free space for the check a move fails with `ENOSPC` and
+    ///   `op` `"dfs_osetattr"`.
+    ///
+    ///   A name that another client removes and enters again during the call
+    ///   is not refused: the call goes on with the new entry. When that has
+    ///   happened to four entries in a row, the call returns `ENOENT`,
+    ///   although there can be a fifth by then.
+    ///
+    /// [`set_dir_defaults`](Dfs::set_dir_defaults), which needs DAOS 2.6.4 or
+    /// later, returns the `ENOENT` of libdfs for a directory that has replaced
+    /// another one, on every mount, also with DTX, and changes nothing. In a
+    /// pool without free space for metadata it is `ENOSPC`, as for every
+    /// directory. Set the defaults before the move.
+    ///
+    /// The check and the request are two steps: a replace by another client
+    /// between them has the effect described for libdfs. Programs that do
+    /// not use this crate have no such check. A default dfuse mount, for
+    /// example, runs without DTX: the removal of such a file fails there and
+    /// empties the file.
     ///
     /// # Publishing a file
     ///
@@ -146,14 +200,34 @@ impl Dfs {
     /// is complete. Readers that must finish with the old content need an
     /// agreement with the writer, or files under names of their own that stay
     /// until those readers are done.
+    ///
+    /// # Replacing a file without DTX
+    ///
+    /// Write the new content under a staging name and close it, remove the old
+    /// file, and move the new one to the name. In between readers find no file.
+    /// From the removal on, the file under the staging name can be the only one
+    /// with content, so keep it until the move has returned `Ok`:
+    ///
+    /// - When [`remove_file`](Dfs::remove_file) returns [`Error::Unsupported`],
+    ///   a replace had put the old file there, and its name stays. In a full
+    ///   pool the file can be empty by then: look at it before you rely on its
+    ///   content.
+    /// - When the move fails with `ENOSPC` and `op` `"dfs_osetattr"`, nothing has
+    ///   moved. It can be repeated when the pool has space again.
+    /// - After any other error of the move, compare `object_id` of
+    ///   [`layout`](Dfs::layout) for the two names before you remove one of them
+    ///   or repeat the steps. If it is the same, both are names of one object,
+    ///   and removing either empties the other: recover as described above for an
+    ///   absent `to`. [`Error::Unsupported`] does not tell this case from a file
+    ///   that another client has put under the name.
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
         move_entry(self, from, to, Moved::File)
     }
 
     /// Move the directory `from` to `to`, inside this mount. `to` is absent
-    /// or an empty directory, which is replaced. As for a replaced file (see
-    /// [`rename`](Dfs::rename)), on DAOS 2.8.1 the name of a replaced
-    /// directory can afterwards be removed only through a mount with DTX.
+    /// or an empty directory, which is replaced. For some time afterwards the
+    /// name of a replaced directory can be removed only through a mount with
+    /// DTX, see "Names that a replace leaves" at [`rename`](Dfs::rename).
     ///
     /// The checks and the move are separate requests to the servers: the
     /// caller must keep other writers from changing the two entries and the
@@ -221,18 +295,28 @@ fn move_entry(dfs: &Dfs, from: &str, to: &str, moved: Moved) -> Result<()> {
             return Err(Error::dfs("rename", libc::EBUSY, p.as_str()));
         }
     }
-    // One pass from the first lookup to the release of the last handle.
-    let op = mount.enter()?;
-    let a = Walk::resolve(mount, &op, &src, false, "rename")?;
-    let b = Walk::resolve(mount, &op, &dst, false, "rename")?;
-    let result = check_and_move(dfs, &op, &a, &src, &b, &dst, moved);
-    // Both are released whatever happened; a failed release is reported
-    // only when nothing failed before it.
-    let released_b = b.finish();
-    let released_a = a.finish();
-    result.and(released_b).and(released_a)
+    for _ in 0..remove::MAX_ATTEMPTS {
+        // One pass from the first lookup to the release of the last handle.
+        let op = mount.enter()?;
+        let a = Walk::resolve(mount, &op, &src, false, "rename")?;
+        let b = Walk::resolve(mount, &op, &dst, false, "rename")?;
+        let result = check_and_move(dfs, &op, &a, &src, &b, &dst, moved);
+        // Both are released whatever happened; a failed release is reported
+        // only when nothing failed before it.
+        let released_b = b.finish();
+        let released_a = a.finish();
+        let done = result?;
+        released_b.and(released_a)?;
+        if done {
+            return Ok(());
+        }
+    }
+    // Each file that was found has been removed by another client.
+    Err(Error::dfs("rename", libc::ENOENT, src))
 }
 
+/// `false` when another client has put another file in the place of the source
+/// before anything was changed.
 fn check_and_move(
     dfs: &Dfs,
     op: &Op<'_>,
@@ -241,7 +325,7 @@ fn check_and_move(
     b: &Walk<'_>,
     dst: &str,
     moved: Moved,
-) -> Result<()> {
+) -> Result<bool> {
     let unsupported = |what| Err(Error::Unsupported { what });
     let (src_obj, src_mode) = match a.last() {
         Last::Entry { obj, mode } => (*obj, *mode),
@@ -267,7 +351,7 @@ fn check_and_move(
     // The same entry: nothing to do. Only DAOS 2.8.1 has this check in
     // libdfs; older libraries would remove the entry.
     if a.parent().id == b.parent().id && a.name() == b.name() {
-        return Ok(());
+        return Ok(true);
     }
     let src_id = object_id(op, src_obj, src)?;
     let replaces = match b.last() {
@@ -309,6 +393,22 @@ fn check_and_move(
         }
         _ => {}
     }
+    // Without DTX libdfs enters the new name, and only then finds out
+    // whether it can remove the old one.
+    if !dtx {
+        // The check is a write: not for a move that cannot follow.
+        if let Some(e) = op.backend().lacks("dfs_move") {
+            return Err(e);
+        }
+        if !remove::is_seen(op, src_obj, src)? {
+            let mount = &dfs.mount;
+            let (parent, name) = (a.parent().obj.0, a.name());
+            let (other, _) =
+                remove::what_took_the_place(mount, op, parent, name, src_id, "rename", src)?;
+            remove::release(op, other, src)?;
+            return Ok(false);
+        }
+    }
     // libdfs does not check that a directory stays outside itself.
     if moved == Moved::Dir && b.ancestors().any(|id| id == src_id) {
         return Err(Error::dfs("rename", libc::EINVAL, dst));
@@ -338,7 +438,7 @@ fn check_and_move(
     if rc != 0 {
         return Err(Error::dfs("dfs_move", rc, src));
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(all(test, feature = "mock"))]

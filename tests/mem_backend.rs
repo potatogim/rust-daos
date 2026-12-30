@@ -297,8 +297,8 @@ fn iteration_error_is_reported_once() {
 fn create_dir_all_tolerates_a_racing_creator() {
     let (m, dfs) = mount();
     // A racing creator made /race/a between our ENOENT for /race/a/b/c and
-    // our own mkdir of /race/a: that step sees EEXIST and continues because
-    // the entry is a directory.
+    // our own step for /race/a: that step finds the entry and continues
+    // because it is a directory.
     dfs.create_dir("/race").unwrap();
     dfs.create_dir("/race/a").unwrap(); // the racing creator
                                         // Our view before the race: lookups of /race/a/b and /race/a miss.
@@ -306,19 +306,22 @@ fn create_dir_all_tolerates_a_racing_creator() {
     let calls = m.calls("dfs_mkdir");
     dfs.create_dir_all("/race/a/b/c").unwrap();
     assert!(dfs.metadata("/race/a/b/c").unwrap().is_dir());
-    assert_eq!(m.calls("dfs_mkdir") - calls, 3);
+    assert_eq!(m.calls("dfs_mkdir") - calls, 2);
     // Second step races: /race/x is created by us (step 1), the mkdir of
-    // /race/x/y (step 2) reports EEXIST. The crate checks the entry with stat;
+    // /race/x/y (step 2) reports EEXIST. The crate looks up the entry;
     // here nothing exists, so the error is reported instead of hidden.
     let calls = m.calls("dfs_mkdir");
     m.fail_nth("dfs_mkdir", 1, libc::EEXIST, 1);
     let e = dfs.create_dir_all("/race/x/y").unwrap_err();
     assert!(e.is_not_found(), "{e}");
     assert_eq!(m.calls("dfs_mkdir") - calls, 2);
-    // Same step when the racing creator really made the directory: success.
+    // Same step when the racing creator really made the directory, after
+    // the look for the entry and before the mkdir: success.
     dfs.create_dir("/race/x/y").unwrap();
-    m.fail_next("dfs_mkdir", libc::EEXIST);
+    let calls = m.calls("dfs_mkdir");
+    m.fail_next("dfs_lookup_rel", libc::ENOENT);
     dfs.create_dir_all("/race/x/y").unwrap();
+    assert_eq!(m.calls("dfs_mkdir") - calls, 1);
     // An existing non-directory in the path is EEXIST.
     dfs.write("/race/file", b"").unwrap();
     assert!(dfs
@@ -1110,7 +1113,7 @@ fn error_classes_from_dfs_errnos() {
     let file = dfs.open("/f").unwrap();
     type Action<'a> = Box<dyn Fn() -> daos::Result<()> + 'a>;
     let actions: Vec<(&str, Action)> = vec![
-        ("dfs_open", Box::new(|| dfs.create("/new").map(drop))),
+        ("dfs_open", Box::new(|| dfs.open("/f").map(drop))),
         (
             "dfs_read",
             Box::new(|| file.read_at(&mut [0u8; 4], 0).map(drop)),
@@ -1131,6 +1134,9 @@ fn error_classes_from_dfs_errnos() {
     ];
     for (op, act) in &actions {
         for (errno, class) in cases {
+            if (*op, errno) == ("dfs_remove", libc::ENOENT) {
+                continue; // the entry is still there: Error::Unsupported
+            }
             m.fail_next(op, errno);
             let e = act().unwrap_err();
             injected(&e, op, errno);
@@ -1532,11 +1538,11 @@ fn write_with_applies_layout_at_creation_only() {
 }
 
 #[test]
-fn write_with_unusable_class_keeps_the_existing_file() {
+fn write_with_unusable_class_fails_only_for_a_new_file() {
     use daos::{CreateLayout, ObjectClass};
     let (m, dfs) = mount();
-    dfs.write("/keep", b"precious").unwrap();
-    let before = dfs.layout("/keep").unwrap();
+    dfs.write("/old", b"before").unwrap();
+    let before = dfs.layout("/old").unwrap();
     // More shards per group than the pool of this backend has targets
     // (8), more groups than its targets hold (two replicas in 8 groups),
     // and an id that is no class.
@@ -1549,7 +1555,7 @@ fn write_with_unusable_class_keeps_the_existing_file() {
         let mut bad = CreateLayout::default();
         bad.object_class = Some(class);
         let writes = m.calls("dfs_write");
-        let e = dfs.write_with("/keep", b"lost", &bad).unwrap_err();
+        let e = dfs.write_with("/fresh", b"x", &bad).unwrap_err();
         assert!(
             matches!(
                 e,
@@ -1561,27 +1567,24 @@ fn write_with_unusable_class_keeps_the_existing_file() {
             ),
             "{class:?}: {e}"
         );
-        // Not truncated, not written, same object.
         assert_eq!(m.calls("dfs_write"), writes);
-        assert_eq!(dfs.read("/keep").unwrap(), b"precious");
-        assert_eq!(dfs.layout("/keep").unwrap(), before);
-        // A new name is not created either.
-        assert!(dfs.write_with("/fresh", b"x", &bad).is_err());
         assert!(!dfs.exists("/fresh").unwrap());
+        // An existing file keeps its object and gets the new content.
+        dfs.write_with("/old", b"after", &bad).unwrap();
+        assert_eq!(dfs.read("/old").unwrap(), b"after");
+        assert_eq!(dfs.layout("/old").unwrap(), before);
     }
     // The same through the open options.
-    let e = dfs
-        .open_with(
-            "/keep",
-            OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .object_class(ObjectClass::EC_16P2G1.id()),
-        )
-        .unwrap_err();
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .object_class(ObjectClass::EC_16P2G1.id());
+    let e = dfs.open_with("/fresh", &options).unwrap_err();
     assert_eq!(errno(&e), Some(libc::EINVAL));
-    assert_eq!(dfs.read("/keep").unwrap(), b"precious");
+    dfs.open_with("/old", &options).unwrap();
+    assert_eq!(dfs.metadata("/old").unwrap().len(), 0);
     // What fits: 8 single shards, 4 groups of two replicas, and "all
     // groups", which is sized to the pool.
     for (name, class, groups) in [
@@ -1607,33 +1610,67 @@ fn write_with_unusable_class_keeps_the_existing_file() {
     // Without create the class is not looked at.
     let f = dfs
         .open_with(
-            "/keep",
+            "/old",
             OpenOptions::new()
                 .read(true)
                 .object_class(ObjectClass::EC_16P2G1.id()),
         )
         .unwrap();
-    assert_eq!(f.size().unwrap(), 8);
+    assert_eq!(f.size().unwrap(), 0);
 }
 
-/// The class a new file would inherit from its directory is checked like
-/// one named in the call: before the existing name is looked at.
+/// `Container::generate_oid` tells beforehand whether a class with a fixed
+/// number of groups can be used, and creating a directory refuses the same
+/// classes, but not for a name that exists.
 #[test]
-fn inherited_unusable_class_keeps_the_existing_file() {
+fn an_unusable_class_is_found_by_an_object_id() {
+    use daos::obj::ClassHints;
+    use daos::{ObjectClass, ObjectType};
+    let (_m, dfs) = mount();
+    let cont = dfs.container_handle().unwrap();
+    let id = |class| cont.generate_oid(1, 0, ObjectType::ArrayByte, class, ClassHints::default());
+    // More groups than the 8 targets hold, more shards per group, no class.
+    let rp_2g8 = ObjectClass::from_id(ObjectClass::RP_2G1.id() - 1 + 8);
+    for class in [
+        rp_2g8,
+        ObjectClass::EC_16P2G1,
+        ObjectClass::from_id(0x3100_0001),
+    ] {
+        let e = id(class).unwrap_err();
+        assert!(
+            matches!(&e, Error::Daos { code, .. } if code.name() == "DER_INVAL"),
+            "{class:?}: {e}"
+        );
+    }
+    for class in [ObjectClass::RP_2G1, ObjectClass::SX, ObjectClass::EC_4P2GX] {
+        id(class).unwrap();
+    }
+    dfs.create_dir("/old").unwrap();
+    let e = dfs.create_dir_with("/new", rp_2g8).unwrap_err();
+    assert_eq!(errno(&e), Some(libc::EINVAL), "{e}");
+    assert!(!dfs.exists("/new").unwrap());
+    let e = dfs.create_dir_with("/old", rp_2g8).unwrap_err();
+    assert_eq!(errno(&e), Some(libc::EEXIST), "{e}");
+    dfs.create_dir_with("/new", ObjectClass::RP_2G1).unwrap();
+}
+
+/// The class a new file would inherit from its directory is treated like
+/// one named in the call.
+#[test]
+fn inherited_unusable_class_fails_only_for_a_new_file() {
     use daos::{CreateLayout, DirDefaults, ObjectClass};
     let (m, dfs) = mount();
     dfs.create_dir("/d").unwrap();
-    dfs.write("/d/keep", b"precious").unwrap();
-    let before = dfs.layout("/d/keep").unwrap();
+    dfs.write("/d/old", b"before").unwrap();
+    let before = dfs.layout("/d/old").unwrap();
     // Two replicas in 8 groups on the 8 targets of this backend.
     let mut defaults = DirDefaults::default();
     defaults.object_class = Some(ObjectClass::from_id(ObjectClass::RP_2G1.id() - 1 + 8));
     dfs.set_dir_defaults("/d", &defaults).unwrap();
     let writes = m.calls("dfs_write");
     for e in [
-        dfs.write_with("/d/keep", b"lost", &CreateLayout::default())
+        dfs.write_with("/d/fresh", b"x", &CreateLayout::default())
             .unwrap_err(),
-        dfs.write("/d/keep", b"lost").unwrap_err(),
         dfs.write("/d/fresh", b"x").unwrap_err(),
     ] {
         assert!(
@@ -1649,16 +1686,20 @@ fn inherited_unusable_class_keeps_the_existing_file() {
         );
     }
     assert_eq!(m.calls("dfs_write"), writes);
-    assert_eq!(dfs.read("/d/keep").unwrap(), b"precious");
-    assert_eq!(dfs.layout("/d/keep").unwrap(), before);
     assert!(!dfs.exists("/d/fresh").unwrap());
+    dfs.write("/d/old", b"after").unwrap();
+    assert_eq!(dfs.read("/d/old").unwrap(), b"after");
+    assert_eq!(dfs.layout("/d/old").unwrap(), before);
     // A class in the call comes first, and an open without create does not
     // look at any.
     let mut fits = CreateLayout::default();
     fits.object_class = Some(ObjectClass::RP_2G1);
-    dfs.write_with("/d/keep", b"new", &fits).unwrap();
-    assert_eq!(dfs.read("/d/keep").unwrap(), b"new");
-    assert_eq!(dfs.layout("/d/keep").unwrap(), before);
+    dfs.write_with("/d/fits", b"new", &fits).unwrap();
+    assert_eq!(dfs.read("/d/fits").unwrap(), b"new");
+    assert_eq!(
+        dfs.layout("/d/fits").unwrap().object_class,
+        ObjectClass::RP_2G1
+    );
 }
 
 /// A file with chunk size `chunk` and content `data`, open read-write.

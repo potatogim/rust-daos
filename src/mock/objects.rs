@@ -163,6 +163,22 @@ pub(super) struct Objects {
     /// Remaining forced KEY2BIG results of list calls, and the size to
     /// report (`None`: the buffer's own capacity, an exact fit).
     pub(super) key2big: (u32, Option<u64>),
+    /// The last `daos_obj_update` that named an object and a dkey.
+    #[cfg(all(test, feature = "mock"))]
+    pub(super) last_update: Option<Update>,
+}
+
+/// The arguments of a `daos_obj_update` (of several akeys the first).
+#[cfg(all(test, feature = "mock"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Update {
+    pub(crate) oid: crate::obj::ObjectId,
+    pub(crate) flags: u64,
+    pub(crate) dkey: Vec<u8>,
+    pub(crate) iod_type: sys::daos_iod_type_t,
+    pub(crate) iod_size: u64,
+    /// First index and count of each range.
+    pub(crate) recxs: Vec<(u64, u64)>,
 }
 
 /// Where an array data call finds its pending partial failure.
@@ -427,6 +443,27 @@ impl DaosInner {
             Ok(d) => d,
             Err(rc) => return rc,
         };
+        #[cfg(all(test, feature = "mock"))]
+        {
+            // SAFETY: at least one iod, with its ranges, from the caller.
+            let (iod, recxs) = unsafe {
+                let iod = &*iods;
+                let recxs = if iod.iod_recxs.is_null() {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(iod.iod_recxs, iod.iod_nr as usize)
+                };
+                (iod, recxs)
+            };
+            self.objs.last_update = Some(Update {
+                oid: crate::obj::ObjectId::new(oid.0, oid.1),
+                flags,
+                dkey: d.clone(),
+                iod_type: iod.iod_type,
+                iod_size: iod.iod_size,
+                recxs: recxs.iter().map(|r| (r.rx_idx, r.rx_nr)).collect(),
+            });
+        }
         let aint = matches!(otype(oid), 3 | 4);
         let exists_d = self
             .read_view(th, cont, oid)
@@ -758,10 +795,9 @@ impl DaosInner {
         if attaches && shards > 2 && max >= shards * 4 {
             let part = (cap / (shards / 2)).next_multiple_of(64);
             assert!(part > 0, "{cap} bytes for {shards} shards");
-            let at = listing::position(anchor);
             let first = match &dkey {
-                None => view.and_then(|o| o.dkeys.keys().nth(at)),
-                Some(d) => view.and_then(|o| o.dkeys.get(d)?.keys().nth(at)),
+                None => view.and_then(|o| listing::next_key(anchor, o.dkeys.keys())),
+                Some(d) => view.and_then(|o| listing::next_key(anchor, o.dkeys.get(d)?.keys())),
             };
             if let Some(key) = first.filter(|k| k.len() > part) {
                 // SAFETY: at least one descriptor.
@@ -772,12 +808,12 @@ impl DaosInner {
         }
         let page = match &dkey {
             None => match view.map(|o| &o.dkeys) {
-                Some(m) => listings.page(anchor, m.keys(), m.len(), max, cap),
-                None => listings.page(anchor, std::iter::empty(), 0, max, cap),
+                Some(m) => listings.page(anchor, m.keys(), max, cap),
+                None => listings.page(anchor, std::iter::empty(), max, cap),
             },
             Some(d) => match view.and_then(|o| o.dkeys.get(d)) {
-                Some(m) => listings.page(anchor, m.keys(), m.len(), max, cap),
-                None => listings.page(anchor, std::iter::empty(), 0, max, cap),
+                Some(m) => listings.page(anchor, m.keys(), max, cap),
+                None => listings.page(anchor, std::iter::empty(), max, cap),
             },
         };
         let page = match page {

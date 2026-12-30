@@ -531,6 +531,9 @@ impl Line {
 /// `DFS_BALANCED` (`daos_fs.h`): mount flag and container mode in which
 /// DFS runs its multi-step updates in a distributed transaction.
 pub(crate) const DFS_BALANCED: c_int = 4;
+/// `DFS_SET_ATTR_GID` (`daos_fs.h`): the flag of `dfs_osetattr` for the owning
+/// group.
+pub(crate) const DFS_SET_ATTR_GID: c_int = 1 << 5;
 /// `DFS_MAX_FSIZE` (`daos_fs.h`): as the length of `dfs_punch`, "to the end
 /// of the file", which makes the call set the file size.
 pub(crate) const DFS_MAX_FSIZE: u64 = u64::MAX;
@@ -972,6 +975,7 @@ mod tests {
         v.push(format!("const DAOS_TF_RDONLY {}", DAOS_TF_RDONLY));
         v.push(format!("const DAOS_TF_ZERO_COPY {}", DAOS_TF_ZERO_COPY));
         v.push(format!("const DFS_BALANCED {}", DFS_BALANCED));
+        v.push(format!("const DFS_SET_ATTR_GID {}", DFS_SET_ATTR_GID));
         v.push(format!("const DFS_MAX_FSIZE {}", DFS_MAX_FSIZE as i64));
         // Events and event queues.
         sz!(daos_event_t, "daos_event_t");

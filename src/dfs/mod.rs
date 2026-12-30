@@ -20,7 +20,9 @@ mod dir;
 mod file;
 mod layout;
 mod metadata;
+mod remove;
 mod rename;
+mod space;
 mod walk;
 mod writer;
 
@@ -52,14 +54,22 @@ pub const DEFAULT_DIR_CACHE_CAPACITY: usize = 1024;
 /// How a mount asks libdfs to keep the namespace consistent.
 ///
 /// libdfs updates several objects for one namespace change (a move, a
-/// create). In its balanced mode it runs them in one distributed
+/// removal). In its balanced mode it runs them in one distributed
 /// transaction (DTX); in its relaxed mode it issues them one after the
-/// other. A POSIX container is created in one of the two modes (relaxed by
+/// other. Files and directories are created without a transaction in both
+/// modes. A POSIX container is created in one of the two modes (relaxed by
 /// default). A container created balanced can only be mounted balanced; a
 /// container created relaxed can be mounted either way.
 ///
 /// The mode a mount really runs in is
 /// [`Dfs::effective_consistency`](Dfs::effective_consistency).
+///
+/// The balanced mode is the less used of the two. In DAOS-20070 a DAOS
+/// developer writes that it is not tested much and not meant for production
+/// before DAOS 3. This crate needs it to replace a file and to move a
+/// directory. What a replace leaves behind on the current releases, which
+/// concerns creating in the balanced mode too, is described at
+/// [`Dfs::rename`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum Consistency {
@@ -74,11 +84,14 @@ pub enum Consistency {
     Balanced,
 }
 
-/// Whether a mount runs its namespace changes in a distributed transaction.
+/// Whether a mount moves and removes entries in a distributed transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EffectiveConsistency {
-    /// Changes that touch several objects commit together or not at all.
+    /// The changes that one libdfs call makes to several objects, a move for
+    /// example, commit together or not at all. A method that takes several
+    /// such calls can still end halfway: [`Dfs::create_dir_all`], and on DAOS
+    /// 2.6 [`Dfs::remove_dir_all`] and [`Dfs::remove_all`] of a directory.
     Dtx,
     /// Such changes are separate updates; a failure between them leaves the
     /// earlier ones in place.
@@ -1771,11 +1784,14 @@ impl Dfs {
         self.mount.requested
     }
 
-    /// Whether libdfs runs the namespace changes of this mount in a
-    /// distributed transaction. Derived once, right after `dfs_mount`, from
-    /// the mode the container was created with, the flags of the mount and
-    /// the environment variable `DFS_USE_DTX` as libdfs reads it; it never
-    /// changes afterwards. Works on a closed mount.
+    /// Whether libdfs runs the namespace changes of this mount that touch
+    /// several objects, a move or a removal, in a distributed transaction.
+    /// Files and directories are created without one on every mount.
+    ///
+    /// Derived once, right after `dfs_mount`, from the mode the container was
+    /// created with, the flags of the mount and the environment variable
+    /// `DFS_USE_DTX` as libdfs reads it; it never changes afterwards. Works
+    /// on a closed mount.
     ///
     /// [`EffectiveConsistency::Unknown`] only when the mount was made with
     /// the balanced flag, the variable turns DTX off and `dfs_query`, which
@@ -1789,6 +1805,14 @@ impl Dfs {
     /// [`Consistency::Balanced`] request can give
     /// [`EffectiveConsistency::NoDtx`], and code that needs atomic changes
     /// checks this value, not the request.
+    ///
+    /// The derivation relies on `dfs_mount` refusing a container created
+    /// balanced when the balanced flag is missing, as DAOS 2.6.0 to 2.6.5,
+    /// 2.8.0 and 2.8.1 do. A later DAOS release accepts such a mount and runs
+    /// it with DTX (DAOS-20070). [`Consistency::Auto`] and
+    /// [`Consistency::Relaxed`] then give [`EffectiveConsistency::NoDtx`] for
+    /// it, and calls that need DTX are refused although it is there; ask for
+    /// [`Consistency::Balanced`] to use them.
     pub fn effective_consistency(&self) -> EffectiveConsistency {
         self.mount.effective
     }
@@ -1857,7 +1881,8 @@ impl Dfs {
     /// file that shrinks after its size was asked gives [`Error::ShortRead`].
     /// One that is truncated, or replaced by a [`rename`](Dfs::rename), between
     /// the open and that moment is read as the shorter file it is then, which
-    /// can be an empty `Vec`.
+    /// can be an empty `Vec`. When that or a removal happens during the read,
+    /// parts of the file can come back as zeros ([`File::read_at`]).
     pub fn read(&self, path: &str) -> Result<Vec<u8>> {
         let f = self.open(path)?;
         let size = f.size()?;
@@ -1882,8 +1907,11 @@ impl Dfs {
     /// container gives it; [`Dfs::write_with`] chooses them.
     ///
     /// An existing file is truncated before the write: after an error it can
-    /// be empty or hold a part of `data`. To keep the old content until the
-    /// new one is complete, publish the file with a
+    /// be empty, or hold a part of `data` or of the old content, for example
+    /// when the pool has no space for the data (`ENOSPC`). In a pool without
+    /// free space for metadata the call fails before it truncates, with the
+    /// limits given at [`OpenOptions::truncate`]. To keep the old content until
+    /// the new one is complete, publish the file with a
     /// [`rename`](Dfs::rename). Do the same instead of writing over a file of
     /// an erasure-code class on DAOS 2.6.4, see [`File::set_len`].
     pub fn write(&self, path: &str, data: &[u8]) -> Result<()> {
@@ -1989,7 +2017,10 @@ impl Dfs {
     // -- directories -----------------------------------------------------------
 
     /// Create a directory (mode 0755). The parent must exist; an existing
-    /// entry is `EEXIST`.
+    /// entry is `EEXIST`, or `ENOSPC` in a pool without free space for
+    /// metadata (see [`OpenOptions::create_new`]). The crate looks for the entry before it calls
+    /// `dfs_mkdir`, which does not see every existing name (see
+    /// [`rename`](Dfs::rename)).
     pub fn create_dir(&self, path: &str) -> Result<()> {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;
@@ -1997,12 +2028,28 @@ impl Dfs {
             return Err(Error::dfs("dfs_mkdir", libc::EEXIST, p));
         }
         let op = self.mount.enter()?;
-        self.mkdir_one(&op, &p, sys::OC_UNKNOWN)
+        self.mkdir_one(&op, &p, sys::OC_UNKNOWN, true)
     }
 
-    /// `dfs_mkdir` of `p` with object class `class` (0: inherited).
-    pub(crate) fn mkdir_one(&self, op: &Op<'_>, p: &str, class: u32) -> Result<()> {
+    /// `dfs_mkdir` of `p` with object class `class` (0: inherited). An existing
+    /// name is `EEXIST`; with `ask_for_space` it is `ENOSPC` when there would
+    /// be no space to create it again.
+    pub(crate) fn mkdir_one(
+        &self,
+        op: &Op<'_>,
+        p: &str,
+        class: u32,
+        ask_for_space: bool,
+    ) -> Result<()> {
         self.mount.with_parent(op, p, true, |parent, name| {
+            // `dfs_mkdir` does not see every existing name, see
+            // `remove::entry_exists`. A read-only mount is left to libdfs.
+            if !self.mount.read_only && remove::entry_exists(&self.mount, op, parent, name, p)? {
+                if ask_for_space {
+                    space::for_entry(&self.mount, op, parent, name, "dfs_mkdir", p)?;
+                }
+                return Err(Error::dfs("dfs_mkdir", libc::EEXIST, p));
+            }
             // SAFETY: parent NULL or live under the gate; NUL-terminated name.
             let rc = unsafe {
                 op.backend().dfs_mkdir(
@@ -2021,8 +2068,8 @@ impl Dfs {
     }
 
     /// Create a directory and all missing parents. An existing directory is
-    /// success; an existing non-directory is `EEXIST`. Tolerates concurrent
-    /// creators.
+    /// success; an existing non-directory is an error as in
+    /// [`create_dir`](Dfs::create_dir). Tolerates concurrent creators.
     pub fn create_dir_all(&self, path: &str) -> Result<()> {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;
@@ -2038,7 +2085,7 @@ impl Dfs {
         let mut pending: Vec<&str> = Vec::new();
         let mut cur = p;
         loop {
-            match self.mkdir_one(op, cur, sys::OC_UNKNOWN) {
+            match self.mkdir_one(op, cur, sys::OC_UNKNOWN, false) {
                 Ok(()) => break,
                 Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
                     self.require_dir(op, cur, e)?;
@@ -2056,7 +2103,7 @@ impl Dfs {
             }
         }
         while let Some(dir) = pending.pop() {
-            match self.mkdir_one(op, dir, sys::OC_UNKNOWN) {
+            match self.mkdir_one(op, dir, sys::OC_UNKNOWN, false) {
                 Ok(()) => {}
                 Err(e) if e.raw_os_error() == Some(libc::EEXIST) => self.require_dir(op, dir, e)?,
                 Err(e) => return Err(e),
@@ -2065,18 +2112,16 @@ impl Dfs {
         Ok(())
     }
 
+    /// `exists_err` when `p` is not a directory, or `ENOSPC` as in `mkdir_one`.
     fn require_dir(&self, op: &Op<'_>, p: &str, exists_err: Error) -> Result<()> {
-        let mut st = sys::zeroed_stat();
-        let stp: *mut sys::stat_t = &mut st;
-        self.mount.with_parent(op, p, false, |parent, name| {
-            // SAFETY: as in metadata().
-            let rc = unsafe { op.backend().dfs_stat(op.dfs(), parent, name.as_ptr(), stp) };
-            if rc != 0 {
-                return Err(Error::dfs("dfs_stat", rc, p));
+        let dir = self.mount.with_parent(op, p, false, |parent, name| {
+            if remove::entry_kind(&self.mount, op, parent, name, p)? == FileType::Dir {
+                return Ok(true);
             }
-            Ok(())
+            space::for_entry(&self.mount, op, parent, name, "dfs_mkdir", p)?;
+            Ok(false)
         })?;
-        if st.st_mode & sys::S_IFMT == sys::S_IFDIR {
+        if dir {
             Ok(())
         } else {
             Err(exists_err)
@@ -2151,84 +2196,6 @@ impl Dfs {
         }
         drop(op);
         Ok(ReadDirPlus::new(self.mount.clone(), h, p))
-    }
-
-    // -- removal -----------------------------------------------------------------
-
-    /// Remove a file. `EISDIR` for a directory.
-    pub fn remove_file(&self, path: &str) -> Result<()> {
-        self.remove_impl(path, Expect::File, false)
-    }
-
-    /// Remove an empty directory. `ENOTDIR` for a file, `ENOTEMPTY` when not empty.
-    pub fn remove_dir(&self, path: &str) -> Result<()> {
-        self.remove_impl(path, Expect::Dir, false)
-    }
-
-    /// Remove a directory and everything below it (`dfs_remove` with force).
-    /// `ENOTDIR` for a file.
-    pub fn remove_dir_all(&self, path: &str) -> Result<()> {
-        self.remove_impl(path, Expect::Dir, true)
-    }
-
-    /// Remove a file, or a directory with everything below it (`dfs_remove`
-    /// with force). Refuses the container root with `EBUSY`.
-    pub fn remove_all(&self, path: &str) -> Result<()> {
-        self.remove_impl(path, Expect::Any, true)
-    }
-
-    fn remove_impl(&self, path: &str, expect: Expect, force: bool) -> Result<()> {
-        self.mount.stamp.check()?;
-        let p = path::normalize(path)?;
-        if expect == Expect::File {
-            path::reject_dir_syntax(path, &p)?;
-        }
-        if p == "/" {
-            return Err(Error::dfs("dfs_remove", libc::EBUSY, p));
-        }
-        let op = self.mount.enter()?;
-        if expect != Expect::Any {
-            let mut st = sys::zeroed_stat();
-            let stp: *mut sys::stat_t = &mut st;
-            self.mount.with_parent(&op, &p, false, |parent, name| {
-                // SAFETY: as in metadata().
-                let rc = unsafe { op.backend().dfs_stat(op.dfs(), parent, name.as_ptr(), stp) };
-                if rc != 0 {
-                    return Err(Error::dfs("dfs_stat", rc, p.as_str()));
-                }
-                Ok(())
-            })?;
-            let is_dir = st.st_mode & sys::S_IFMT == sys::S_IFDIR;
-            match expect {
-                Expect::File if is_dir => return Err(Error::dfs("dfs_remove", libc::EISDIR, p)),
-                Expect::Dir if !is_dir => return Err(Error::dfs("dfs_remove", libc::ENOTDIR, p)),
-                _ => {}
-            }
-        }
-        self.mount.evict(&p);
-        let r = self.mount.with_parent(&op, &p, false, |parent, name| {
-            // SAFETY: parent NULL or live under the gate; NUL-terminated
-            // name; oid is NULL (not wanted).
-            let rc = unsafe {
-                op.backend().dfs_remove(
-                    op.dfs(),
-                    parent,
-                    name.as_ptr(),
-                    force,
-                    std::ptr::null_mut(),
-                )
-            };
-            if rc != 0 {
-                return Err(Error::dfs("dfs_remove", rc, p.as_str()));
-            }
-            Ok(())
-        });
-        // Another thread of this mount may have cached a handle below `p`
-        // between the first eviction and the removal.
-        if r.is_ok() {
-            self.mount.evict(&p);
-        }
-        r
     }
 
     // -- lifetime ------------------------------------------------------------------
@@ -3328,11 +3295,13 @@ mod mount_tests {
         mem.symlink(&dfs, "/top", "/d");
         let before = (mem.objects_created(), mem.open_objects());
         let sizes = mem.calls("dfs_get_size") + mem.calls("dfs_stat") + mem.calls("dfs_ostat");
+        // The creating calls above have looked up names too.
+        let looked_up = mem.rel_lookups().len();
 
         // The root needs no call, only a live mount.
         assert_eq!(dfs.file_type("/").unwrap(), FileType::Dir);
         assert_eq!(dfs.file_type("//./").unwrap(), FileType::Dir);
-        assert_eq!(mem.calls("dfs_lookup_rel"), 0);
+        assert_eq!(mem.rel_lookups().len(), looked_up);
         for (path, want) in [
             ("/d/file", FileType::File),
             ("/d/dir", FileType::Dir),
@@ -3346,7 +3315,7 @@ mod mount_tests {
             assert_eq!(dfs.try_file_type(path).unwrap(), Some(want), "{path}");
         }
         // Every call passed the no-follow flag and no stat buffer.
-        let seen = mem.rel_lookups();
+        let seen = mem.rel_lookups().split_off(looked_up);
         assert_eq!(seen.len(), 12);
         for (name, flags, no_stat) in &seen {
             assert_eq!(*flags, libc::O_RDONLY | libc::O_NOFOLLOW, "{name:?}");

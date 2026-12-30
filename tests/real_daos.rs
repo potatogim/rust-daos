@@ -1028,9 +1028,14 @@ fn rename_files_and_directories() {
     let data = pattern(300_000, 7);
     plain.write(&at("a/one"), &data).unwrap();
     plain.create_dir(&at("b")).unwrap();
-    // A file to a fresh name in another directory, without a transaction.
+    // A file to a fresh name in another directory, without a transaction. It
+    // keeps the time of its last write.
+    let written = plain.metadata(&at("a/one")).unwrap().modified();
+    std::thread::sleep(Duration::from_millis(50));
     plain.rename(&at("a/one"), &at("b/uno")).unwrap();
     assert_eq!(plain.read(&at("b/uno")).unwrap(), data);
+    let moved = plain.metadata(&at("b/uno")).unwrap();
+    assert_eq!(moved.modified(), written, "the time of the last write");
     assert_eq!(sorted_names(&plain, &at("a")), Vec::<String>::new());
     assert_eq!(sorted_names(&plain, &at("b")), ["uno"]);
     assert!(plain.metadata(&at("a/one")).unwrap_err().is_not_found());
@@ -1107,10 +1112,45 @@ fn rename_files_and_directories() {
     assert_eq!(dtx.read(&at("b/other")).unwrap(), data);
     assert!(dtx.exists(&at("a")).unwrap());
 
-    // What a mount without a transaction can do with an entry that a
-    // replace left: DAOS 2.8.1 answers ENOENT to its removal, because the
-    // name was removed and entered again in one transaction. The mount
-    // with the transaction removes it.
+    // The two names that a replace left just now. The servers of DAOS 2.6
+    // and 2.8 take them for absent in some requests for a while; the crate
+    // neither puts something else in their place nor empties them.
+    for (name, mount) in [("plain", &plain), ("dtx", &dtx)] {
+        let mut create = OpenOptions::new();
+        let f = mount
+            .open_with(&at("b/other"), create.write(true).create(true))
+            .unwrap();
+        assert_eq!(f.size().unwrap(), data.len() as u64, "{name}");
+        f.close().unwrap();
+        for path in [at("b/other"), at("empty")] {
+            let mut new = OpenOptions::new();
+            let e = mount.open_with(&path, new.write(true).create_new(true));
+            assert!(e.unwrap_err().is_already_exists(), "{name} {path}");
+            let e = mount.create_dir(&path);
+            assert!(e.unwrap_err().is_already_exists(), "{name} {path}");
+        }
+        mount.create_dir_all(&at("empty")).unwrap();
+        assert_eq!(mount.read(&at("b/other")).unwrap(), data, "{name}");
+        assert_eq!(mount.read(&at("empty/in/f")).unwrap(), b"deep", "{name}");
+        // The defaults of such a directory cannot be set for a while.
+        let mut chunk = DirDefaults::default();
+        chunk.chunk_size = Some(64 << 10);
+        let set = mount.set_dir_defaults(&at("empty"), &chunk);
+        println!("defaults of a directory that replaced another, {name}: {set:?}");
+        if before_2_6_4() {
+            assert!(is_unsupported(set));
+        } else if set.is_err() {
+            assert_eq!(dfs_errno(set, "dfs_obj_set_chunk_size"), libc::ENOENT);
+        }
+    }
+    let moved = plain.rename(&at("b/other"), &at("b/another"));
+    println!("move of a replaced file without a transaction: {moved:?}");
+    if moved.is_ok() {
+        dtx.rename(&at("b/another"), &at("b/other")).unwrap();
+    } else {
+        assert!(is_unsupported(moved));
+        assert!(!dtx.exists(&at("b/another")).unwrap());
+    }
     for (path, is_dir) in [(at("b/other"), false), (at("empty"), true)] {
         let through_plain = if is_dir {
             plain.remove_dir_all(&path)
@@ -1118,20 +1158,92 @@ fn rename_files_and_directories() {
             plain.remove_file(&path)
         };
         println!("removal of a replaced entry without a transaction: {through_plain:?}");
-        match through_plain {
-            Ok(()) => assert!(!dtx.exists(&path).unwrap()),
-            Err(err) => {
-                assert_eq!(err.raw_os_error(), Some(libc::ENOENT), "{err}");
-                assert!(dtx.exists(&path).unwrap(), "the entry is still there");
-                if is_dir {
-                    dtx.remove_dir_all(&path).unwrap();
-                } else {
-                    dtx.remove_file(&path).unwrap();
-                }
+        if through_plain.is_err() {
+            assert!(is_unsupported(through_plain));
+            if !is_dir {
+                assert_eq!(dtx.read(&path).unwrap(), data, "the file kept its content");
             }
+            dtx.remove_all(&path).unwrap();
         }
         assert!(!plain.exists(&path).unwrap());
     }
+    dtx.close(T).unwrap();
+    finish(plain, &base);
+}
+
+/// Remove the file `path` when it is there and create it when it is not, for
+/// four seconds. The number of removals, and of those that came too late.
+fn remove_and_create(dfs: &Dfs, path: &str) -> (u32, u32) {
+    let (mut removed, mut gone) = (0, 0);
+    let end = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < end {
+        let mut new = OpenOptions::new();
+        match dfs.open_with(path, new.write(true).create_new(true)) {
+            Ok(f) => f.close().unwrap(),
+            Err(e) if e.is_already_exists() => match dfs.remove_file(path) {
+                Ok(()) => removed += 1,
+                Err(e) if e.is_not_found() => gone += 1,
+                Err(e) => panic!("{e}"),
+            },
+            Err(e) => panic!("{e}"),
+        }
+    }
+    (removed, gone)
+}
+
+/// Clients without a transaction that keep removing and creating one name: an
+/// entry that was made anew is not taken for one that a replace left. First
+/// threads of one mount, then processes with a mount of their own.
+fn clients_that_share_a_name() {
+    let (_e, plain, base) = setup();
+    assert_eq!(plain.effective_consistency(), EffectiveConsistency::NoDtx);
+    let path = format!("{base}/one");
+    let counts: Vec<_> = thread::scope(|s| {
+        let running: Vec<_> = (0..4)
+            .map(|_| s.spawn(|| remove_and_create(&plain, &path)))
+            .collect();
+        running.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    println!("removed, and already gone, by each thread: {counts:?}");
+    assert!(counts.iter().any(|(removed, _)| *removed > 0));
+    let helper = || run_helper("remove_and_create", &[("RUST_DAOS_HELPER_PATH", &path)]);
+    thread::scope(|s| {
+        let running: Vec<_> = (0..4).map(|_| s.spawn(helper)).collect();
+        assert!(running.into_iter().all(|t| t.join().unwrap()));
+    });
+    finish(plain, &base);
+}
+
+/// The objects of the files below a removed directory are empty: the
+/// recursion of libdfs before DAOS 2.6.5 left some of them with their data.
+fn remove_dir_all_empties_every_file() {
+    let (e, plain, base) = setup();
+    let dtx = connect_mode(&e, Consistency::Balanced);
+    let c = plain.container_handle().unwrap();
+    let keys = |id: daos::ObjectId| {
+        let o = c.object(id, daos::obj::OpenMode::ReadOnly).unwrap();
+        o.dkeys().unwrap().inspect(|k| assert!(k.is_ok())).count()
+    };
+    for (name, dfs) in [("plain", &plain), ("dtx", &dtx)] {
+        let top = format!("{base}/{name}");
+        let mut ids = Vec::new();
+        for i in 0..60usize {
+            // Names of different lengths, in three directories.
+            let long = "abcdefghijklmnopqrstuvwxyz".split_at(i % 17).0;
+            let path = format!("{top}/d{}/{long}{i}", i % 3);
+            dfs.write(&path, &pattern(4096, i as u8)).unwrap();
+            ids.push(dfs.layout(&path).unwrap().object_id);
+        }
+        assert!(ids.iter().all(|id| keys(*id) > 0));
+        dfs.create_dir_all(&format!("{top}/deep/er")).unwrap();
+        let t0 = Instant::now();
+        dfs.remove_dir_all(&top).unwrap();
+        println!("remove_dir_all of 60 files, {name}: {:?}", t0.elapsed());
+        assert!(!dfs.exists(&top).unwrap());
+        let left = ids.iter().filter(|id| keys(**id) > 0).count();
+        assert_eq!(left, 0, "{name}: files that still hold data");
+    }
+    drop(c); // a close would end the mounts of the connection too
     dtx.close(T).unwrap();
     finish(plain, &base);
 }
@@ -1262,19 +1374,26 @@ fn layout_and_write_with() {
     assert_eq!(dfs.read(&made).unwrap(), second);
     assert_eq!(dfs.layout(&made).unwrap(), layout);
     assert_eq!(dfs.metadata(&made).unwrap().mode() & 0o7777, 0o600);
-    // A class the pool cannot place fails the call and leaves the file.
+    // The class is one for a new file: a class the pool cannot place does
+    // not keep the call from replacing the bytes of a file that exists.
     let mut unplaceable = CreateLayout::default();
     unplaceable.object_class = Some(ObjectClass::EC_16P2G1);
-    match dfs.write_with(&made, b"lost", &unplaceable) {
+    let third = pattern(500, 9);
+    dfs.write_with(&made, &third, &unplaceable).unwrap();
+    assert_eq!(dfs.read(&made).unwrap(), third);
+    assert_eq!(dfs.layout(&made).unwrap(), layout);
+    // A new file with it is refused, and no name is left.
+    let fresh = format!("{base}/made/never");
+    match dfs.write_with(&fresh, b"x", &unplaceable) {
         Err(err) => {
-            println!("overwrite with a class the pool cannot place: {err}");
-            assert_eq!(dfs.read(&made).unwrap(), second);
-            assert_eq!(dfs.layout(&made).unwrap(), layout);
-            let fresh = format!("{base}/made/never");
-            assert!(dfs.write_with(&fresh, b"x", &unplaceable).is_err());
+            println!("a new file with a class the pool cannot place: {err}");
             assert!(!dfs.exists(&fresh).unwrap());
         }
-        Ok(()) => println!("this pool places EC 16+2: the refusal was not seen"),
+        Ok(()) => {
+            println!("this pool places EC 16+2: the refusal was not seen");
+            let class = dfs.layout(&fresh).unwrap().object_class;
+            assert_eq!(class, ObjectClass::EC_16P2G1);
+        }
     }
     finish(dfs, &base);
 }
@@ -1739,6 +1858,17 @@ fn helper_mount_mode() {
     );
     dfs.close(T).unwrap();
     std::process::exit(i32::from(got != want));
+}
+
+fn helper_remove_and_create() {
+    let e = env();
+    unsafe { daos::init(&InitOptions::default()) }.unwrap();
+    let dfs = connect(&e, false);
+    assert_eq!(dfs.effective_consistency(), EffectiveConsistency::NoDtx);
+    let p = std::env::var("RUST_DAOS_HELPER_PATH").unwrap();
+    let (removed, gone) = remove_and_create(&dfs, &p);
+    dfs.close(T).unwrap();
+    assert!(removed + gone > 0);
 }
 
 fn helper_remove_recreate() {
@@ -3033,12 +3163,23 @@ fn main() {
             env: &[("DFS_USE_DTX", None)],
         },
         Case {
+            name: "clients_that_share_a_name",
+            run: clients_that_share_a_name,
+            env: &[("DFS_USE_DTX", None)],
+        },
+        Case {
+            name: "remove_dir_all_empties_every_file",
+            run: remove_dir_all_empties_every_file,
+            env: &[("DFS_USE_DTX", None)],
+        },
+        Case {
             name: "links_types_and_layout",
             run: links_types_and_layout,
             env: &[("DFS_USE_DTX", None)],
         },
         case("helper_mount_mode", helper_mount_mode),
         case("helper_remove_recreate", helper_remove_recreate),
+        case("helper_remove_and_create", helper_remove_and_create),
         case("helper_exists", helper_exists),
         case("helper_create", helper_create),
         case("helper_exit_while_reading", helper_exit_while_reading),

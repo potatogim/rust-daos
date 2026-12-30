@@ -3,10 +3,12 @@
 
 //! Open files and positional I/O.
 
+use std::ffi::CStr;
 use std::fmt;
 use std::sync::Arc;
 
-use super::{MountRef, ObjPtr, Slot, SlotUse};
+use super::remove::entry_exists;
+use super::{space, MountRef, ObjPtr, Slot, SlotUse};
 use crate::dfs::metadata::Metadata;
 use crate::error::{Error, Result};
 use crate::path;
@@ -63,11 +65,27 @@ impl OpenOptions {
         self
     }
     /// Create the file if it does not exist (`O_CREAT`). Needs `write`.
+    ///
+    /// The crate opens the file without `O_CREAT` first and creates it only
+    /// when there is none, one more request for a new file. On DAOS 2.6 and
+    /// 2.8 the request that creates an entry does not see a name that a
+    /// replacing [`rename`](crate::Dfs::rename) left and would put a new
+    /// empty file in its place. When another client replaces the file
+    /// between the two requests, this can still happen.
     pub fn create(&mut self, yes: bool) -> &mut Self {
         self.create = yes;
         self
     }
-    /// Create the file, failing if it exists (`O_CREAT | O_EXCL`). Needs `write`.
+    /// Create the file, failing if it exists (`O_CREAT | O_EXCL`). Needs
+    /// `write`. The crate looks for the name first, for the reason given at
+    /// [`create`](OpenOptions::create) and with the same limit; of several
+    /// clients that create one new name at the same time, one succeeds.
+    ///
+    /// In a pool without free space for metadata an existing file is `ENOSPC`
+    /// as well, for programs that remove the file after `EEXIST`. The look for
+    /// space has the limits given at [`truncate`](OpenOptions::truncate), so
+    /// `EEXIST` does not say that a new file can be created and written: do
+    /// that under another name before you remove the old one.
     pub fn create_new(&mut self, yes: bool) -> &mut Self {
         self.create_new = yes;
         self
@@ -75,6 +93,23 @@ impl OpenOptions {
     /// Truncate to zero length (`O_TRUNC`). Needs `write`. On DAOS 2.6.4 a
     /// file of an erasure-code class can report a larger size again when an
     /// engine is lost, see [`File::set_len`].
+    ///
+    /// Before it empties a file the crate asks the servers whether there is
+    /// free space for metadata, and the open fails with `ENOSPC` when there is
+    /// none. This cannot find every lack of space:
+    ///
+    /// - The request goes to the targets that hold the entry of the file, not
+    ///   to those of its data. When the file has data in its first chunk and
+    ///   the target of that has no space for metadata, the open itself fails
+    ///   with `ENOSPC` and can have removed everything behind the chunk, see
+    ///   [`File::set_len`].
+    /// - When the directory has copies on several targets, the answer can be
+    ///   that of one of them.
+    /// - The servers do not look at all when libdaos has to send the request
+    ///   as a transaction. It can do that while an engine is lost, drained or
+    ///   taken back into the pool.
+    /// - The space for data is not looked at. A write that follows can fail
+    ///   when the old content is gone, see [`Dfs::write`](crate::Dfs::write).
     pub fn truncate(&mut self, yes: bool) -> &mut Self {
         self.truncate = yes;
         self
@@ -91,10 +126,8 @@ impl OpenOptions {
     }
     /// Object class id of a new file; 0 inherits from the directory or the
     /// container (default). It applies only when the open creates the file;
-    /// an existing file keeps its class. libdfs prepares the object id for
-    /// the class before it looks for the file, so a class the pool cannot
-    /// use fails the open also for an existing file, which is then left as
-    /// it was (not truncated).
+    /// an existing file is opened and keeps its class, also when the pool
+    /// cannot use the class given here.
     pub fn object_class(&mut self, id: u32) -> &mut Self {
         self.object_class = id;
         self
@@ -169,29 +202,64 @@ impl File {
         let op = mount.enter()?;
         let creating = options.create || options.create_new;
         let mode = sys::S_IFREG | options.mode;
+        let open_as = |parent, name: &CStr, flags| {
+            let mut obj: *mut dfs_obj_t = std::ptr::null_mut();
+            // SAFETY: parent NULL (root) or a live handle under the gate;
+            // NUL-terminated name; value NULL (not a symlink); out-pointer
+            // to a local.
+            let rc = unsafe {
+                op.backend().dfs_open(
+                    op.dfs(),
+                    parent,
+                    name.as_ptr(),
+                    mode,
+                    flags,
+                    options.object_class,
+                    options.chunk_size,
+                    std::ptr::null(),
+                    &mut obj,
+                )
+            };
+            if rc != 0 {
+                return Err(Error::dfs("dfs_open", rc, p.as_str()));
+            }
+            Ok(ObjPtr(obj))
+        };
         let open_once = || {
             mount.with_parent(&op, &p, creating, |parent, name| {
-                let mut obj: *mut dfs_obj_t = std::ptr::null_mut();
-                // SAFETY: parent NULL (root) or a live handle under the gate;
-                // NUL-terminated name; value NULL (not a symlink); out-pointer
-                // to a local.
-                let rc = unsafe {
-                    op.backend().dfs_open(
-                        op.dfs(),
-                        parent,
-                        name.as_ptr(),
-                        mode,
-                        flags,
-                        options.object_class,
-                        options.chunk_size,
-                        std::ptr::null(),
-                        &mut obj,
-                    )
-                };
-                if rc != 0 {
-                    return Err(Error::dfs("dfs_open", rc, p.as_str()));
+                // With `O_CREAT` libdfs puts a new file in place of an entry
+                // it does not see, see `entry_exists`. So the flag is
+                // used only once the name was found to be free. A read-only
+                // mount is left to libdfs, which refuses the flag.
+                if creating && !mount.read_only {
+                    if options.create_new || options.truncate {
+                        if !entry_exists(mount, &op, parent, name, &p)? {
+                            return open_as(parent, name, flags);
+                        }
+                        // The content is at risk: this call empties the file,
+                        // or the caller removes it because of `EEXIST`. Not
+                        // without space to go on.
+                        space::for_entry(mount, &op, parent, name, "dfs_open", &p)?;
+                        if options.create_new {
+                            return Err(Error::dfs("dfs_open", libc::EEXIST, p.as_str()));
+                        }
+                    }
+                    match open_as(parent, name, flags & !libc::O_CREAT) {
+                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+                        r => return r,
+                    }
+                } else if options.truncate && !mount.read_only {
+                    if let Err(e) = space::for_entry(mount, &op, parent, name, "dfs_open", &p) {
+                        // Not opened in either case: another client may have
+                        // created the file since.
+                        return Err(if entry_exists(mount, &op, parent, name, &p)? {
+                            e
+                        } else {
+                            Error::dfs("dfs_open", libc::ENOENT, p.as_str())
+                        });
+                    }
                 }
-                Ok(ObjPtr(obj))
+                open_as(parent, name, flags)
             })
         };
         let obj = match open_once() {
@@ -273,6 +341,14 @@ impl File {
     /// Read up to `buf.len()` bytes at `offset` straight into `buf` (no
     /// intermediate copy). Returns the byte count; fewer than `buf.len()` only
     /// at end of file. A zero-length buffer returns `Ok(0)` without a call.
+    ///
+    /// The servers read each chunk on its own. When another client removes,
+    /// replaces or truncates the file during the call, the chunks that are gone
+    /// already can read as zeros, with the full length and without an error.
+    /// The name can still be there right after that, because libdfs removes the
+    /// data first. A changed [`File::size`] shows that it happened, an unchanged
+    /// one does not prove that the data is complete. Keep the clients from doing
+    /// both at a time, or store a checksum with the data.
     pub fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<usize> {
         self.mount.stamp.check()?;
         if buf.is_empty() {
@@ -422,7 +498,17 @@ impl File {
     /// engine is lost, for example for the explicit class `EC_2P1GX` with two
     /// usable targets left.
     ///
-    /// Other errors: `EPERM` from libdfs for a file opened read-only or a
+    /// # Errors
+    ///
+    /// The chunks of a file are shortened and removed by separate requests.
+    /// After an error some of the bytes behind `size` can be gone and others
+    /// not. In a pool without free space for metadata, removing a chunk works
+    /// and shortening one fails with `ENOSPC`. A `size` of 0 shortens the first
+    /// chunk and removes the others, so only the first one is left then; a
+    /// sparse file without a first chunk is emptied. This call does not look
+    /// for space first, as an open with [`OpenOptions::truncate`] does.
+    ///
+    /// `EPERM` from libdfs for a file opened read-only or a
     /// read-only mount; [`Error::Unsupported`] with a libdfs older than
     /// DAOS 2.6.4; [`Error::MissingSymbol`] when the library lacks
     /// `dfs_punch` or `dfs_obj_get_info`.
@@ -452,7 +538,8 @@ impl File {
     /// pin, and such a truncation is wrong on libdaos before 2.8.1 (see
     /// [`File::set_len`]).
     ///
-    /// Other errors as for [`File::set_len`].
+    /// Other errors as for [`File::set_len`]; after one, a part of the range
+    /// can be gone.
     pub fn punch(&self, offset: u64, len: u64) -> Result<()> {
         if len == sys::DFS_MAX_FSIZE {
             return Err(Error::InvalidArgument(

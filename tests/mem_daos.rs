@@ -188,6 +188,35 @@ fn container_create_routes_and_properties() {
     assert!(mem.open_container_handles() <= before);
 }
 
+/// libdfs drops an erasure-code class given for directories when it creates a
+/// container, so one that does not fit the pool does no harm.
+#[test]
+fn an_erasure_code_class_for_directories_is_dropped() {
+    let mem = backend();
+    let pool = Pool::connect_mock(mem.clone(), &PoolOptions::new("pool")).unwrap();
+    // Eight data and two parity shards, on the 8 targets of this backend.
+    let spec = |label| {
+        ContainerCreate::new()
+            .label(label)
+            .layout(Layout::Posix)
+            .dir_object_class(ObjectClass::EC_8P2G1)
+    };
+    for (label, spec) in [
+        ("ec-dirs", spec("ec-dirs")),
+        // The default, and not the class given for everything.
+        (
+            "rp-files",
+            spec("rp-files").object_class(ObjectClass::RP_2G1),
+        ),
+    ] {
+        pool.create_container(&spec).unwrap();
+        let dfs = pool.open_container(label).unwrap().mount_dfs().unwrap();
+        let dir = format!("/{label}");
+        dfs.create_dir(&dir).unwrap();
+        assert_eq!(dfs.layout(&dir).unwrap().object_class, ObjectClass::S1);
+    }
+}
+
 /// A destroy waits for a running creation of the same label, and removes the
 /// complete container instead of a part of it.
 #[test]

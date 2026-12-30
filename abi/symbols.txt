@@ -96,5 +96,6 @@ dfs_obj_get_info
 dfs_obj_set_oclass
 dfs_obj_set_chunk_size
 dfs_punch
+dfs_osetattr
 daos_fini
 dfs_fini

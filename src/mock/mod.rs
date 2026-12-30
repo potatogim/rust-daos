@@ -17,6 +17,12 @@
 //! (`EINVAL`). It also
 //! offers call counters, fault injection and pause points for tests.
 //!
+//! A move that replaces an entry on a mount with DTX leaves the name as the
+//! servers of DAOS 2.6 and 2.8 do, see "Names that a replace leaves" at
+//! [`Dfs::rename`](crate::Dfs::rename): on a mount without DTX its removal and
+//! its move return [`Error::Unsupported`]. There it ends after some time; here
+//! it lasts until the entry is removed or moved through a mount with DTX.
+//!
 //! The extent a key query returns (`daos_obj_query_key` with
 //! `DAOS_GET_RECX`) is the whole run of consecutive record indices around
 //! the extreme one, also when its records were written by separate calls.
@@ -46,7 +52,8 @@
 //! name opens: it names a container created with
 //! [`Pool::create_container`](crate::Pool::create_container), or one that
 //! exists implicitly from its first open until it is destroyed. All POSIX
-//! containers share one file tree.
+//! containers share one file tree. A pool has 8 targets in 8 fault domains, and
+//! an object class that needs more is refused.
 //!
 //! [`MemDaos`] is the same type under the name used for the object API.
 //!
@@ -69,7 +76,7 @@
 //! assert_eq!(dfs.open("/a/b.txt").unwrap_err().raw_os_error(), Some(5));
 //! ```
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -99,6 +106,8 @@ mod tests;
 #[cfg(all(test, feature = "mock"))]
 pub(crate) use daos::PosixAttr;
 
+#[cfg(all(test, feature = "mock"))]
+pub(crate) use objects::Update;
 use objects::{ObjKind, Partial};
 
 /// The completing thread of [`MemDfs::complete_outside`]; dropping it
@@ -132,8 +141,17 @@ const MAX_FILE_SIZE: usize = 1 << 34;
 #[derive(Clone)]
 struct Node {
     mode: u32,
+    gid: libc::gid_t,
     data: Vec<u8>,
+    /// The two times in the entry: of its creation or of its last move, and
+    /// for `ctime` of the last `dfs_osetattr`.
     mtime: i64,
+    ctime: i64,
+    /// When the data was last changed. As in DAOS, the file then reports this
+    /// time as the one of its last modification, also after a move.
+    written: Option<i64>,
+    /// A part of the data is lost: `dfs_stat` fails with `EINVAL`.
+    lost: bool,
     /// Value of a symbolic link.
     link: Vec<u8>,
     /// Object class id the object was made with (0 for a link, which has
@@ -310,6 +328,10 @@ struct State {
     used: u64,
     /// The most bytes of file data the tree may hold ([`MemDfs::capacity`]).
     limit: Option<u64>,
+    /// Names, each with its directory, that a move with DTX removed and
+    /// entered again in one transaction. The conditional requests of libdfs
+    /// do not see them, as on the servers of DAOS 2.6 and 2.8.
+    unseen: HashSet<(u64, Vec<u8>)>,
 }
 
 /// What a lookup ends on: the object, and the directory and name it was
@@ -338,8 +360,12 @@ impl State {
             oid,
             Node {
                 mode,
+                gid: group_id(),
                 data: Vec::new(),
                 mtime: now_secs(),
+                ctime: now_secs(),
+                written: None,
+                lost: false,
                 link: link.to_vec(),
                 class,
                 chunk,
@@ -360,6 +386,7 @@ impl State {
             return;
         };
         let before = d.children.insert(name.to_vec(), oid);
+        self.unseen.remove(&(dir, name.to_vec()));
         self.count_name(before, -1);
         self.count_name(Some(oid), 1);
     }
@@ -370,6 +397,7 @@ impl State {
             .nodes
             .get_mut(&dir)
             .and_then(|d| d.children.remove(name));
+        self.unseen.remove(&(dir, name.to_vec()));
         self.count_name(gone, -1);
     }
 
@@ -383,6 +411,51 @@ impl State {
     /// The object entered as `name` in directory `dir`.
     fn child(&self, dir: u64, name: &[u8]) -> Option<u64> {
         self.nodes.get(&dir)?.children.get(name).copied()
+    }
+
+    /// As [`child`](State::child), as a conditional request sees it.
+    fn child_seen(&self, dir: u64, name: &[u8]) -> Option<u64> {
+        self.child(dir, name)
+            .filter(|_| !self.unseen.contains(&(dir, name.to_vec())))
+    }
+
+    /// Take every second entry out of directory `oid` without touching the
+    /// object it names.
+    fn forget_every_second(&mut self, oid: u64) {
+        let names: Vec<Vec<u8>> = match self.nodes.get(&oid) {
+            Some(n) => n.children.keys().step_by(2).cloned().collect(),
+            None => return,
+        };
+        for name in names {
+            self.drop_name(oid, &name);
+        }
+    }
+
+    /// `dfs_remove` without a transaction: the entries below a directory
+    /// first, then the object, then the name with a conditional request. For
+    /// a name that such a request does not see it fails with `ENOENT` and
+    /// leaves the name, with the object already emptied.
+    fn remove_conditional(
+        &mut self,
+        dir: u64,
+        name: &[u8],
+        emptied: &mut Vec<u64>,
+    ) -> std::result::Result<(), c_int> {
+        let oid = self.child(dir, name).ok_or(libc::ENOENT)?;
+        let below: Vec<Vec<u8>> = self
+            .nodes
+            .get(&oid)
+            .map(|n| n.children.keys().cloned().collect())
+            .unwrap_or_default();
+        for c in below {
+            self.remove_conditional(oid, &c, emptied)?;
+        }
+        self.punch(oid, emptied);
+        if self.child_seen(dir, name).is_none() {
+            return Err(libc::ENOENT);
+        }
+        self.drop_name(dir, name);
+        Ok(())
     }
 
     /// Empty an object whose name was removed, with everything below a
@@ -399,8 +472,9 @@ impl State {
         self.used -= n.data.len() as u64;
         n.data = Vec::new();
         emptied.push(oid);
-        let below: Vec<u64> = std::mem::take(&mut n.children).into_values().collect();
-        for c in below {
+        let below = std::mem::take(&mut n.children);
+        for (name, c) in below {
+            self.unseen.remove(&(oid, name));
             self.count_name(Some(c), -1);
             self.punch(c, emptied);
         }
@@ -700,7 +774,7 @@ fn now_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// The group that owns every entry.
+/// The group of a new entry: the one of the process.
 fn group_id() -> libc::gid_t {
     // Miri has no getegid.
     #[cfg(miri)]
@@ -722,8 +796,12 @@ impl MemDfs {
             ROOT,
             Node {
                 mode: sys::S_IFDIR | 0o755,
+                gid: group_id(),
                 data: Vec::new(),
                 mtime: now_secs(),
+                ctime: now_secs(),
+                written: None,
+                lost: false,
                 link: Vec::new(),
                 class: DIR_CLASS,
                 chunk: 0,
@@ -742,6 +820,7 @@ impl MemDfs {
                 next_oid: ROOT + 1,
                 used: 0,
                 limit: None,
+                unseen: HashSet::new(),
             }),
             daos_ready: AtomicBool::new(false),
             dfs_ready: AtomicBool::new(false),
@@ -1229,6 +1308,12 @@ impl MemDfs {
         )
     }
 
+    /// The arguments of the last `daos_obj_update`.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn last_update(&self) -> Option<objects::Update> {
+        self.daos.lock().objs.last_update.clone()
+    }
+
     /// The sleeps made for [`MemDfs::latency`] so far.
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn sleeps(&self) -> Vec<(String, Duration)> {
@@ -1434,6 +1519,33 @@ impl MemDfs {
             return;
         }
         self.daos.evict_objects();
+    }
+
+    /// Everything that is stored now happened `secs` seconds earlier.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn age(&self, secs: i64) {
+        for n in self.state.lock().unwrap().nodes.values_mut() {
+            n.mtime -= secs;
+            n.ctime -= secs;
+            n.written = n.written.map(|t| t - secs);
+        }
+    }
+
+    /// Every entry that is stored now belongs to the group `gid`.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn set_group(&self, gid: u32) {
+        for n in self.state.lock().unwrap().nodes.values_mut() {
+            n.gid = gid;
+        }
+    }
+
+    /// Every file that is stored now has lost a part of its data, as one
+    /// without redundancy does with a target of the pool.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn lose_data(&self) {
+        for n in self.state.lock().unwrap().nodes.values_mut() {
+            n.lost = n.mode & sys::S_IFMT == sys::S_IFREG;
+        }
     }
 
     /// Objects opened (`dfs_open`, `dfs_lookup`) and not yet released.
@@ -1752,7 +1864,7 @@ impl MemDfs {
         } else {
             st.child(o.parent, &o.name)
         };
-        if named != Some(o.oid) {
+        if named != Some(o.oid) || st.unseen.contains(&(o.parent, o.name.clone())) {
             return Err(libc::ENOENT);
         }
         let node = st.nodes.get_mut(&o.oid).ok_or(libc::ENOENT)?;
@@ -1804,7 +1916,8 @@ impl MemDfs {
             if let Some(node) = st.nodes.remove(&oid) {
                 // What was written through a handle after the name went.
                 st.used -= node.data.len() as u64;
-                for c in node.children.into_values() {
+                for (name, c) in node.children {
+                    st.unseen.remove(&(oid, name));
                     st.count_name(Some(c), -1);
                     candidates.push(c);
                 }
@@ -1926,10 +2039,12 @@ impl MemDfs {
         out.st_size = e.data.len().max(e.link.len()) as _;
         // SAFETY: no preconditions.
         out.st_uid = unsafe { libc::geteuid() } as _;
-        out.st_gid = group_id() as _;
-        out.st_mtime = e.mtime as _;
-        out.st_ctime = e.mtime as _;
-        out.st_atime = e.mtime as _;
+        out.st_gid = e.gid as _;
+        let modified = e.written.unwrap_or(e.mtime);
+        let changed = e.written.map_or(e.ctime, |t| t.max(e.ctime));
+        out.st_mtime = modified as _;
+        out.st_ctime = changed as _;
+        out.st_atime = modified.max(changed) as _;
     }
 }
 
@@ -1960,11 +2075,18 @@ unsafe fn posix_attr(attr: *mut dfs_attr_t) -> (*mut daos_prop_t, daos::PosixAtt
         .take_while(|c| **c != 0)
         .map(|c| *c as u8)
         .collect();
+    // As libdfs (DAOS 2.6.5 and 2.8): an erasure-code class given for
+    // directories is dropped for the default, not for the class of all.
+    let dir_oclass = match (a.da_dir_oclass_id, a.da_oclass_id) {
+        (c, 0) if is_ec(c) => 0,
+        (c, _) if is_ec(c) => DIR_CLASS,
+        (c, _) => c,
+    };
     let posix = daos::PosixAttr {
         mode: a.da_mode,
         chunk_size: a.da_chunk_size,
         oclass: a.da_oclass_id,
-        dir_oclass: a.da_dir_oclass_id,
+        dir_oclass,
         file_oclass: a.da_file_oclass_id,
         hints,
     };
@@ -2088,7 +2210,7 @@ impl MemDfs {
             e.data[pos..pos + src.len()].copy_from_slice(src);
             pos += src.len();
         }
-        e.mtime = now_secs();
+        e.written = Some(now_secs());
         st.resized(old, new);
         self.bytes_written
             .fetch_add((pos - start) as u64, Ordering::Relaxed);
@@ -2690,6 +2812,9 @@ unsafe impl Raw for MemDfs {
             0 => (1 << 24) | 1,
             c => c,
         };
+        if !class_fits(cid) {
+            return -daos::DER_INVAL;
+        }
         let (ord, grp) = (u64::from(cid >> 24), u64::from(cid & 0xFFFF));
         // SAFETY: in/out pointer from the caller.
         unsafe {
@@ -3671,7 +3796,12 @@ unsafe impl Raw for MemDfs {
         let mut st = self.state.lock().unwrap();
         let dir = tri!(unsafe { Self::dir_of(parent) });
         let name = tri!(unsafe { Self::name_of(name) });
-        let existing = st.child(dir, name);
+        // The creating request is conditional; the lookup is not.
+        let existing = if flags & libc::O_CREAT != 0 {
+            st.child_seen(dir, name)
+        } else {
+            st.child(dir, name)
+        };
         let oid = if kind == sys::S_IFLNK {
             // libdfs makes a link here and never opens one.
             if flags & libc::O_CREAT == 0 {
@@ -3702,6 +3832,9 @@ unsafe impl Raw for MemDfs {
                         }
                         let old = e.data.len();
                         e.data.clear();
+                        if old > 0 {
+                            e.written = Some(now_secs());
+                        }
                         st.resized(old, 0);
                     }
                     oid
@@ -3925,10 +4058,7 @@ unsafe impl Raw for MemDfs {
             }
             // The anchor moves past the whole page before the callbacks.
             let max = (*nr - got) as usize;
-            let page = match self
-                .listings
-                .page(anchor, names.iter(), names.len(), max, left)
-            {
+            let page = match self.listings.page(anchor, names.iter(), max, left) {
                 Ok(page) => page,
                 Err(_) => return libc::E2BIG,
             };
@@ -3974,9 +4104,6 @@ unsafe impl Raw for MemDfs {
         let mut st = self.state.lock().unwrap();
         let dir = tri!(unsafe { Self::dir_of(parent) });
         let name = tri!(unsafe { Self::name_of(name) });
-        if st.child(dir, name).is_some() {
-            return libc::EEXIST;
-        }
         // The order of libdfs: the call, the parent directory, the
         // container. An erasure-code default of the parent is not used for
         // a directory (DAOS 2.6.5 and 2.8).
@@ -3986,6 +4113,14 @@ unsafe impl Raw for MemDfs {
             (0, c) if is_ec(c) => created.dir_class(),
             (0, c) | (c, _) => c,
         };
+        // The object id is prepared before the entry is looked up, as in
+        // `dfs_open`.
+        if !class_fits(class) {
+            return libc::EINVAL;
+        }
+        if st.child_seen(dir, name).is_some() {
+            return libc::EEXIST;
+        }
         let oid = st.add(dir, name, sys::S_IFDIR | mode, b"", class, 0);
         // The new directory starts with the defaults of its parent.
         if let Some(n) = st.nodes.get_mut(&oid) {
@@ -4019,11 +4154,26 @@ unsafe impl Raw for MemDfs {
         if e.mode & sys::S_IFMT == sys::S_IFDIR && !e.children.is_empty() && !force {
             return libc::ENOTEMPTY;
         }
-        st.drop_name(dir, name);
+        // SAFETY: a pointer this backend created.
+        let use_dtx = unsafe { &*(dfs as *const MemMount) }.use_dtx;
         let mut emptied = Vec::new();
-        st.punch(oid, &mut emptied);
+        // Before DAOS 2.6.5 the recursion passes over entries: their objects
+        // keep their content and lose their names with the directory.
+        if self.model_line() != sys::Line::V28 {
+            st.forget_every_second(oid);
+        }
+        let rc = if use_dtx {
+            st.drop_name(dir, name);
+            st.punch(oid, &mut emptied);
+            0
+        } else {
+            match st.remove_conditional(dir, name, &mut emptied) {
+                Ok(()) => 0,
+                Err(rc) => rc,
+            }
+        };
         self.reclaim(&mut st, emptied);
-        0
+        rc
     }
 
     unsafe fn dfs_stat(
@@ -4049,6 +4199,9 @@ unsafe impl Raw for MemDfs {
             st.child(dir, name)
         };
         match oid.and_then(|oid| st.nodes.get(&oid)) {
+            // As measured. A handle that was opened for writing still gives
+            // the size (`dfs_ostat`).
+            Some(e) if e.lost => return libc::EINVAL,
             // SAFETY: out-pointer from the caller.
             Some(e) => Self::fill_stat(e, unsafe { &mut *stbuf }),
             None => return libc::ENOENT,
@@ -4301,11 +4454,12 @@ unsafe impl Raw for MemDfs {
             // no check for a move of an entry onto itself, and none that a
             // directory stays outside itself. With DTX a failure undoes
             // the steps before it; without, they stay.
-            let before = use_dtx.then(|| (st.nodes.clone(), st.used));
+            let before = use_dtx.then(|| (st.nodes.clone(), st.used, st.unseen.clone()));
             let failed = |st: &mut State| {
-                if let Some((nodes, used)) = &before {
+                if let Some((nodes, used, unseen)) = &before {
                     st.nodes = nodes.clone();
                     st.used = *used;
+                    st.unseen = unseen.clone();
                 }
                 libc::EIO
             };
@@ -4314,6 +4468,7 @@ unsafe impl Raw for MemDfs {
                 None => return libc::ENOENT,
             };
             let mut emptied = Vec::new();
+            let replaces = st.child(new_dir, new_name).is_some();
             let is_dir = |st: &State, oid: u64| {
                 st.nodes
                     .get(&oid)
@@ -4344,16 +4499,73 @@ unsafe impl Raw for MemDfs {
                 self.reclaim(&mut st, emptied);
                 return rc;
             }
+            // Without DTX the removal of the old name is conditional.
+            if !use_dtx && st.child_seen(dir, name).is_none() {
+                self.reclaim(&mut st, emptied);
+                return libc::ENOENT;
+            }
             // Only the old name goes; the object stays as it is.
             st.drop_name(dir, name);
+            if use_dtx && replaces && st.child(new_dir, new_name).is_some() {
+                st.unseen.insert((new_dir, new_name.to_vec()));
+            }
             if let Some(n) = st.nodes.get_mut(&src) {
                 n.parent = new_dir;
                 n.mtime = now_secs();
+                n.ctime = n.mtime;
             }
             // A replaced object, and a moved one that lost its only name
             // to a move onto itself.
             emptied.push(src);
             self.reclaim(&mut st, emptied);
+            0
+        };
+        Some(run())
+    }
+
+    unsafe fn dfs_osetattr(
+        &self,
+        dfs: *mut dfs_t,
+        obj: *mut dfs_obj_t,
+        stbuf: *mut stat_t,
+        flags: c_int,
+    ) -> Option<c_int> {
+        if self.gone("dfs_osetattr") {
+            return None;
+        }
+        let run = || {
+            if let Some(rc) = self.enter("dfs_osetattr") {
+                return rc;
+            }
+            let ro = tri!(unsafe { self.mount_ro(dfs) });
+            if stbuf.is_null() || obj.is_null() {
+                return libc::EINVAL;
+            }
+            // SAFETY: a pointer this backend created.
+            let o = unsafe { &*(obj as *const MemObj) };
+            if ro || o.flags & libc::O_ACCMODE == libc::O_RDONLY {
+                return libc::EPERM;
+            }
+            // The crate sets no other attribute.
+            if flags != sys::DFS_SET_ATTR_GID {
+                return libc::EINVAL;
+            }
+            let mut st = self.state.lock().unwrap();
+            // As libdfs: a plain look for the entry, which must still name
+            // the object of the handle, then a conditional update.
+            if st.child(o.parent, &o.name) != Some(o.oid)
+                || st.child_seen(o.parent, &o.name).is_none()
+            {
+                return libc::ENOENT;
+            }
+            let Some(n) = st.nodes.get_mut(&o.oid) else {
+                return libc::ENOENT;
+            };
+            // SAFETY: a buffer of the caller for both directions.
+            let out = unsafe { &mut *stbuf };
+            n.gid = out.st_gid as _;
+            n.ctime = now_secs();
+            Self::fill_stat(n, out);
             0
         };
         Some(run())
@@ -4410,7 +4622,6 @@ unsafe impl Raw for MemDfs {
                 let page = match self.listings.page(
                     anchor,
                     dir.children.keys(),
-                    dir.children.len(),
                     *nr as usize - filled,
                     *nr as usize * sys::DFS_MAX_NAME,
                 ) {
@@ -4637,7 +4848,7 @@ unsafe impl Raw for MemDfs {
             }
             let e = st.nodes.get_mut(&oid).expect("looked up above");
             e.data.resize(new, 0);
-            e.mtime = now_secs();
+            e.written = Some(now_secs());
             st.resized(size, new);
             0
         };

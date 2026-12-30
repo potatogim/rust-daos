@@ -984,6 +984,46 @@ fn posix_container_mount_and_objects() {
     assert!(dfs.is_closed());
 }
 
+/// Before a call empties an existing file or returns `EEXIST`, it sends a
+/// conditional update of the entry to learn whether there is free space.
+/// Nothing of that update is stored.
+fn the_look_for_space_leaves_an_entry_alone() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new().layout(Layout::Posix));
+    let c = tc.open();
+    let dfs = c.mount_dfs().unwrap();
+    for path in ["/f", "/dir/f"] {
+        dfs.write(path, b"old").unwrap();
+        let parent = path.strip_suffix("/f").unwrap();
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let id = dfs.layout(parent).unwrap().object_id;
+        let dir = c.object(id, OpenMode::ReadOnly).unwrap();
+        let akeys = || -> Vec<Vec<u8>> { dir.akeys(b"f").unwrap().map(Result::unwrap).collect() };
+        let entry = akeys();
+        assert!(!entry.is_empty());
+        let mut new = daos::OpenOptions::new();
+        new.write(true).create_new(true);
+        assert_eq!(
+            dfs.open_with(path, &new).unwrap_err().raw_os_error(),
+            Some(libc::EEXIST)
+        );
+        assert_eq!(
+            dfs.create_dir(path).unwrap_err().raw_os_error(),
+            Some(libc::EEXIST)
+        );
+        assert_eq!(dfs.read(path).unwrap(), b"old");
+        dfs.write(path, b"new").unwrap();
+        assert_eq!(dfs.read(path).unwrap(), b"new");
+        let mut empty = daos::OpenOptions::new();
+        empty.write(true).truncate(true);
+        drop(dfs.open_with(path, &empty).unwrap());
+        assert_eq!(dfs.read(path).unwrap(), b"");
+        assert_eq!(akeys(), entry, "{path}");
+    }
+    drop(dfs);
+    c.close(T).unwrap();
+}
+
 fn shared_connection_handles() {
     let (_e, pool) = setup();
     let tc = TestCont::create(&pool, "", ContainerCreate::new().layout(Layout::Posix));
@@ -4518,6 +4558,10 @@ fn main() {
         case(
             "posix_container_mount_and_objects",
             posix_container_mount_and_objects,
+        ),
+        case(
+            "the_look_for_space_leaves_an_entry_alone",
+            the_look_for_space_leaves_an_entry_alone,
         ),
         case("shared_connection_handles", shared_connection_handles),
         case("objects", objects),

@@ -257,6 +257,7 @@ main(void)
 	CONST(DAOS_TF_RDONLY);
 	CONST(DAOS_TF_ZERO_COPY);
 	CONST(DFS_BALANCED);
+	CONST(DFS_SET_ATTR_GID);
 	CONST(DFS_MAX_FSIZE);
 	/* Events and event queues. */
 	SIZEOF(daos_event_t);

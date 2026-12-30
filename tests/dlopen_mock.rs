@@ -543,7 +543,7 @@ fn error_classes_through_the_c_mock() {
     };
     type Action<'a> = Box<dyn Fn() -> daos::Result<()> + 'a>;
     let dfs_actions: Vec<(&str, Action)> = vec![
-        ("dfs_open", Box::new(|| dfs.create("/new").map(drop))),
+        ("dfs_open", Box::new(|| dfs.open("/f").map(drop))),
         (
             "dfs_read",
             Box::new(|| file.read_at(&mut [0u8; 4], 0).map(drop)),
@@ -564,6 +564,9 @@ fn error_classes_through_the_c_mock() {
     ];
     for (op, act) in &dfs_actions {
         for (errno, class) in errnos {
+            if (*op, errno) == ("dfs_remove", libc::ENOENT) {
+                continue; // the entry is still there: Error::Unsupported
+            }
             ctl.set_fail(op, errno, 0, 1);
             let e = act().unwrap_err();
             dfs_injected(&e, op, errno);
@@ -781,7 +784,8 @@ fn optional_functions_are_resolved_one_by_one() {
     // The layout calls need neither of the two.
     assert_eq!(dfs.layout("/d/f").unwrap().chunk_size, 1 << 20);
     // A move to a new name reaches the lookup of dfs_move, which is absent;
-    // nothing moves. (A replace ends earlier: this mount runs without DTX.)
+    // nothing moves, and the check before a move, a write, is not made. (A
+    // replace ends earlier: this mount runs without DTX.)
     match dfs.rename("/d/f", "/d/g") {
         Err(Error::MissingSymbol { name, library, .. }) => {
             assert_eq!(name, "dfs_move");
@@ -789,6 +793,8 @@ fn optional_functions_are_resolved_one_by_one() {
         }
         other => panic!("{other:?}"),
     }
+    let ctl = MockCtl::open(MockVariant::FewerOptional);
+    assert_eq!(ctl.calls("dfs_osetattr"), 0);
     assert_eq!(dfs.read("/d/f").unwrap(), b"bytes");
     assert!(!dfs.exists("/d/g").unwrap());
     dfs.close(T).unwrap();
@@ -916,6 +922,24 @@ fn mount_flags_reach_libdfs() {
     pool.close(T).unwrap();
 }
 
+/// A directory with more entries than one list call gives, emptied while it
+/// is listed: no entry is passed over, so it is listed once.
+fn a_long_directory_is_removed_in_one_pass() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let dfs = Dfs::connect("pool", "cont").unwrap();
+    assert_eq!(dfs.effective_consistency(), EffectiveConsistency::NoDtx);
+    dfs.create_dir("/long").unwrap();
+    for i in 0..1100 {
+        dfs.create(&format!("/long/{i}")).unwrap();
+    }
+    let removals = ctl.calls("dfs_remove");
+    dfs.remove_dir_all("/long").unwrap();
+    assert_eq!(ctl.calls("dfs_remove") - removals, 1101);
+    assert!(!dfs.exists("/long").unwrap());
+    dfs.close(T).unwrap();
+}
+
 /// Structures and argument lists as the C side lays them out: the object
 /// information of a file and of a directory, the entries and stat buffers
 /// of one listing batch, and the arguments of a move.
@@ -1000,6 +1024,22 @@ fn structures_cross_the_library_as_c_lays_them_out() {
     // The arguments of dfs_move, in the order of the prototype.
     dfs.rename("/lay/second", "/lay/third/renamed").unwrap();
     assert_eq!(ctl.last_move(), "/lay|second|/lay/third|renamed|1");
+
+    // The arguments of dfs_osetattr, called before a move and a removal on a
+    // mount without DTX: the group that dfs_ostat gave, here another one than
+    // that of the process, and no other flag than DFS_SET_ATTR_GID.
+    assert_eq!(ctl.calls("dfs_osetattr"), 0);
+    let plain = Dfs::connect("pool", "cont").unwrap();
+    plain.write("/lay/odd", b"odd").unwrap();
+    let group = plain.metadata("/lay/odd").unwrap().gid() + 4242;
+    ctl.set_group(group);
+    plain.rename("/lay/odd", "/lay/even").unwrap();
+    assert_eq!(ctl.last_setattr(), format!("/lay/odd|32|{group}"));
+    assert_eq!(plain.metadata("/lay/even").unwrap().gid(), group);
+    plain.remove_file("/lay/even").unwrap();
+    assert_eq!(ctl.last_setattr(), format!("/lay/even|32|{group}"));
+    assert_eq!(ctl.calls("dfs_osetattr"), 2);
+    plain.close(T).unwrap();
 
     // The arguments of dfs_punch: offset before length, and the length
     // that stands for "to the end".
@@ -1207,6 +1247,22 @@ fn moves_through_the_library() {
     dtx.rename("/to/b", "/to/c").unwrap();
     assert_eq!(ctl.last_move(), "/to|b|/to|c|1");
     assert_eq!(dtx.read("/to/c").unwrap(), b"moved");
+    // The servers take the replaced name for absent in the request that the
+    // checks make: neither a move nor a removal without a transaction begins.
+    let changes = || (ctl.calls("dfs_move"), ctl.calls("dfs_remove"));
+    let before = changes();
+    ctl.set_fail("dfs_osetattr", libc::ENOENT, 0, 4);
+    for refused in [
+        plain.rename("/to/c", "/to/e"),
+        plain.remove_file("/to/c"),
+        plain.remove_all("/to/c"),
+        plain.remove_dir_all("/to"),
+    ] {
+        assert!(matches!(refused, Err(Error::Unsupported { .. })));
+    }
+    assert_eq!(changes(), before);
+    assert!(!plain.exists("/to/e").unwrap());
+    assert_eq!(plain.read("/to/c").unwrap(), b"moved");
     dtx.write("/from/dir/deep", b"below").unwrap();
     dtx.rename_dir("/from", "/to/sub").unwrap();
     assert_eq!(ctl.last_move(), "/|from|/to|sub|1");
@@ -1243,6 +1299,14 @@ fn registry_rules() {
     assert_eq!(ctl.live_conts(), 3);
     assert_eq!(ro.read("/x").unwrap(), b"1");
     assert!(ro.write("/y", b"1").unwrap_err().is_permission_denied());
+    let e = ro
+        .open_with("/x", daos::OpenOptions::new().write(true).truncate(true))
+        .unwrap_err();
+    assert!(
+        matches!(&e, Error::Dfs { op: "dfs_open", errno, .. } if *errno == libc::EPERM),
+        "{e}"
+    );
+    assert_eq!(a.read("/x").unwrap(), b"1");
     a.close(T).unwrap();
     drop((a, b, c2, ro));
     assert_eq!(ctl.live_conts(), 0);
@@ -2934,6 +2998,35 @@ fn ec_object(c: &Container, n: usize) -> daos::Object {
             .unwrap();
     }
     o
+}
+
+/// Keys that share more bytes than the anchor holds: when the last one that
+/// the listing returned is removed and the one before it stays, neither comes
+/// again and none is left out.
+fn a_listing_goes_on_when_its_last_key_is_removed() {
+    init_mock(MockVariant::Full);
+    let c = Container::open("pool", "c").unwrap();
+    for shared in [1, 100] {
+        let o = c
+            .object(new_oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+            .unwrap();
+        let keys: Vec<Vec<u8>> = (0..7)
+            .map(|i| [vec![b'k'; shared], vec![i]].concat())
+            .collect();
+        for k in &keys {
+            o.put_single(None, k, b"a", b"v").unwrap();
+        }
+        let mut seen = Vec::new();
+        let mut it = o.dkeys().unwrap().batch_size(2, 4096);
+        while let Some(batch) = it.next_batch().unwrap() {
+            seen.extend(batch.map(<[u8]>::to_vec));
+            let last: &[u8] = seen.last().unwrap();
+            o.punch_dkeys(None, &[last]).unwrap();
+        }
+        seen.sort();
+        assert_eq!(seen, keys, "{shared} bytes shared");
+        assert_eq!(o.dkeys().unwrap().count(), 3);
+    }
 }
 
 /// A drop runs an unfinished listing out through the loaded library; what 64
@@ -4897,6 +4990,11 @@ fn main() {
         ),
         case("stats_before_init_are_zero", stats_before_init_are_zero),
         case("libdaos_walk_and_close_order", libdaos_walk_and_close_order),
+        Case {
+            name: "a_long_directory_is_removed_in_one_pass",
+            run: a_long_directory_is_removed_in_one_pass,
+            env: &[("DFS_USE_DTX", None)],
+        },
         case(
             "record_extent_of_a_byte_akey_through_the_library",
             record_extent_of_a_byte_akey_through_the_library,
@@ -4924,6 +5022,10 @@ fn main() {
         case("libdaos_lazy_missing_group", libdaos_lazy_missing_group),
         case("libdaos_key2big_rules", libdaos_key2big_rules),
         case("listing_memory_of_the_c_mock", listing_memory_of_the_c_mock),
+        case(
+            "a_listing_goes_on_when_its_last_key_is_removed",
+            a_listing_goes_on_when_its_last_key_is_removed,
+        ),
         case(
             "ec_listing_drains_through_the_loaded_library",
             ec_listing_drains_through_the_loaded_library,

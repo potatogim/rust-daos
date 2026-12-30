@@ -1480,8 +1480,10 @@ static long           key2big_report;
 
 /*
  * What a listing keeps in its anchor, for list_locked here and for the
- * listings of libdfs_mock. The position, the index of the next key, is in the
- * first 8 bytes of da_buf. da_sub_anchors is what it is in libdaos: 0, or
+ * listings of libdfs_mock. da_buf has the number of the keys returned so far
+ * and the last of them (struct passed): as in DAOS, a listing goes on behind that
+ * key, also when keys before it have been removed. da_sub_anchors is what it is
+ * in libdaos: 0, or
  * memory attached for a listing that asks several shards of an erasure-code
  * object. It is attached at the start of a list call, stays over failed
  * calls, and is freed by the call that reaches the end of the listing or the
@@ -1498,6 +1500,13 @@ static long            list_in_tx;
 /* The attachments are in a list, so that the memory of a listing that a test
  * leaves unfinished on purpose is still reachable for a leak checker; the
  * tests look at the counts above. */
+struct passed {
+	uint64_t returned;
+	uint64_t len;
+	uint64_t hash;
+	uint8_t  head[80]; /* the first bytes of the key */
+};
+
 struct attachment {
 	int                dir;
 	struct attachment *prev, *next;
@@ -1544,30 +1553,85 @@ mock_list_begin(void *a, int attaches, int dir)
 	return rc;
 }
 
+static uint64_t
+key_hash(const uint8_t *key, size_t len)
+{
+	uint64_t h = 14695981039346656037ull;
+
+	for (size_t i = 0; i < len; i++)
+		h = (h ^ key[i]) * 1099511628211ull;
+	return h;
+}
+
+/* Whether a key comes before (< 0) or behind (> 0) the last one of a listing.
+ * Keys are listed in the order of their first bytes, as many as `head` has,
+ * and longer ones that share them in the order of their hashes: the anchor
+ * tells what comes next also when the last key itself is gone. */
+static int
+key_place(const uint8_t *key, size_t len, const struct passed *last)
+{
+	const size_t room = sizeof(last->head);
+	size_t       a    = len < room ? len : room;
+	size_t       b    = last->len < room ? last->len : room;
+	int          c    = memcmp(key, last->head, a < b ? a : b);
+	uint64_t     h;
+
+	if (c)
+		return c;
+	if (a != b)
+		return a < b ? -1 : 1;
+	if (len <= room || last->len <= room)
+		return (len > room) - (last->len > room);
+	h = key_hash(key, len);
+	return (h > last->hash) - (h < last->hash);
+}
+
+static void
+set_last(struct passed *m, const uint8_t *key, size_t len)
+{
+	m->len  = len;
+	m->hash = key_hash(key, len);
+	memcpy(m->head, key, len < sizeof(m->head) ? len : sizeof(m->head));
+}
+
+/* The order of two keys in a listing. */
+int
+mock_key_order(const void *a, size_t alen, const void *b, size_t blen)
+{
+	struct passed m = {0};
+
+	set_last(&m, b, blen);
+	return key_place(a, alen, &m);
+}
+
 /*
- * The next keys of a listing of `total` keys with lengths `lens`: at most
- * `max`, in `cap` bytes, and none of a later group. Sets *first and *n and
- * moves the anchor past them. Returns 1, with the anchor where it was and the
- * length in *need, when the first key does not fit. With memory attached the
- * client copies the keys itself, and takes a key that ends exactly at the end
- * of the buffer for one that does not fit.
+ * The next keys of a listing of the `total` keys there are now, which are in
+ * the order of mock_key_order: at most `max`, in `cap` bytes, and none of a
+ * later group. Sets *first and *n and moves the anchor past them. Returns 1,
+ * with the anchor where it was and the length in *need, when the first key
+ * does not fit. With memory attached the client copies the keys itself, and
+ * takes a key that ends exactly at the end of the buffer for one that does
+ * not fit.
  */
 int
-mock_list_page(void *a, const size_t *lens, size_t total, size_t max, size_t cap, size_t *first,
-	       size_t *n, uint64_t *need)
+mock_list_page(void *a, const void *const *keys, const size_t *lens, size_t total, size_t max,
+	       size_t cap, size_t *first, size_t *n, uint64_t *need)
 {
 	daos_anchor_t     *anchor = a;
 	struct attachment *m      = (struct attachment *)(uintptr_t)anchor->da_sub_anchors;
-	uint64_t           pos;
-	size_t             used = 0, end, group_end = total;
+	struct passed      mark;
+	size_t             used = 0, pos = 0, end, in_group = SIZE_MAX;
 
-	memcpy(&pos, anchor->da_buf, sizeof(pos));
+	_Static_assert(sizeof(mark) == sizeof(anchor->da_buf), "struct passed fills da_buf");
+	memcpy(&mark, anchor->da_buf, sizeof(mark));
 	pthread_mutex_lock(&list_lock);
 	if (m && list_group_keys > 0)
-		group_end = (pos / list_group_keys + 1) * list_group_keys;
+		in_group = list_group_keys - mark.returned % list_group_keys;
 	pthread_mutex_unlock(&list_lock);
+	while (mark.returned && pos < total && key_place(keys[pos], lens[pos], &mark) <= 0)
+		pos++;
 	end = pos;
-	while (end < total && end < group_end && end - pos < max) {
+	while (end < total && end - pos < in_group && end - pos < max) {
 		size_t to = used + lens[end];
 		if (to > cap || (m && to == cap)) {
 			if (end == pos) {
@@ -1581,11 +1645,14 @@ mock_list_page(void *a, const size_t *lens, size_t total, size_t max, size_t cap
 	}
 	*first = pos;
 	*n     = end - pos;
-	pos    = end;
-	memcpy(anchor->da_buf, &pos, sizeof(pos));
+	if (end > pos) {
+		mark.returned += end - pos;
+		set_last(&mark, keys[end - 1], lens[end - 1]);
+		memcpy(anchor->da_buf, &mark, sizeof(mark));
+	}
 	if (end >= total)
 		anchor->da_type = 3;
-	if (m && (end >= total || end == group_end)) {
+	if (m && (end >= total || end - pos == in_group)) {
 		pthread_mutex_lock(&list_lock);
 		list_attached[m->dir]--;
 		if (m->prev)
@@ -2026,6 +2093,7 @@ daos_cont_alloc_oids(daos_handle_t coh, uint64_t num, uint64_t *oid, void *ev)
 #define GEN_OID_NAME daos_obj_generate_oid2
 #endif
 
+/* Unlike the library, this does not check whether the class fits the pool. */
 int
 GEN_OID_NAME(daos_handle_t coh, daos_obj_id_t *oid, uint32_t type, uint32_t cid, uint16_t hints,
 	     uint32_t args)
@@ -2409,10 +2477,8 @@ static int
 cmp_key(const void *x, const void *y)
 {
 	const struct rec *a = *(struct rec *const *)x, *b = *(struct rec *const *)y;
-	size_t            n = a->dlen < b->dlen ? a->dlen : b->dlen;
-	int               c = memcmp(a->dkey, b->dkey, n);
 
-	return c ? c : (int)a->dlen - (int)b->dlen;
+	return mock_key_order(a->dkey, a->dlen, b->dkey, b->dlen);
 }
 
 /* List distinct dkeys (dkey == NULL) or the akeys of a dkey (stored in the
@@ -2472,12 +2538,15 @@ list_locked(daos_handle_t oh, daos_handle_t th, d_iov_t *dkey, uint32_t *nr, dao
 	for (size_t i = 0; i < n; i++)
 		if (u == 0 || cmp_key(&ptrs[u - 1], &ptrs[i]) != 0)
 			ptrs[u++] = ptrs[i];
-	static size_t lens[MAX_RECS];
-	size_t        first, got, off = 0;
-	uint64_t      need;
-	for (size_t i = 0; i < u; i++)
+	static size_t      lens[MAX_RECS];
+	static const void *keys[MAX_RECS];
+	size_t             first, got, off = 0;
+	uint64_t           need;
+	for (size_t i = 0; i < u; i++) {
 		lens[i] = ptrs[i]->dlen;
-	if (mock_list_page(anchor, lens, u, *nr, cap, &first, &got, &need)) {
+		keys[i] = ptrs[i]->dkey;
+	}
+	if (mock_list_page(anchor, keys, lens, u, *nr, cap, &first, &got, &need)) {
 		kds[0].kd_key_len = need;
 		*nr               = 0;
 		return -DER_KEY2BIG;

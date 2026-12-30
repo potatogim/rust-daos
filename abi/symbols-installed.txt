@@ -92,5 +92,6 @@ dfs_obj_get_info found
 dfs_obj_set_oclass found
 dfs_obj_set_chunk_size found
 dfs_punch found
+dfs_osetattr found
 daos_fini found
 dfs_fini found

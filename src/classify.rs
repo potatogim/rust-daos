@@ -887,6 +887,7 @@ mod tests {
         ("daos_tx_restart", ErrorScope::Transaction),
         ("dfs_cont_create", ErrorScope::Container),
         ("dfs_cont_create_with_label", ErrorScope::Container),
+        ("dfs_osetattr", ErrorScope::Entry),
         ("dfs_get_size", ErrorScope::Entry),
         ("dfs_get_symlink_value", ErrorScope::Entry),
         ("dfs_init", ErrorScope::Runtime),

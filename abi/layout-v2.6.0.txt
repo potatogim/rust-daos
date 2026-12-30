@@ -180,6 +180,7 @@ const MAX_NUM_GROUPS 65535
 const DAOS_TF_RDONLY 1
 const DAOS_TF_ZERO_COPY 2
 const DFS_BALANCED 4
+const DFS_SET_ATTR_GID 32
 const DFS_MAX_FSIZE -1
 sizeof daos_event_t 176
 offsetof daos_event_t ev_error 0

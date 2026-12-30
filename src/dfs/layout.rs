@@ -271,10 +271,11 @@ impl Dfs {
     /// [`Dfs::write`] (which also says what an error leaves). Read the result
     /// back with [`Dfs::layout`].
     ///
-    /// libdfs prepares the object id for the requested class before it
-    /// looks whether the file exists. A class that cannot be used in the
-    /// pool (for example more replicas than fault domains) therefore fails
-    /// the call also for an existing file, which then keeps its content.
+    /// A class that cannot be used in the pool (for example more replicas
+    /// than fault domains) fails the call for a new file, which is then not
+    /// created. One with as many groups as fit (`SX`, `*_GX`) can instead end
+    /// the process in a pool that has lost targets, see "Known limitations" in
+    /// the README. For an existing file the class is not looked at.
     ///
     /// ```no_run
     /// # fn f(dfs: &daos::Dfs, data: &[u8]) -> daos::Result<()> {
@@ -304,9 +305,9 @@ impl Dfs {
 
 impl Dfs {
     /// Create a directory whose own object has class `class` (mode 0755).
-    /// The parent must exist; an existing entry is `EEXIST`.
-    /// [`ObjectClass::UNKNOWN`] inherits, as [`create_dir`](Dfs::create_dir)
-    /// does.
+    /// The parent must exist; an existing entry is an error as in
+    /// [`create_dir`](Dfs::create_dir). [`ObjectClass::UNKNOWN`] inherits, as
+    /// `create_dir` does.
     ///
     /// The class is that of the directory object, which holds the entries.
     /// It does not set the default for files created in the directory; that
@@ -330,7 +331,7 @@ impl Dfs {
             });
         }
         let op = self.mount.enter()?;
-        self.mkdir_one(&op, &p, class.id())
+        self.mkdir_one(&op, &p, class.id(), true)
     }
 
     /// Change the defaults that new entries of the directory `path` get:
@@ -369,10 +370,14 @@ impl Dfs {
     /// Other errors: a read-only mount (`EPERM`); the last component of
     /// `path` missing (`ENOENT`) or `path` not a directory (`ENOTDIR`),
     /// both with `op` `"set_dir_defaults"`; a component before the last
-    /// missing (`ENOENT` with `op` `"dfs_lookup_rel"`); a libdfs older
-    /// than DAOS 2.6.4 ([`Error::Unsupported`]); [`Error::MissingSymbol`]
-    /// when a function the call needs is absent, checked before the first
-    /// change.
+    /// missing (`ENOENT` with `op` `"dfs_lookup_rel"`); a directory that has
+    /// just replaced another one (`ENOENT` with `op` `"dfs_obj_set_oclass"` or
+    /// `"dfs_obj_set_chunk_size"`, for some time and on every mount, see
+    /// "Names that a replace leaves" at [`rename`](Dfs::rename)); a pool without
+    /// free space for metadata (`ENOSPC` with the same `op`, also for such a
+    /// directory); a libdfs older than DAOS 2.6.4 ([`Error::Unsupported`]);
+    /// [`Error::MissingSymbol`] when a function the call needs is absent,
+    /// checked before the first change.
     pub fn set_dir_defaults(&self, path: &str, defaults: &DirDefaults) -> Result<()> {
         let mount = &self.mount;
         mount.stamp.check()?;
@@ -466,6 +471,36 @@ mod tests {
     use crate::dfs::{ConnectOptions, EffectiveConsistency, FileType, MountOptions};
     use crate::mock::{MemDfs, PosixAttr};
     use std::sync::Arc;
+
+    /// Both setters are conditional requests, on every mount.
+    #[test]
+    fn a_directory_that_replaced_another_takes_no_defaults_yet() {
+        let mem = Arc::new(MemDfs::new());
+        let options = ConnectOptions::new("mock", "mock");
+        let plain = Dfs::connect_mock_with(mem.clone(), &options).unwrap();
+        let options = options.consistency(crate::Consistency::Balanced);
+        let dtx = Dfs::connect_mock_with(mem.clone(), &options).unwrap();
+        dtx.create_dir("/new").unwrap();
+        dtx.create_dir("/d").unwrap();
+        dtx.rename_dir("/new", "/d").unwrap();
+        let before = dtx.layout("/d").unwrap();
+        for dfs in [&plain, &dtx] {
+            for (wanted, setter) in [
+                (defaults(Some(ObjectClass::S1), None), "dfs_obj_set_oclass"),
+                (defaults(None, Some(1 << 16)), "dfs_obj_set_chunk_size"),
+            ] {
+                match dfs.set_dir_defaults("/d", &wanted) {
+                    Err(Error::Dfs { op, errno, .. }) => {
+                        assert_eq!((op, errno), (setter, libc::ENOENT))
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        let after = dtx.layout("/d").unwrap();
+        assert_eq!(after.file_default_class, before.file_default_class);
+        assert_eq!(after.chunk_size, before.chunk_size);
+    }
 
     #[test]
     fn layout_follows_links_from_any_directory() {

@@ -532,9 +532,15 @@ a mount without a distributed transaction and on one that asks for it, and
 prints what the system does where the documentation states a fact about
 libdfs: what a reader opened on a replaced destination reads (nothing), what
 `File::metadata()` returns through a handle opened before a move (`ENOENT`),
-and whether a mount without a transaction can remove an entry that a replace
-left (DAOS 2.8.1: `ENOENT`; the case then removes it through the other
-mount). `links_types_and_layout` adds moves through symbolic links.
+and whether a mount without a transaction can move and remove an entry that a
+replace left (DAOS 2.6.4 and 2.8.1: `Error::Unsupported`, with the content
+kept; the case then removes it through the other mount). On both mounts it
+checks that the calls that create an entry leave such an entry alone.
+`links_types_and_layout` adds moves through symbolic links.
+
+`remove_dir_all_empties_every_file` (`real_daos`) removes a tree on both kinds
+of mount and looks for data that is left in the objects of its files, which the
+recursion of libdfs before DAOS 2.6.5 leaves.
 
 ## Resizing
 
