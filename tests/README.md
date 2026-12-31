@@ -551,7 +551,7 @@ recursion of libdfs before DAOS 2.6.5 leaves.
 ## Other clients
 
 In `clients_that_share_a_name` (`real_daos`) four threads and then four processes
-create and remove the same file again and again without a distributed
+create and remove files under one name again and again without a distributed
 transaction. A removal can return `Ok`, `ENOENT` or `EAGAIN`, and the case prints
 how often each came.
 `a_moved_directory_is_left_alone` puts another directory in the place of one that

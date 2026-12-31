@@ -46,8 +46,9 @@ impl Dfs {
     ///   reads no more of the old data and never the new content, and what is
     ///   written through it does not reach the new file. Readers that must finish
     ///   with the old content, and all writers, have to be done before the
-    ///   replace. See "Names that a replace leaves" below for what other clients
-    ///   can no longer do with the name.
+    ///   replace. The extended attributes of the old file are lost, and the name
+    ///   has those of `from` then. See "Names that a replace leaves" below for
+    ///   what other clients can no longer do with the name.
     /// - `from` and `to` name the same entry (the same name in the same
     ///   directory, also when the two paths reach it through different links):
     ///   `Ok`, without a `dfs_move`.
@@ -157,10 +158,11 @@ impl Dfs {
     ///      to one name.
     /// 2. Copy the content to a new file under a third name, close it, and
     ///    compare the copy with what you expect.
-    /// 3. If you need extended attributes, check each name separately with libdfs.
-    ///    Each name has its own, and the new name may lack some. Do not use dfuse,
-    ///    which can show the same ones for both. Copy the ones you need, and check
-    ///    them on the new file. Stop if you cannot tell which to keep.
+    /// 3. If you need extended attributes, look at both names, in the way that
+    ///    "Publishing a file" describes. Each name has its own, and the new name
+    ///    may lack some. dfuse can show the same ones for both. Copy the ones you
+    ///    need, and check them on the new file. Stop if you cannot tell which to
+    ///    keep.
     /// 4. Remove both old names, and only now: this empties their object.
     /// 5. Move the new file to `to`.
     ///
@@ -248,6 +250,12 @@ impl Dfs {
     /// complete, and not only while one of the calls runs. Otherwise the calls can
     /// work in different directories.
     ///
+    /// The extended attributes of the old file go with it. Before you replace or
+    /// remove it, copy the ones you need to the staging file, and check them there.
+    /// This crate has no calls for them. Use libdfs, with a new `dfs_lookup` for
+    /// each file and paths without symbolic links. dfuse, and `dfs_sys` without
+    /// `DFS_SYS_NO_CACHE`, can still use a directory that was replaced.
+    ///
     /// ```no_run
     /// use daos::{ConnectOptions, Consistency, Dfs, EffectiveConsistency, Error, OpenOptions};
     ///
@@ -263,6 +271,7 @@ impl Dfs {
     ///     let file = dfs.open_with(staging, OpenOptions::new().write(true).create_new(true))?;
     ///     file.write_all_at(data, 0)?;
     ///     file.close()?;
+    ///     // The extended attributes of the old file are lost here.
     ///     dfs.rename(staging, "/checkpoints/latest")
     /// }
     /// ```
@@ -282,14 +291,12 @@ impl Dfs {
     /// # Replacing a file without DTX
     ///
     /// Write the new content under a new staging name as above, with the same
-    /// rule for other clients. Note the `object_id` of its
-    /// [`layout`](crate::File::layout), close it, remove the old file, and move
+    /// rules for other clients and for extended attributes. Note the `object_id` of
+    /// its [`layout`](crate::File::layout), close it, remove the old file, and move
     /// the new one to the name. In between readers find no file. From the removal
     /// on, the staging file can be the only one with content: read it back before
     /// you remove the old one if the pool may have lost a target, and keep it
-    /// until the move has returned `Ok`. The extended attributes of the old file go
-    /// with it. Copy the ones you need to the staging file and check them there
-    /// before the removal. Use paths without symbolic links for this.
+    /// until the move has returned `Ok`.
     ///
     /// - When [`remove_file`](Dfs::remove_file) returns [`Error::Unsupported`],
     ///   a replace had put the old file there, and its name stays. In a full
@@ -314,9 +321,11 @@ impl Dfs {
     }
 
     /// Move the directory `from` to `to`, inside this mount. `to` is absent
-    /// or an empty directory, which is replaced. For some time afterwards the
-    /// name of a replaced directory can be removed only through a mount with
-    /// DTX, see "Names that a replace leaves" at [`rename`](Dfs::rename).
+    /// or an empty directory, which is replaced. The extended attributes and the
+    /// defaults of a replaced directory are lost, and the name has those of `from`
+    /// then. For some time afterwards the name of a replaced directory can be
+    /// removed only through a mount with DTX, see "Names that a replace leaves" at
+    /// [`rename`](Dfs::rename).
     ///
     /// Every move between two different entries needs a mount whose
     /// [`effective_consistency`](Dfs::effective_consistency) is

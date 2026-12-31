@@ -319,9 +319,9 @@ fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
   it must have ended. A later one can return `Ok` although no path leads to the
   data.
 - Replacing a file empties the old one, also for readers that have it open: they
-  get no more data, and `Dfs::read` can return an empty file.
-  [`Dfs::rename`][rename] has an example that publishes a file in one step, and
-  says how to recover from a failed move.
+  get no more data, and `Dfs::read` can return an empty file. The extended
+  attributes of the old file are lost. [`Dfs::rename`][rename] has an example that
+  publishes a file in one step, and says how to recover from a failed move.
 - Do not read a file while another client removes, replaces or truncates it.
   The servers read each chunk on its own, on every mount, so a read can succeed
   with its full length and zeros in the place of what is gone already. The name

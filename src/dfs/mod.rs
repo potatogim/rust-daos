@@ -3979,8 +3979,8 @@ mod link_tests {
         }
     }
 
-    /// The answers for a path that goes on after a link to a file are those for
-    /// the file. `dfs_lookup` can corrupt the memory there.
+    /// `link/y` fails as `file/y` does when `link` leads to `file`. `dfs_lookup`
+    /// can corrupt the memory there.
     #[test]
     fn a_link_to_a_file_is_no_directory() {
         for cached in [0, 1024] {
@@ -4009,6 +4009,17 @@ mod link_tests {
                 };
                 assert_eq!(answers("link"), answers("file"), "{below}");
             }
+            // The crate notices it, and does not ask for `y`.
+            let looks = mem.rel_lookups().len();
+            match dfs.layout("/d/link/y").unwrap_err() {
+                Error::Dfs { op, errno, .. } => {
+                    assert_eq!((op, errno), ("layout", libc::ENOTDIR))
+                }
+                e => panic!("{e}"),
+            }
+            let looks = mem.rel_lookups().split_off(looks);
+            let names: Vec<_> = looks.iter().map(|l| l.0.as_slice()).collect();
+            assert_eq!(names, [&b"d"[..], b"link", b"file"]);
             assert_eq!(dfs.read_dir("/d").unwrap().count(), 2);
             assert_eq!(dfs.read("/d/file").unwrap(), b"content");
         }
@@ -5309,18 +5320,22 @@ mod link_tests {
             }
             assert_eq!(ours.read("/l/b/f").unwrap(), b"f", "{passed}");
         }
-        // The value of the link cannot be read, and then the link not released.
-        mem.fail_next("dfs_get_symlink_value", libc::EACCES);
-        mem.fail_next("dfs_release", libc::EIO);
-        let releases = mem.calls("dfs_release");
-        match ours.remove_file("/l/b/f").unwrap_err() {
-            Error::Dfs { op, errno, .. } => {
-                assert_eq!((op, errno), ("dfs_get_symlink_value", libc::EACCES))
+        // The length or the value of the link cannot be read, and then the link
+        // not released. The first error counts.
+        for passed in 0..2 {
+            mem.fail_nth("dfs_get_symlink_value", passed, libc::EACCES, 1);
+            mem.fail_next("dfs_release", libc::EIO);
+            let releases = mem.calls("dfs_release");
+            match ours.remove_file("/l/b/f").unwrap_err() {
+                Error::Dfs { op, errno, .. } => {
+                    let expected = ("dfs_get_symlink_value", libc::EACCES);
+                    assert_eq!((op, errno), expected, "{passed}")
+                }
+                e => panic!("{passed}: {e}"),
             }
-            e => panic!("{e}"),
+            // The link and the root.
+            assert_eq!(mem.calls("dfs_release") - releases, 2, "{passed}");
         }
-        // The link and the root.
-        assert_eq!(mem.calls("dfs_release") - releases, 2);
         // This finds neither of the two errors again.
         ours.remove_file("/l/b/f").unwrap();
     }

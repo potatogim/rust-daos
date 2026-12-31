@@ -1845,8 +1845,8 @@ fn links_that_lead_up_twice() {
     finish(dfs, &base);
 }
 
-/// A path that goes on after a link to a file, where `dfs_lookup` can corrupt the
-/// memory. The answers are those for the file itself.
+/// `link/y` fails as `file/y` does when `link` leads to `file`. `dfs_lookup` can
+/// corrupt the memory there.
 fn a_link_to_a_file_is_no_directory() {
     needs_copy();
     let (e, dfs, base) = setup();
@@ -1857,6 +1857,9 @@ fn a_link_to_a_file_is_no_directory() {
     std::os::unix::fs::symlink("file", tree.join("link")).unwrap();
     copy_into(&e, &tree, &base);
     let at = |rest: &str| format!("{base}/t/{rest}");
+    assert_eq!(dfs.file_type(&at("link")).unwrap(), FileType::Symlink);
+    let id = |name: &str| dfs.layout(&at(name)).unwrap().object_id;
+    assert_eq!(id("link"), id("file"));
     for below in ["y", "y/z", "y/z/more"] {
         let answers = |name: &str| {
             let path = at(&format!("{name}/{below}"));
