@@ -122,6 +122,16 @@ replace a link or a directory while another client removes or moves entries thro
 it. If that has happened during a removal that failed, look at both directories
 before you repeat it.
 
+This version still keeps directories for calls that only read. When another process
+has moved, removed or replaced a directory, a read can return a file of the old one,
+and a write or a removal with the same path then changes the file in the new one.
+Set `dir_cache_capacity` to 0 in this version too when other processes do this to
+directories that you read. Reads take longer then.
+
+A failed `rename` without DTX can leave two names for one file, also when no other
+client does anything. Removing one of them empties the file under the other. See
+`rename` for how to check this and recover before you remove either.
+
 No version can notice every change during a call, with or without DTX:
 
 - What is created or moved can end up where no path leads to it, when its new
@@ -161,9 +171,9 @@ See `Dfs` for the rules for other clients, and `rename` for the steps to recover
   cache a path through a link can take two walks on every call, the second one to
   follow the links. Paths without links are cached for calls that only read, as
   before.
-- The documentation of `rename` and `rename_dir` now says that an entry that is
-  replaced loses its extended attributes, which is so since 0.2.0, and how to keep
-  the ones you need.
+- Since 0.2.0 a move over an existing entry drops the extended attributes of the old
+  one. The documentation of `rename` and `rename_dir` says so now, and `rename`
+  tells how to keep those of a file.
 
 ## [0.2.2] - 2026-12-31
 

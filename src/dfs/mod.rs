@@ -4010,7 +4010,8 @@ mod link_tests {
                 assert_eq!(answers("link"), answers("file"), "{below}");
             }
             // The walk stops at `file` and does not look for `y`.
-            let (looks, calls) = (mem.rel_lookups().len(), mem.calls("dfs_lookup_rel"));
+            let calls = || (mem.calls("dfs_lookup_rel"), mem.calls("dfs_stat"));
+            let (looks, before) = (mem.rel_lookups().len(), calls());
             match dfs.layout("/d/link/y").unwrap_err() {
                 Error::Dfs { op, errno, .. } => {
                     assert_eq!((op, errno), ("layout", libc::ENOTDIR))
@@ -4020,7 +4021,7 @@ mod link_tests {
             let looks = mem.rel_lookups().split_off(looks);
             let names: Vec<_> = looks.iter().map(|l| l.0.as_slice()).collect();
             assert_eq!(names, [&b"d"[..], b"link", b"file"]);
-            assert_eq!(mem.calls("dfs_lookup_rel") - calls, 3);
+            assert_eq!(calls(), (before.0 + 3, before.1));
             assert_eq!(dfs.read_dir("/d").unwrap().count(), 2);
             assert_eq!(dfs.read("/d/file").unwrap(), b"content");
         }
@@ -5326,7 +5327,7 @@ mod link_tests {
         for passed in 0..2 {
             mem.fail_nth("dfs_get_symlink_value", passed, libc::EACCES, 1);
             mem.fail_next("dfs_release", libc::EIO);
-            let before = mem.log().len();
+            let (before, created) = (mem.log().len(), mem.objects_created());
             match ours.remove_file("/l/b/f").unwrap_err() {
                 Error::Dfs { op, errno, .. } => {
                     let expected = ("dfs_get_symlink_value", libc::EACCES);
@@ -5334,18 +5335,23 @@ mod link_tests {
                 }
                 e => panic!("{passed}: {e}"),
             }
+            // There are two handles: the link and the root.
+            assert_eq!(mem.objects_created() - created, 2, "{passed}");
             let calls = mem.log().split_off(before);
-            let ended = |op| {
-                let ended = calls.iter().filter(move |c| c.op == op);
-                ended.filter_map(|c| Some((c.cookie, c.returned?)))
-            };
-            let (link, _) = ended("dfs_get_symlink_value").next().unwrap();
-            // The link and then the root.
-            let released: Vec<_> = ended("dfs_release").collect();
-            assert_eq!(released.len(), 2, "{passed}");
-            assert_eq!(released[0], (link, libc::EIO), "{passed}");
-            assert_ne!(released[1].0, link, "{passed}");
-            assert_eq!(released[1].1, 0, "{passed}");
+            let ended: Vec<_> = calls
+                .iter()
+                .filter(|c| ["dfs_get_symlink_value", "dfs_release"].contains(&c.op))
+                .filter_map(|c| Some((c.op, c.cookie, c.returned?)))
+                .collect();
+            let (link, root) = (ended[0].1, ended[ended.len() - 1].1);
+            assert_ne!(link, root, "{passed}");
+            let mut expected = vec![("dfs_get_symlink_value", link, 0); passed as usize];
+            expected.extend([
+                ("dfs_get_symlink_value", link, libc::EACCES),
+                ("dfs_release", link, libc::EIO),
+                ("dfs_release", root, 0),
+            ]);
+            assert_eq!(ended, expected);
         }
         // This finds neither of the two errors again.
         ours.remove_file("/l/b/f").unwrap();
