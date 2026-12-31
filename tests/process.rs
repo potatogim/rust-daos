@@ -41,6 +41,7 @@ fn fork_refuses_inherited_handles() {
             "daos_cont_close",
             "daos_pool_disconnect",
             "dfs_lookup",
+            "dfs_lookup_rel",
             "dfs_stat",
             "dfs_read",
         ];

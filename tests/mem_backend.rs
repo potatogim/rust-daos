@@ -23,6 +23,11 @@ fn errno(e: &Error) -> Option<i32> {
     e.raw_os_error()
 }
 
+/// The requests that look a directory or another entry up.
+fn lookups(m: &MemDfs) -> u64 {
+    m.calls("dfs_lookup") + m.calls("dfs_lookup_rel")
+}
+
 #[test]
 fn write_then_read_back() {
     let (_m, dfs) = mount();
@@ -334,27 +339,23 @@ fn create_dir_all_tolerates_a_racing_creator() {
 fn dir_cache_eviction_and_stale_retry() {
     let (m, dfs) = mount();
     dfs.write("/c/d/f1", b"1").unwrap();
-    let lookups = m.calls("dfs_lookup");
+    let before = lookups(&m);
     dfs.metadata("/c/d/f1").unwrap();
     dfs.metadata("/c/d/f1").unwrap();
-    assert_eq!(
-        m.calls("dfs_lookup"),
-        lookups,
-        "parent handle comes from the cache"
-    );
+    assert_eq!(lookups(&m), before, "parent handle comes from the cache");
     // An ordinary "not found" under a valid cached parent costs one dfs_ostat
     // and keeps the cache.
     let ostats = m.calls("dfs_ostat");
     assert!(dfs.open("/c/d/missing").unwrap_err().is_not_found());
     assert_eq!(m.calls("dfs_ostat"), ostats + 1);
-    assert_eq!(m.calls("dfs_lookup"), lookups);
+    assert_eq!(lookups(&m), before);
     // ESTALE from a call on a valid handle is reported, not retried.
     m.fail_next("dfs_stat", libc::ESTALE);
     assert_eq!(
         errno(&dfs.metadata("/c/d/f1").unwrap_err()),
         Some(libc::ESTALE)
     );
-    assert_eq!(m.calls("dfs_lookup"), lookups);
+    assert_eq!(lookups(&m), before);
     // Own remove evicts at or below the path; a recreated directory is found.
     dfs.remove_dir_all("/c/d").unwrap();
     dfs.write("/c/d/f2", b"2").unwrap();
@@ -441,10 +442,11 @@ fn create_parents_costs_nothing_when_the_parent_exists() {
     let (m, dfs) = mount();
     dfs.write("/p/a", b"1").unwrap();
     let mkdirs = m.calls("dfs_mkdir");
-    let lookups = m.calls("dfs_lookup");
+    let before = lookups(&m);
     dfs.write("/p/b", b"2").unwrap();
     assert_eq!(m.calls("dfs_mkdir"), mkdirs);
-    assert_eq!(m.calls("dfs_lookup"), lookups);
+    // The one for the file itself.
+    assert_eq!(lookups(&m), before + 1);
 }
 
 #[test]
@@ -1070,6 +1072,7 @@ fn path_limits_at_4095_and_4096_bytes() {
     assert_eq!(over.len(), 4096);
     let ops = [
         "dfs_lookup",
+        "dfs_lookup_rel",
         "dfs_open",
         "dfs_mkdir",
         "dfs_stat",

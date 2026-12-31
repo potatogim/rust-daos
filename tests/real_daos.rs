@@ -1604,17 +1604,8 @@ fn links_to_the_parent_leave_no_handle_open() {
     std::fs::create_dir_all(local.join("up/a/b")).unwrap();
     std::fs::write(local.join("up/a/one"), b"1").unwrap();
     symlink("..", local.join("up/a/b/up")).unwrap();
-    let src = local.join("up").display().to_string();
-    let dst = format!("daos://{}/{}{base}/up", e.pool, e.cont);
-    let out = daos_tool(&["filesystem", "copy", "--src", &src, "--dst", &dst]);
+    copy_into(&e, &local.join("up"), &base);
     let _ = std::fs::remove_dir_all(&local);
-    assert!(
-        out.status.success(),
-        "daos filesystem copy: {:?}\n{}{}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
     let link = format!("{base}/up/a/b/up");
     assert_eq!(dfs.file_type(&link).unwrap(), FileType::Symlink);
     let mut listed: Vec<String> = dfs
@@ -1674,14 +1665,21 @@ fn copy_link_tree(e: &Env, base: &str) -> String {
     symlink(format!("{copy}/data"), tree.join("sub/absdir")).unwrap();
     symlink("../data", tree.join("sub/reldir")).unwrap();
     symlink("nowhere", tree.join("sub/dangling")).unwrap();
-    let src = tree.display().to_string();
-    let dst = format!("daos://{}/{}{copy}", e.pool, e.cont);
+    copy_into(e, &tree, base);
+    let _ = std::fs::remove_dir_all(&local);
+    copy
+}
+
+/// Copy the local directory `src` into the directory `dir` of the test
+/// container, below its own name. What is there already stays.
+fn copy_into(e: &Env, src: &std::path::Path, dir: &str) {
+    let src = src.display().to_string();
+    let dst = format!("daos://{}/{}{dir}", e.pool, e.cont);
     let mut args = vec!["filesystem", "copy", "--src", &src, "--dst", &dst];
     if let Some(sys) = &e.sys {
         args.extend(["--sys-name", sys]);
     }
     let out = daos_tool(&args);
-    let _ = std::fs::remove_dir_all(&local);
     assert!(
         out.status.success(),
         "daos filesystem copy: {:?}\n{}{}",
@@ -1689,7 +1687,63 @@ fn copy_link_tree(e: &Env, base: &str) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    copy
+}
+
+/// Another process replaces a link while this one uses a path through it.
+fn a_replaced_link_leads_to_the_new_directory() {
+    use std::os::unix::fs::symlink;
+    let (e, dfs, base) = setup();
+    let local = std::env::temp_dir().join(format!("rust-daos-relink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&local);
+    let tree = local.join("t");
+    for v in ["v1", "v2"] {
+        std::fs::create_dir_all(tree.join(v).join("sub")).unwrap();
+        std::fs::create_dir_all(tree.join(v).join("empty")).unwrap();
+        for name in ["read", "removed", "written", "sub/removed"] {
+            std::fs::write(tree.join(v).join(name), v).unwrap();
+        }
+    }
+    symlink("v1", tree.join("current")).unwrap();
+    copy_into(&e, &tree, &base);
+    let at = |rest: &str| format!("{base}/t/{rest}");
+    let names = |dir: &str| {
+        let list = dfs.read_dir(&at(dir)).unwrap();
+        let mut names: Vec<String> = list
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    // The directories behind the link are in use.
+    for name in ["read", "removed", "sub/removed"] {
+        assert_eq!(dfs.read(&at(&format!("current/{name}"))).unwrap(), b"v1");
+    }
+    let before = names("v1");
+
+    // The tool of DAOS makes the new link, in a process of its own.
+    let other = connect_mode(&e, Consistency::Relaxed);
+    other.remove_file(&at("current")).unwrap();
+    other.close(T).unwrap();
+    std::fs::remove_dir_all(&tree).unwrap();
+    std::fs::create_dir_all(&tree).unwrap();
+    symlink("v2", tree.join("current")).unwrap();
+    copy_into(&e, &tree, &base);
+    let _ = std::fs::remove_dir_all(&local);
+
+    assert_eq!(dfs.read(&at("current/read")).unwrap(), b"v2");
+    dfs.remove_file(&at("current/removed")).unwrap();
+    dfs.remove_file(&at("current/sub/removed")).unwrap();
+    dfs.remove_dir(&at("current/empty")).unwrap();
+    dfs.write(&at("current/written"), b"new").unwrap();
+    dfs.create_dir(&at("current/made")).unwrap();
+    assert_eq!(names("v1"), before);
+    assert_eq!(names("v1/sub"), ["removed"]);
+    assert_eq!(dfs.read(&at("v1/written")).unwrap(), b"v1");
+    assert_eq!(names("v2"), ["made", "read", "sub", "written"]);
+    assert_eq!(names("current"), names("v2"));
+    assert_eq!(names("v2/sub"), Vec::<String>::new());
+    assert_eq!(dfs.read(&at("v2/written")).unwrap(), b"new");
+    finish(dfs, &base);
 }
 
 /// Entry types of a tree with symbolic links, by path and from a listing.
@@ -3175,6 +3229,11 @@ fn main() {
         Case {
             name: "links_types_and_layout",
             run: links_types_and_layout,
+            env: &[("DFS_USE_DTX", None)],
+        },
+        Case {
+            name: "a_replaced_link_leads_to_the_new_directory",
+            run: a_replaced_link_leads_to_the_new_directory,
             env: &[("DFS_USE_DTX", None)],
         },
         case("helper_mount_mode", helper_mount_mode),

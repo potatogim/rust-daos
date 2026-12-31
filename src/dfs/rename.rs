@@ -766,14 +766,15 @@ mod tests {
     fn directory_move_reaches_cached_handles_of_other_mounts() {
         let m = mounts();
         let (a, b) = (&m.nodtx, &m.dtx);
+        let looked_up = || m.mem.calls("dfs_lookup") + m.mem.calls("dfs_lookup_rel");
         a.write("/a/sub/f", b"bytes").unwrap();
         // A, the unknown mount and the read-only mount cache /a/sub.
         a.metadata("/a/sub/f").unwrap();
         m.unknown.metadata("/a/sub/f").unwrap();
         m.ro.metadata("/a/sub/f").unwrap();
-        let lookups = m.mem.calls("dfs_lookup");
+        let lookups = looked_up();
         a.metadata("/a/sub/f").unwrap();
-        assert_eq!(m.mem.calls("dfs_lookup"), lookups, "served from the cache");
+        assert_eq!(looked_up(), lookups, "served from the cache");
 
         b.rename_dir("/a", "/b").unwrap();
         // The old path is gone for every mount, at once; a cached handle
@@ -790,21 +791,21 @@ mod tests {
 
         // A failed move that reached libdfs empties the caches as well.
         a.metadata("/b/sub/f").unwrap();
-        let lookups = m.mem.calls("dfs_lookup");
+        let lookups = looked_up();
         m.mem.fail_next("dfs_move", libc::EIO);
         assert_eq!(errno(b.rename_dir("/b", "/c"), "dfs_move"), libc::EIO);
-        let after_move = m.mem.calls("dfs_lookup");
+        let after_move = looked_up();
         a.metadata("/b/sub/f").unwrap();
-        assert!(m.mem.calls("dfs_lookup") > after_move);
-        assert!(after_move > lookups, "the walks look the root up");
+        assert!(looked_up() > after_move);
+        assert!(after_move > lookups, "the walks look every directory up");
         // A refused move never reached libdfs and leaves the caches alone.
-        let lookups = m.mem.calls("dfs_lookup");
+        let lookups = looked_up();
         a.metadata("/b/sub/f").unwrap();
-        assert_eq!(m.mem.calls("dfs_lookup"), lookups);
+        assert_eq!(looked_up(), lookups);
         unsupported(a.rename_dir("/b", "/c"));
-        let after_refusal = m.mem.calls("dfs_lookup");
+        let after_refusal = looked_up();
         a.metadata("/b/sub/f").unwrap();
-        assert_eq!(m.mem.calls("dfs_lookup"), after_refusal);
+        assert_eq!(looked_up(), after_refusal);
 
         // A mount without a cache is not affected by any of this.
         let options = ConnectOptions::new("mock", "mock")

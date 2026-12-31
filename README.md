@@ -639,9 +639,10 @@ left out, and the limitation stays documented.
 | Version | Content |
 |---|---|
 | 0.2.x | Fixes that leave the API as it is |
-| 0.3 | An explicit restart of DAOS in a fork child, if it proves reliable; listings, metadata calls, opens and connects that run in the background and can be waited for with a time limit; one call that replaces a file through a staging name; shortening of erasure-code files on DAOS 2.6 only on request; a limit on blocking calls that run at once and a shutdown at the end of the process, both optional |
-| 0.4 | Names that are not UTF-8; symbolic links, extended attributes, mode, owner and times; directory handles; several ranges in one read or write |
-| 0.5 | Conditions for object and key-value operations of a queue, and transactions for these and array operations; attributes of pools and containers, container ACLs, extent maps, unified namespace paths |
+| 0.3 | Files replaced in one step on every mount, by `rename` or by an exchange of two names, after which both names can be used at once by any call; reads that notice when their file was removed meanwhile; shortening of erasure-code files on DAOS 2.6 only on request; the cause in `Error::Unsupported` |
+| 0.4 | An explicit restart of DAOS in a fork child, if it proves reliable; listings, metadata calls, opens and connects that run in the background and can be waited for with a time limit; a limit on blocking calls that run at once and a shutdown at the end of the process, both optional |
+| 0.5 | Names that are not UTF-8; symbolic links, extended attributes, mode, owner and times; directory handles; several ranges in one read or write |
+| 0.6 | Conditions for object and key-value operations of a queue, and transactions for these and array operations; attributes of pools and containers, container ACLs, extent maps, unified namespace paths |
 | 1.0 | A stable API, `eq` included |
 
 These need a change in DAOS first: cancelling an operation, named snapshots,

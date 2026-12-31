@@ -96,7 +96,7 @@ fn unseen() -> Error {
 
 /// Open the entry `name` of `parent` without following a link: the handle
 /// and the mode.
-fn open_entry(
+pub(super) fn open_entry(
     mount: &Mount,
     op: &Op<'_>,
     parent: *mut dfs_obj_t,

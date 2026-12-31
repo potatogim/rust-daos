@@ -9,6 +9,23 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 
+A fix only; the API is the one of 0.2.0.
+
+### Fixed
+
+- A call through a symbolic link could go to the directory that the link led to
+  before. With `/current` leading to `/v1`, a mount that had used a path below
+  `/current` kept the handle of `/v1` in its cache. After another client had
+  replaced the link by one to `/v2`, `remove_file("/current/x")` removed
+  `/v1/x` and returned `Ok`. `remove_dir`, `remove_all`, `remove_dir_all`,
+  `write`, `create`, `writer`, `open`, `create_dir`, `create_dir_all`,
+  `read_dir`, `metadata`, `file_type` and `exists` were affected as well, on
+  every release of DAOS and in all versions of this crate; `rename`,
+  `rename_dir`, `layout`, `read_dir_plus` and `set_dir_defaults` were not. A
+  path through a link is now resolved on every call. Paths without links are
+  cached as before. With an older version set `dir_cache_capacity` to 0 where
+  links are replaced.
+
 ## [0.2.2] - 2026-12-31
 
 Fixes only; the API is the one of 0.2.0.
