@@ -146,9 +146,10 @@ impl Dfs {
     /// The two are names of one object when [`file_type`](Dfs::file_type) is a
     /// file for both and [`layout`](Dfs::layout) has the same `object_id`.
     /// `layout` follows a symbolic link, so it does not tell a link from a second
-    /// name. To recover, take the steps below. Until all of them are done, other
-    /// clients must leave the three names and the directories and links of their
-    /// paths alone:
+    /// name. To recover, take the steps below. First finish all writes to the file,
+    /// also those through handles that are open. Until the last step is done, other
+    /// clients must leave the file, the three names, and the directories and links
+    /// of their paths alone:
     ///
     /// 1. Copy the content to a new file under a third name, close it, and
     ///    compare the copy with what you expect.
@@ -294,10 +295,10 @@ impl Dfs {
     ///   see "Two names for one file".
     ///   - Only one name has the object: compare the content with what you have
     ///     written. The object is empty when another client has removed a second
-    ///     name of it meanwhile. If the content is right, the move is complete
-    ///     when this is the final name. When it is the staging name, repeat the
-    ///     move once nothing has the final name: what is there now, if anything,
-    ///     is from another client.
+    ///     name of it meanwhile, and there is nothing to move then. With the right
+    ///     content under the final name the move is complete. With the right
+    ///     content under the staging name, repeat the move once nothing has the
+    ///     final name: what is there now, if anything, is from another client.
     ///   - Both have it: see "Two names for one file".
     ///   - Neither has it, or a look fails: remove nothing until you know why.
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
