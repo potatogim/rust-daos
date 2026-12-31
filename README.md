@@ -309,11 +309,14 @@ fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
   file and moving a directory are refused there.
 - While a call creates, writes, removes or moves something, no other client may
   move, remove or replace the entry or the directories and links of its paths,
-  use the name again, or change anything below a directory that is removed or
-  moved. A call sends several requests, and DTX does not hold them together: it
-  can return `Ok` for a new file that no path leads to, or remove or replace what
-  has just got the name. [`Dfs`][dfs] has the rule, and [`Dfs::rename`][rename]
-  tells what a move can do then.
+  put anything else under its name (for a move under both names, also when the new
+  one is free), or change anything below a directory that is removed or moved. A
+  call sends several requests, and DTX does not hold them together: it can return
+  `Ok` for a new file that no path leads to, or remove or replace what has just got
+  the name. [`Dfs`][dfs] has the rule, and [`Dfs::rename`][rename] tells what a move
+  can do then.
+- Before a file is removed or replaced, the last write through every open handle of
+  it must have ended. A later one returns `Ok`, and no path leads to the data.
 - Replacing a file empties the old one, also for readers that have it open: they
   get no more data, and `Dfs::read` can return an empty file.
   [`Dfs::rename`][rename] has an example that publishes a file in one step, and
@@ -468,10 +471,11 @@ DFS:
   with a `..` component (see [paths][path]).
 - On DAOS 2.6 and 2.8, an entry that `rename` or `rename_dir` has put in place
   of an existing one can for some time be removed and moved only through a
-  mount with DTX. On a mount without it these calls return `Error::Unsupported`,
-  and a file keeps its content (but see the next item for a full pool). A
-  recursive removal ends there: the entries it came to before are gone, also
-  those of a directory put in place that way. On a default dfuse mount the
+  mount with DTX. On a mount without it these calls return `Error::Unsupported`.
+  A file mostly keeps its content then, but the error does not promise it: see the
+  next item, and [`Dfs::remove_file`][remove_file]. A recursive removal ends there:
+  the entries it came to before are gone, also those of a directory put in place
+  that way. On a default dfuse mount the
   removal of such a file returns `ENOENT` and leaves the name, but its content
   is gone. [`Dfs::rename`][rename] says how long this was seen to last.
   The defaults of such a directory cannot be set meanwhile, on any mount:
@@ -495,11 +499,13 @@ DFS:
   on a DAOS release after 2.8.1, although the mount has DTX. Ask for
   `Consistency::Balanced` there.
 - `remove_dir_all` and `remove_all` list a tree and remove its entries one by
-  one on a mount without DTX and on DAOS 2.6. In a test on DAOS 2.8.1 this took
-  about a fifth longer than the recursion of libdfs on the same mount.
+  one on a mount without DTX and on DAOS 2.6. This takes longer than the
+  recursion of libdfs.
 - Calls that only read can miss that another process has moved, removed or
-  replaced a directory of their path: for a while they find the old files under
-  the old name. Calls that change something resolve their path every time. Set
+  replaced a directory of their path: they find the old files under the old name
+  until the handle of the old directory leaves the cache, which can take as long as
+  the mount lives. Calls that are given a path to change resolve it every time, so
+  they can work on another file than the one that was read. Set
   [`dir_cache_capacity`][dircache] to 0 when other processes do this to
   directories that this one reads. It is set when the mount is made: a connect
   that shares a live mount gets the cache of that one.
@@ -692,6 +698,7 @@ Origin sign-off.
 [close_all]: https://docs.rs/daos/0.2/daos/fn.close_all.html
 [rename]: https://docs.rs/daos/0.2/daos/struct.Dfs.html#method.rename
 [rename_dir]: https://docs.rs/daos/0.2/daos/struct.Dfs.html#method.rename_dir
+[remove_file]: https://docs.rs/daos/0.2/daos/struct.Dfs.html#method.remove_file
 [layout]: https://docs.rs/daos/0.2/daos/struct.Dfs.html#method.layout
 [truncate]: https://docs.rs/daos/0.2/daos/struct.OpenOptions.html#method.truncate
 [read_at]: https://docs.rs/daos/0.2/daos/struct.File.html#method.read_at
