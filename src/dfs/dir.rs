@@ -274,6 +274,12 @@ impl ReadDir {
         drain::finish(&mut self.at)
     }
 
+    /// Whether the next name has to be asked for, and is not one of those that
+    /// the last request has brought.
+    pub(crate) fn asks_next(&self) -> bool {
+        self.pending.is_empty()
+    }
+
     /// Fetch batches until at least one name arrives or the end is reached.
     fn fetch(&mut self) -> Result<()> {
         self.at.mount.stamp.check()?;

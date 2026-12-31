@@ -1730,7 +1730,8 @@ fn copy_into(e: &Env, src: &std::path::Path, dir: &str) {
     );
 }
 
-/// Another process replaces a link while this one uses a path through it.
+/// A link on the paths of a live mount leads elsewhere from one call to the next.
+/// The mount is not told of it.
 fn a_replaced_link_leads_to_the_new_directory() {
     use std::os::unix::fs::symlink;
     needs_copy();
@@ -1791,48 +1792,75 @@ fn a_replaced_link_leads_to_the_new_directory() {
 /// while this one has handles of the old directories in its cache.
 fn a_moved_directory_is_left_alone() {
     let (e, dfs, base) = setup();
-    let at = |rest: &str| format!("{base}/{rest}");
-    for v in ["v1", "v2"] {
-        for name in ["removed", "written", "sub/removed", "tree/a/b"] {
-            dfs.write(&at(&format!("{v}/p/{name}")), v.as_bytes())
-                .unwrap();
-        }
-    }
-    let list = |dfs: &Dfs, dir: &str| {
-        let list = dfs.read_dir(&at(dir)).unwrap();
+    let names = |dfs: &Dfs, dir: &str| {
+        let list = dfs.read_dir(dir).unwrap();
         let mut names: Vec<String> = list
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
         names
     };
-    for name in ["removed", "sub/removed", "tree/a/b"] {
-        assert_eq!(dfs.read(&at(&format!("v1/p/{name}"))).unwrap(), b"v1");
-    }
-    for (from, to) in [("v1", "old"), ("v2", "v1")] {
-        assert!(run_helper(
-            "move_dir",
-            &[
-                ("RUST_DAOS_HELPER_PATH", &at(from)),
-                ("RUST_DAOS_HELPER_TO", &at(to)),
-            ],
-        ));
-    }
-    dfs.remove_file(&at("v1/p/removed")).unwrap();
-    dfs.remove_all(&at("v1/p/sub/removed")).unwrap();
-    dfs.remove_dir_all(&at("v1/p/tree")).unwrap();
-    dfs.write(&at("v1/p/written"), b"new").unwrap();
-    dfs.create_dir(&at("v1/p/made")).unwrap();
-
+    // Each call has a tree of its own: the first one that finds the new
+    // directory drops the handles of the old one.
+    type Call = fn(&Dfs, &str) -> daos::Result<()>;
+    let calls: [(&str, Call, &[&str]); 5] = [
+        (
+            "remove_file",
+            |d, p| d.remove_file(&format!("{p}/f")),
+            &["d"],
+        ),
+        ("remove_all", |d, p| d.remove_all(&format!("{p}/f")), &["d"]),
+        (
+            "remove_dir_all",
+            |d, p| d.remove_dir_all(&format!("{p}/d")),
+            &["f"],
+        ),
+        (
+            "write",
+            |d, p| d.write(&format!("{p}/f"), b"new"),
+            &["d", "f"],
+        ),
+        (
+            "create_dir",
+            |d, p| d.create_dir(&format!("{p}/made")),
+            &["d", "f", "made"],
+        ),
+    ];
     // A mount of its own, without anything in its cache.
     let other = connect_mode(&e, Consistency::Balanced);
-    assert_eq!(list(&other, "old/p"), ["removed", "sub", "tree", "written"]);
-    assert_eq!(list(&other, "old/p/sub"), ["removed"]);
-    assert_eq!(other.read(&at("old/p/tree/a/b")).unwrap(), b"v1");
-    assert_eq!(other.read(&at("old/p/written")).unwrap(), b"v1");
-    assert_eq!(list(&other, "v1/p"), ["made", "sub", "written"]);
-    assert_eq!(list(&other, "v1/p/sub"), Vec::<String>::new());
-    assert_eq!(other.read(&at("v1/p/written")).unwrap(), b"new");
+    for (name, call, left) in calls {
+        let at = |rest: &str| format!("{base}/{name}/{rest}");
+        for v in ["v1", "v2"] {
+            for file in ["f", "d/a/b"] {
+                let path = at(&format!("{v}/p/{file}"));
+                dfs.write(&path, v.as_bytes()).unwrap();
+            }
+        }
+        for file in ["f", "d/a/b"] {
+            assert_eq!(dfs.read(&at(&format!("v1/p/{file}"))).unwrap(), b"v1");
+        }
+        for (from, to) in [("v1", "old"), ("v2", "v1")] {
+            assert!(run_helper(
+                "move_dir",
+                &[
+                    ("RUST_DAOS_HELPER_PATH", &at(from)),
+                    ("RUST_DAOS_HELPER_TO", &at(to)),
+                ],
+            ));
+        }
+        call(&dfs, &at("v1/p")).unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        assert_eq!(names(&other, &at("old/p")), ["d", "f"], "{name}");
+        for file in ["f", "d/a/b"] {
+            let path = at(&format!("old/p/{file}"));
+            assert_eq!(other.read(&path).unwrap(), b"v1", "{name}");
+        }
+        assert_eq!(names(&other, &at("v1/p")), left, "{name}");
+        if left.contains(&"f") {
+            let expected: &[u8] = if name == "write" { b"new" } else { b"v2" };
+            assert_eq!(other.read(&at("v1/p/f")).unwrap(), expected, "{name}");
+        }
+    }
     other.close(T).unwrap();
     finish(dfs, &base);
 }

@@ -10,6 +10,7 @@
 //! released when the [`Walk`] is finished or dropped, under the operation
 //! pass of the caller.
 
+use std::collections::hash_map::{Entry, HashMap};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 
@@ -110,6 +111,30 @@ fn link_value(op: &Op<'_>, link: ObjPtr, path: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Whether the walks have found the same thing each time they came to a name.
+fn agree(walks: &[Walk<'_>]) -> bool {
+    let mut found: HashMap<(ObjectId, &CStr), &Seen> = HashMap::new();
+    for seen in walks.iter().flat_map(|walk| &walk.seen) {
+        match found.entry((seen.dir, &seen.name)) {
+            Entry::Vacant(new) => {
+                new.insert(seen);
+            }
+            Entry::Occupied(mut other) => {
+                let before = *other.get();
+                // A link at the end of a path may not have been followed.
+                let known = before.value.is_some() && seen.value.is_some();
+                if before.found != seen.found || known && before.value != seen.value {
+                    return false;
+                }
+                if before.value.is_none() {
+                    other.insert(seen);
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Resolve `paths` one after the other as [`Walk::resolve`], and then all of
 /// them once more. Returns the second walks when they have found the same
 /// as the first ones, and `None` when not: another client has changed what the
@@ -119,6 +144,10 @@ fn link_value(op: &Op<'_>, link: ObjPtr, path: &str) -> Result<Vec<u8>> {
 /// beginning of the second, unless it was changed and changed back. So all
 /// paths led there at one time. One round would not tell: a path that is
 /// resolved after another one can belong to a later state of the container.
+///
+/// When something is changed back in time, both rounds can find the same,
+/// although no moment had all of it. Where the paths have names in common this
+/// can still show: a name led to two things, see [`agree`].
 pub(crate) fn resolve_twice<'a>(
     mount: &Mount,
     op: &'a Op<'a>,
@@ -138,7 +167,7 @@ pub(crate) fn resolve_twice<'a>(
         walk.finish()?;
     }
     let second = round()?;
-    if first.iter().eq(second.iter().map(|walk| &walk.seen)) {
+    if first.iter().eq(second.iter().map(|walk| &walk.seen)) && agree(&second) {
         return Ok(Some(second));
     }
     for walk in second {
