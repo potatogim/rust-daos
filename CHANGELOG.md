@@ -24,10 +24,10 @@ Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
   every call. No setting of an older version avoids this.
 - A path that goes on after a symbolic link to a file could corrupt the memory of
   the process and crash it. An example: `/link` leads to `/file`, and a call gets
-  `/link/x/y`. `dfs_lookup` of DAOS 2.6.0 to 2.8.1 then uses the handle of the file
-  as one of a directory. The same calls as above were affected, in all versions
-  since 0.1.0. The result is now the same as for `/file/x/y`. Until you update, use
-  only paths without symbolic links, the last component included, and let no other
+  `/link/x/y`. `dfs_lookup` of DAOS 2.6.0 to 2.8.1 then uses the file handle as a
+  directory handle. The same calls as above were affected, in all versions since
+  0.1.0. The result is now the same as for `/file/x/y`. Until you update, use only
+  paths without symbolic links, the last component included, and let no other
   client put one there.
 - Links in the directories of a path now work in every call when they have an
   absolute value in a subdirectory, which was `EINVAL`, or end with `..`, which was
@@ -161,6 +161,9 @@ See `Dfs` for the rules for other clients, and `rename` for the steps to recover
   cache a path through a link can take two walks on every call, the second one to
   follow the links. Paths without links are cached for calls that only read, as
   before.
+- The documentation of `rename` and `rename_dir` now says that an entry that is
+  replaced loses its extended attributes, which is so since 0.2.0, and how to keep
+  the ones you need.
 
 ## [0.2.2] - 2026-12-31
 

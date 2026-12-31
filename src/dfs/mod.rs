@@ -4009,8 +4009,8 @@ mod link_tests {
                 };
                 assert_eq!(answers("link"), answers("file"), "{below}");
             }
-            // The crate notices it, and does not ask for `y`.
-            let looks = mem.rel_lookups().len();
+            // The walk stops at `file` and does not look for `y`.
+            let (looks, calls) = (mem.rel_lookups().len(), mem.calls("dfs_lookup_rel"));
             match dfs.layout("/d/link/y").unwrap_err() {
                 Error::Dfs { op, errno, .. } => {
                     assert_eq!((op, errno), ("layout", libc::ENOTDIR))
@@ -4020,6 +4020,7 @@ mod link_tests {
             let looks = mem.rel_lookups().split_off(looks);
             let names: Vec<_> = looks.iter().map(|l| l.0.as_slice()).collect();
             assert_eq!(names, [&b"d"[..], b"link", b"file"]);
+            assert_eq!(mem.calls("dfs_lookup_rel") - calls, 3);
             assert_eq!(dfs.read_dir("/d").unwrap().count(), 2);
             assert_eq!(dfs.read("/d/file").unwrap(), b"content");
         }
@@ -5320,12 +5321,12 @@ mod link_tests {
             }
             assert_eq!(ours.read("/l/b/f").unwrap(), b"f", "{passed}");
         }
-        // The length or the value of the link cannot be read, and then the link
-        // not released. The first error counts.
+        // The read of the length or of the value fails, and then the release of
+        // the link. The first error counts.
         for passed in 0..2 {
             mem.fail_nth("dfs_get_symlink_value", passed, libc::EACCES, 1);
             mem.fail_next("dfs_release", libc::EIO);
-            let releases = mem.calls("dfs_release");
+            let before = mem.log().len();
             match ours.remove_file("/l/b/f").unwrap_err() {
                 Error::Dfs { op, errno, .. } => {
                     let expected = ("dfs_get_symlink_value", libc::EACCES);
@@ -5333,8 +5334,18 @@ mod link_tests {
                 }
                 e => panic!("{passed}: {e}"),
             }
-            // The link and the root.
-            assert_eq!(mem.calls("dfs_release") - releases, 2, "{passed}");
+            let calls = mem.log().split_off(before);
+            let ended = |op| {
+                let ended = calls.iter().filter(move |c| c.op == op);
+                ended.filter_map(|c| Some((c.cookie, c.returned?)))
+            };
+            let (link, _) = ended("dfs_get_symlink_value").next().unwrap();
+            // The link and then the root.
+            let released: Vec<_> = ended("dfs_release").collect();
+            assert_eq!(released.len(), 2, "{passed}");
+            assert_eq!(released[0], (link, libc::EIO), "{passed}");
+            assert_ne!(released[1].0, link, "{passed}");
+            assert_eq!(released[1].1, 0, "{passed}");
         }
         // This finds neither of the two errors again.
         ours.remove_file("/l/b/f").unwrap();

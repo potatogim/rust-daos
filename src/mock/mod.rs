@@ -4519,7 +4519,7 @@ unsafe impl Raw for MemDfs {
             }
             0
         };
-        Some(run())
+        Some(self.logged("dfs_get_symlink_value", obj as u64, run))
     }
 
     unsafe fn dfs_move(
