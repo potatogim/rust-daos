@@ -137,9 +137,25 @@ pub(super) fn release(op: &Op<'_>, obj: ObjPtr, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// The first result, or the failure to release a handle after it. An error is
+/// not hidden by a later one.
+fn then_released<T>(first: Result<T>, released: Result<()>) -> Result<T> {
+    first.and_then(|value| released.map(|()| value))
+}
+
+/// The answer of [`is_seen`].
+pub(super) enum Look {
+    /// A conditional request sees the entry.
+    Seen,
+    /// It does not, or the entry has just been changed:
+    /// [`what_took_the_place`] tells the two apart.
+    NotSeen,
+    /// The name leads to something else by now, or to nothing.
+    Changed,
+}
+
 /// Whether a conditional request sees the entry of the file `obj`, before
 /// anything is changed. The handle was opened for writing.
-/// [`what_took_the_place`] tells the reasons for `false` apart.
 ///
 /// `dfs_osetattr` with the owning group that the file has. It is a conditional
 /// request and sets nothing else but the time of the last change, which
@@ -151,42 +167,59 @@ pub(super) fn release(op: &Op<'_>, obj: ObjPtr, path: &str) -> Result<()> {
 ///
 /// libdfs compares the object and then writes by the name, on the condition
 /// that the name exists. What another client puts there between the two steps
-/// gets the group of the old file, and this answers `true`. Every flag of the
+/// gets the group of the old file, and this answers `Seen`. Every flag of the
 /// call has this gap.
 ///
 /// Both functions also ask for the size. For a file that has lost a part of
 /// its data this fails with `EINVAL` through a handle that was opened for
 /// reading only, but not through this one.
-pub(super) fn is_seen(op: &Op<'_>, obj: ObjPtr, path: &str) -> Result<bool> {
+pub(super) fn is_seen(op: &Op<'_>, obj: ObjPtr, path: &str) -> Result<Look> {
     let mut st = sys::zeroed_stat();
-    let mut call = "dfs_ostat";
     // SAFETY: a live handle under the gate; pointer to a local.
-    let mut rc = unsafe { op.backend().dfs_ostat(op.dfs(), obj.0, &mut st) };
-    if rc == 0 {
-        call = "dfs_osetattr";
-        // SAFETY: as above; the function reads and fills the local.
-        rc = unsafe {
-            opt::dfs_osetattr(
-                op.backend(),
-                op.dfs(),
-                obj.0,
-                &mut st,
-                sys::DFS_SET_ATTR_GID,
-            )
-        }?;
+    match unsafe { op.backend().dfs_ostat(op.dfs(), obj.0, &mut st) } {
+        0 => {}
+        // Not a conditional request, which would leave this open.
+        libc::ENOENT => return Ok(Look::Changed),
+        rc => return Err(Error::dfs("dfs_ostat", rc, path)),
     }
+    // SAFETY: as above; the function reads and fills the local.
+    let rc = unsafe {
+        opt::dfs_osetattr(
+            op.backend(),
+            op.dfs(),
+            obj.0,
+            &mut st,
+            sys::DFS_SET_ATTR_GID,
+        )
+    }?;
     match rc {
-        0 => Ok(true),
-        libc::ENOENT => Ok(false),
-        rc => Err(Error::dfs(call, rc, path)),
+        0 => Ok(Look::Seen),
+        libc::ENOENT => Ok(Look::NotSeen),
+        rc => Err(Error::dfs("dfs_osetattr", rc, path)),
     }
+}
+
+/// What has the name `name` of `parent` now: the handle and the mode. `ENOENT`
+/// with `what` as the failed operation when nothing has it.
+fn open_again(
+    mount: &Mount,
+    op: &Op<'_>,
+    parent: *mut dfs_obj_t,
+    name: &CStr,
+    what: &'static str,
+    path: &str,
+) -> Result<(ObjPtr, u32)> {
+    open_entry(mount, op, parent, name, path).map_err(|e| match e.raw_os_error() {
+        Some(libc::ENOENT) => Error::dfs(what, libc::ENOENT, path),
+        _ => e,
+    })
 }
 
 /// After a conditional request for the entry `name` of `parent`, whose object
 /// was `id`, has failed with `ENOENT`: the handle and the mode of what another
 /// client has put there. [`Error::Unsupported`] when the name still leads to
-/// the same object, so the request did not see it; `ENOENT` with `what` as the
-/// failed operation when nothing has the name.
+/// the same object, so the request did not see it; `ENOENT` as from
+/// [`open_again`].
 pub(super) fn what_took_the_place(
     mount: &Mount,
     op: &Op<'_>,
@@ -196,19 +229,12 @@ pub(super) fn what_took_the_place(
     what: &'static str,
     path: &str,
 ) -> Result<(ObjPtr, u32)> {
-    let (obj, mode) = match open_entry(mount, op, parent, name, path) {
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-            return Err(Error::dfs(what, libc::ENOENT, path))
-        }
-        r => r?,
+    let (obj, mode) = open_again(mount, op, parent, name, what, path)?;
+    let refused = match object_id(op, obj, path) {
+        Ok(found) if found != id => return Ok((obj, mode)),
+        same => same.and(Err(unseen())),
     };
-    match object_id(op, obj, path) {
-        Ok(found) if found != id => Ok((obj, mode)),
-        same => {
-            release(op, obj, path)?;
-            same.and(Err(unseen()))
-        }
-    }
+    then_released(refused, release(op, obj, path))
 }
 
 /// Whether libdfs removes a name of this mount with a conditional request.
@@ -259,46 +285,78 @@ fn remove_opened(
     }
     for _ in 0..MAX_ATTEMPTS {
         if is_dir(mode) != is_dir(entry.1) {
-            release(op, obj, path)?;
             let errno = if is_dir(mode) {
                 libc::EISDIR
             } else {
                 libc::ENOTDIR
             };
-            return Err(Error::dfs("dfs_remove", errno, path));
+            let refused = Err(Error::dfs("dfs_remove", errno, path));
+            return then_released(refused, release(op, obj, path));
         }
-        let id = object_id(op, obj, path);
-        // Only a file has content to lose; the rest can be tried.
-        let seen = if id.is_ok() && mode & sys::S_IFMT == sys::S_IFREG {
+        let look = object_id(op, obj, path).and_then(|id| {
+            // Only a file has content to lose; the rest can be tried.
+            if mode & sys::S_IFMT != sys::S_IFREG {
+                return Ok((id, None));
+            }
             match is_seen(op, obj, path) {
                 // A full pool. The servers ask for free space for this
                 // request, and not for a removal, which makes room.
-                Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => Ok(true),
-                r => r,
+                Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => Ok((id, None)),
+                look => Ok((id, Some(look?))),
             }
-        } else {
-            Ok(true)
-        };
-        let released = release(op, obj, path);
-        let (id, seen) = (id?, seen?);
-        released?;
-        if seen {
+        });
+        let (id, look) = then_released(look, release(op, obj, path))?;
+        let what = "dfs_remove";
+        if matches!(look, None | Some(Look::Seen)) {
             match remove_entry(op, parent, name, false, path) {
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
                 r => return r,
             }
         }
-        (obj, mode) = what_took_the_place(mount, op, parent, name, id, "dfs_remove", path)?;
+        (obj, mode) = match look {
+            None | Some(Look::NotSeen) => {
+                what_took_the_place(mount, op, parent, name, id, what, path)?
+            }
+            // Changed after the look, or before it: whatever is there now is
+            // looked at like the first one.
+            Some(Look::Seen | Look::Changed) => open_again(mount, op, parent, name, what, path)?,
+        };
     }
     // Each entry that was found has been removed by another client.
-    release(op, obj, path)?;
-    Err(Error::dfs("dfs_remove", libc::ENOENT, path))
+    let gone = Err(Error::dfs("dfs_remove", libc::ENOENT, path));
+    then_released(gone, release(op, obj, path))
+}
+
+/// `Ok` when the name `name` of `parent` leads to the directory with the object
+/// `id`; `ENOENT` when it is gone or leads to another directory, `ENOTDIR` when
+/// to something else.
+fn leads_to(
+    mount: &Mount,
+    op: &Op<'_>,
+    id: ObjectId,
+    parent: *mut dfs_obj_t,
+    name: &CStr,
+    path: &str,
+) -> Result<()> {
+    let refused = |errno| Err(Error::dfs("dfs_remove", errno, path));
+    let (obj, mode) = open_again(mount, op, parent, name, "dfs_remove", path)?;
+    let found = if mode & sys::S_IFMT != sys::S_IFDIR {
+        refused(libc::ENOTDIR)
+    } else {
+        match object_id(op, obj, path) {
+            Ok(found) if found != id => refused(libc::ENOENT),
+            r => r.map(|_| ()),
+        }
+    };
+    then_released(found, release(op, obj, path))
 }
 
 /// Remove the directory `dir`, emptied by now, whose name in `parent` was
 /// `name`. `dfs_remove` goes by the name and takes a file as well, so this
-/// looks first where the name leads: `ENOENT` when it is gone or leads to
-/// another directory, `ENOTDIR` when to something else.
+/// looks first where the name leads, see [`leads_to`].
+///
+/// `ENOTEMPTY` when entries came meanwhile. The name still leads to `dir` then,
+/// so the caller can go on with it.
 fn remove_emptied(
     mount: &Mount,
     op: &Op<'_>,
@@ -307,25 +365,17 @@ fn remove_emptied(
     name: &CStr,
     path: &str,
 ) -> Result<()> {
-    let refused = |errno| Err(Error::dfs("dfs_remove", errno, path));
-    let (obj, mode) = match open_entry(mount, op, parent, name, path) {
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return refused(libc::ENOENT),
-        r => r?,
-    };
-    let found = object_id(op, obj, path);
-    release(op, obj, path)?;
-    if mode & sys::S_IFMT != sys::S_IFDIR {
-        return refused(libc::ENOTDIR);
-    }
     let id = object_id(op, dir.obj, path)?;
-    if found? != id {
-        return refused(libc::ENOENT);
-    }
+    leads_to(mount, op, id, parent, name, path)?;
     match remove_entry(op, parent, name, false, path) {
+        // Or this is the answer for another directory that has just got the
+        // name, and `dir` is somewhere else with the entries it has there.
+        Err(e) if e.raw_os_error() == Some(libc::ENOTEMPTY) => {
+            leads_to(mount, op, id, parent, name, path).and(Err(e))
+        }
         Err(e) if conditional(mount) && e.raw_os_error() == Some(libc::ENOENT) => {
             let (obj, _) = what_took_the_place(mount, op, parent, name, id, "dfs_remove", path)?;
-            release(op, obj, path)?;
-            Err(e)
+            then_released(Err(e), release(op, obj, path))
         }
         r => r,
     }
@@ -548,11 +598,9 @@ impl Dfs {
         // Another client may have just put something else there.
         let now_dir = mode & sys::S_IFMT == sys::S_IFDIR;
         if now_dir != is_dir {
-            // As everywhere, a failed release does not hide an error that was
-            // found before it.
-            let _ = release(&op, obj, p);
             let errno = if now_dir { libc::EISDIR } else { libc::ENOTDIR };
-            return Err(Error::dfs("dfs_remove", errno, p));
+            let refused = Err(Error::dfs("dfs_remove", errno, p));
+            return then_released(refused, release(&op, obj, p));
         }
         if !one_by_one {
             return remove_opened(mount, &op, (obj, mode), parent, &name, p);
@@ -1028,8 +1076,16 @@ mod tests {
             dtx.remove_dir("/f").unwrap();
             // The entry is still the one that the call has found.
             plain.write("/f", b"old").unwrap();
-            unsupported(replaced_during(&mem, request, remove, || {}));
+            let same = replaced_during(&mem, request, remove, || {});
+            if request == "dfs_osetattr" {
+                unsupported(same);
+            } else {
+                // The look has seen it, so the call begins again.
+                same.unwrap();
+                assert!(!plain.exists("/f").unwrap());
+            }
         }
+        plain.write("/f", b"old").unwrap();
         let e = replaced_during(&mem, "dfs_osetattr", moved, || {
             dtx.remove_file("/f").unwrap()
         });
@@ -1067,6 +1123,78 @@ mod tests {
             });
             assert_eq!(plain.read("/f").unwrap(), b"new");
             assert_eq!(mem.open_objects(), open);
+        }
+    }
+
+    /// An entry that has changed before the conditional request is looked at
+    /// again. That it is the same one by then says nothing about the request.
+    #[test]
+    fn an_entry_that_changes_during_the_look_is_looked_at_again() {
+        let (mem, plain, _dtx, _ro) = mounts_caching(Line::V28, 0);
+        plain.write("/f", b"data").unwrap();
+        let moved = || plain.rename("/f", "/g");
+        replaced_during(&mem, "dfs_ostat", moved, || {}).unwrap();
+        let removed = || plain.remove_file("/g");
+        replaced_during(&mem, "dfs_ostat", removed, || {}).unwrap();
+        assert_eq!(mem.stored(), (1, 0));
+    }
+
+    /// A handle that cannot be released does not hide what went wrong before.
+    #[test]
+    fn a_failed_release_does_not_hide_the_refusal() {
+        let (mem, plain, dtx, _ro) = mounts_caching(Line::V28, 0);
+        let remove = || plain.remove_file("/f");
+        plain.write("/f", b"old").unwrap();
+        // The first one belongs to the look.
+        unsupported(replaced_during(&mem, "dfs_osetattr", remove, || {
+            mem.fail_nth("dfs_release", 1, libc::EIO, 1)
+        }));
+        let e = replaced_during(&mem, "dfs_remove", remove, || {
+            dtx.remove_file("/f").unwrap();
+            dtx.create_dir("/f").unwrap();
+            mem.fail_next("dfs_release", libc::EIO);
+        });
+        assert_eq!(errno(e, "dfs_remove"), libc::EISDIR);
+    }
+
+    /// The emptied directory is moved away and gets new entries, and another
+    /// one with entries has its name.
+    #[test]
+    fn a_directory_that_was_moved_away_is_not_emptied_again() {
+        // Where the entries are removed one by one: with DTX before DAOS 2.8,
+        // and without it.
+        for (line, with_dtx) in [(Line::V26, true), (Line::V26, false), (Line::V28, false)] {
+            let (mem, plain, dtx, _ro) = mounts_caching(line, 0);
+            // Only a mount with DTX moves directories.
+            let other = &dtx;
+            let ours = if with_dtx { &dtx } else { &plain };
+            for emptied in ["/t", "/t/d"] {
+                ours.create_dir_all(emptied).unwrap();
+                let paused = mem.pause_next("dfs_remove");
+                let removed = std::thread::scope(|s| {
+                    let removal = s.spawn(|| ours.remove_dir_all("/t"));
+                    assert!(paused.wait_entered(Duration::from_secs(10)));
+                    other.rename_dir(emptied, "/keep").unwrap();
+                    other.write("/keep/f", b"data").unwrap();
+                    other.write(&format!("{emptied}/new"), b"new").unwrap();
+                    drop(paused);
+                    removal.join().unwrap()
+                });
+                assert_eq!(other.read("/keep/f").unwrap(), b"data", "{emptied}");
+                if emptied == "/t" {
+                    assert_eq!(errno(removed, "dfs_remove"), libc::ENOENT);
+                    assert_eq!(other.read("/t/new").unwrap(), b"new");
+                } else {
+                    // What is below the path of the call belongs to the tree.
+                    removed.unwrap();
+                    assert!(!other.exists("/t").unwrap());
+                }
+                for rest in ["/t", "/keep"] {
+                    if other.exists(rest).unwrap() {
+                        other.remove_all(rest).unwrap();
+                    }
+                }
+            }
         }
     }
 

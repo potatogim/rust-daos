@@ -10,7 +10,7 @@
 //! released when the [`Walk`] is finished or dropped, under the operation
 //! pass of the caller.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 
 use super::{Mount, ObjPtr, Op};
@@ -50,16 +50,19 @@ pub(crate) struct Walk<'a> {
     last: Last,
     name: CString,
     seen: Vec<Seen>,
-    /// The object ids and the values of the links that were followed.
-    links: Vec<(ObjectId, Vec<u8>)>,
 }
 
 /// What a walk has found under a name, links included.
+#[derive(PartialEq)]
 struct Seen {
     dir: ObjectId,
     name: CString,
     /// The object and the type; `None` when there was no entry.
     found: Option<(ObjectId, u32)>,
+    /// The value of a link that was followed. libdfs asks for the object id
+    /// and for the value in two requests, and the second can already be
+    /// answered from a link that has taken the place of the first.
+    value: Option<Vec<u8>>,
 }
 
 /// The object id of an open handle (`dfs_obj2id`).
@@ -107,6 +110,43 @@ fn link_value(op: &Op<'_>, link: ObjPtr, path: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// Resolve `paths` one after the other as [`Walk::resolve`], and then all of
+/// them once more. Returns the second walks when they have found the same
+/// as the first ones, and `None` when not: another client has changed what the
+/// paths go through.
+///
+/// What was found twice was there from the end of the first round to the
+/// beginning of the second, unless it was changed and changed back. So all
+/// paths led there at one time. One round would not tell: a path that is
+/// resolved after another one can belong to a later state of the container.
+pub(crate) fn resolve_twice<'a>(
+    mount: &Mount,
+    op: &'a Op<'a>,
+    paths: &[&str],
+    follow_last: bool,
+    what: &'static str,
+) -> Result<Option<Vec<Walk<'a>>>> {
+    let round = || {
+        let walks = paths
+            .iter()
+            .map(|path| Walk::resolve(mount, op, path, follow_last, what));
+        walks.collect::<Result<Vec<_>>>()
+    };
+    let mut first = Vec::new();
+    for mut walk in round()? {
+        first.push(std::mem::take(&mut walk.seen));
+        walk.finish()?;
+    }
+    let second = round()?;
+    if first.iter().eq(second.iter().map(|walk| &walk.seen)) {
+        return Ok(Some(second));
+    }
+    for walk in second {
+        walk.finish()?;
+    }
+    Ok(None)
+}
+
 impl<'a> Walk<'a> {
     /// Resolve the normalised absolute `path`. A symbolic link in the middle
     /// is always followed; one in the last component only with
@@ -128,7 +168,6 @@ impl<'a> Walk<'a> {
             last: Last::Parent,
             name: CString::default(),
             seen: Vec::new(),
-            links: Vec::new(),
         };
         let mut root: *mut dfs_obj_t = std::ptr::null_mut();
         // SAFETY: valid dfs_t under the gate; NUL-terminated path;
@@ -197,6 +236,7 @@ impl<'a> Walk<'a> {
                     dir,
                     name: cname.clone(),
                     found: None,
+                    value: None,
                 });
                 walk.last = Last::Absent;
                 walk.name = cname;
@@ -218,6 +258,7 @@ impl<'a> Walk<'a> {
                 dir,
                 name: cname.clone(),
                 found: Some((id, kind)),
+                value: None,
             });
             if kind == sys::S_IFLNK && (!is_last || follow_last) {
                 links += 1;
@@ -239,7 +280,7 @@ impl<'a> Walk<'a> {
                 for part in components(&value).rev() {
                     pending.push_front(part);
                 }
-                walk.links.push((id, value));
+                walk.seen.last_mut().expect("pushed above").value = Some(value);
                 // The path as it stands now: the directories walked so far
                 // and what is still to resolve.
                 let above: usize = walk.stack.iter().map(|d| d.len).sum();
@@ -270,29 +311,6 @@ impl<'a> Walk<'a> {
     /// The directory that holds the last component.
     pub(crate) fn parent(&self) -> &Dir {
         self.stack.last().expect("the root is never popped")
-    }
-
-    /// Whether both walks found the same thing wherever they looked for the
-    /// same name in the same directory, and each of them every time. If not,
-    /// another client has replaced a link, a directory or another entry
-    /// meanwhile, and the two paths belong to different states of the
-    /// container. This includes a link that the paths reach in different ways.
-    ///
-    /// The values of the links are compared as well: libdfs asks for the
-    /// object id and for the value in two requests, and the second can already
-    /// be answered from the link that has taken the place of the first.
-    pub(crate) fn agrees_with(&self, other: &Walk<'_>) -> bool {
-        let mut first = HashMap::new();
-        let mut values = HashMap::new();
-        self.seen
-            .iter()
-            .chain(&other.seen)
-            .all(|s| *first.entry((s.dir, &s.name)).or_insert(s.found) == s.found)
-            && self
-                .links
-                .iter()
-                .chain(&other.links)
-                .all(|(id, value)| *values.entry(id).or_insert(value) == value)
     }
 
     /// The object ids of the directories from the root to the parent of the

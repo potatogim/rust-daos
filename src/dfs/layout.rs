@@ -5,7 +5,8 @@
 //! (`dfs_obj_get_info`), and the attributes of the mounted container
 //! (`dfs_query`).
 
-use super::walk::{object_id, Last, Walk};
+use super::remove::MAX_ATTEMPTS;
+use super::walk::{object_id, resolve_twice, Last, Walk};
 use super::{Consistency, Dfs, File, ObjPtr, Op};
 use crate::error::{Error, Result};
 use crate::obj::{ObjectClass, ObjectId};
@@ -416,7 +417,11 @@ impl Dfs {
         // through. The path is resolved here and not by `dfs_lookup`,
         // which fails with `ENOTSUP` for a link that ends in `..` and does
         // not close the directory object it had opened.
-        let mut walk = Walk::resolve(mount, &op, &p, true, "set_dir_defaults")?;
+        let what = "set_dir_defaults";
+        let walks = (0..MAX_ATTEMPTS)
+            .find_map(|_| resolve_twice(mount, &op, &[&p], true, what).transpose())
+            .unwrap_or_else(|| Err(Error::dfs(what, libc::EAGAIN, p.as_str())))?;
+        let mut walk = walks.into_iter().next().expect("a walk for the path");
         let root_id = walk.root_id();
         let dir = mount.adopt_dir(walk.take_dir("set_dir_defaults", &p)?);
         walk.finish()?;

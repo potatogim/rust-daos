@@ -44,6 +44,7 @@ use crate::conn::{state, Access, ContConn, Key, Link, Native, Parent, Registry, 
 use crate::error::{Error, Result};
 use crate::fork::Stamp;
 use crate::gate::{Begun, Check, Deadline, Final, Gate, Gated, Pass, TryBegin};
+use crate::obj::ObjectId;
 use crate::path;
 use crate::sys::api::Raw;
 use crate::sys::{self, dfs_obj_t, dfs_t};
@@ -589,7 +590,7 @@ pub(crate) struct Mount {
     gate: Gate,
     handles: Mutex<HashMap<u64, Arc<Slot>>>,
     next_slot: AtomicU64,
-    dir_cache: Mutex<HashMap<String, Arc<DirHandle>>>,
+    dir_cache: Mutex<DirCache>,
     dir_cache_capacity: usize,
     /// The value of the registry's `dir_epoch` this cache was last emptied
     /// for. Read and written under the cache lock.
@@ -824,8 +825,9 @@ impl Mount {
         );
     }
 
-    fn take_dir_cache(&self) -> HashMap<String, Arc<DirHandle>> {
-        std::mem::take(&mut *self.dir_cache.lock().unwrap_or_else(|e| e.into_inner()))
+    fn take_dir_cache(&self) -> Dirs {
+        let mut cache = self.dir_cache.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut cache.dirs)
     }
 
     /// Release every tracked object, unmount, and, when `dfs_umount`
@@ -1080,11 +1082,23 @@ impl Mount {
     /// link on the path or a lookup fails for another reason than a missing
     /// entry: [`Mount::lookup_dir`] has the answer then.
     ///
+    /// `way` gets each part of the path that was looked up, by its length, with
+    /// the object id of the directory there; `None` for the part that is not
+    /// known to be a directory.
+    ///
     /// A failed release is reported only when nothing failed before it.
-    fn lookup_dir_without_links(&self, op: &Op<'_>, dir: &str) -> Result<Option<Arc<DirHandle>>> {
+    fn lookup_dir_without_links(
+        &self,
+        op: &Op<'_>,
+        dir: &str,
+        way: &mut Vec<(usize, Option<ObjectId>)>,
+    ) -> Result<Option<Arc<DirHandle>>> {
         let mut found: Option<Arc<DirHandle>> = None;
         let mut names = dir.split('/').filter(|n| !n.is_empty()).peekable();
+        let mut end = 0;
         while let Some(name) = names.next() {
+            end += 1 + name.len();
+            way.push((end, None));
             let name = cstring(name)?;
             let entry = remove::open_entry(self, op, parent_ptr(found.as_ref()), &name, dir)
                 .map(|(obj, mode)| (self.adopt_dir(obj), mode));
@@ -1096,11 +1110,18 @@ impl Mount {
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
                     return Err(Error::dfs("dfs_lookup", libc::ENOENT, dir))
                 }
-                Err(_) => return released.map(|()| None),
+                Err(e) => return released.map(|()| None).map_err(|_| e),
             };
             released?;
             match mode & sys::S_IFMT {
-                sys::S_IFDIR => found = Some(handle),
+                sys::S_IFDIR => {
+                    let Ok(id) = walk::object_id(op, handle.obj, dir) else {
+                        // Without it the cache cannot compare what it has.
+                        return Ok(None);
+                    };
+                    way.last_mut().expect("pushed above").1 = Some(id);
+                    found = Some(handle);
+                }
                 sys::S_IFLNK => {
                     self.release_slot(handle.slot)?;
                     return Ok(None);
@@ -1152,11 +1173,11 @@ impl Mount {
                 let mut cache = self.dir_cache.lock().unwrap_or_else(|e| e.into_inner());
                 let outdated = if self.seen_epoch.load(Ordering::SeqCst) < epoch {
                     self.seen_epoch.store(epoch, Ordering::SeqCst);
-                    std::mem::take(&mut *cache)
+                    std::mem::take(&mut cache.dirs)
                 } else {
                     HashMap::new()
                 };
-                (outdated, cache.get(dir).cloned())
+                (outdated, cache.dirs.get(dir).map(|(h, _)| h.clone()))
             };
             drop(outdated);
             if let Some(h) = hit {
@@ -1175,39 +1196,52 @@ impl Mount {
     fn new_dir_handle(&self, op: &Op<'_>, dir: &str) -> Result<Arc<DirHandle>> {
         let registry = self.backend.registry();
         let epoch = registry.dir_epoch.load(Ordering::SeqCst);
-        let found = match dir {
-            _ if self.dir_cache_capacity == 0 => return self.lookup_dir(op, dir),
-            "/" => self.lookup_dir(op, dir).map(Some),
-            _ => self.lookup_dir_without_links(op, dir),
-        };
-        if !matches!(found, Ok(Some(_))) {
-            // The path no longer leads to what the cache may have for it.
-            self.evict(dir);
-        }
-        let Some(h) = found? else {
+        if self.dir_cache_capacity == 0 {
             return self.lookup_dir(op, dir);
+        }
+        let lookup = {
+            let mut cache = self.dir_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.begin(dir)
+        };
+        let mut way = Vec::new();
+        let found = match dir {
+            "/" => self.lookup_dir(op, dir).map(Some),
+            _ => self.lookup_dir_without_links(op, dir, &mut way),
         };
         // Every handle that leaves the cache is dropped after the cache
         // lock is released: its drop may release its object.
-        let (evicted, replaced) = {
+        let evicted = {
             let mut cache = self.dir_cache.lock().unwrap_or_else(|e| e.into_inner());
-            // Read again together with the insert.
-            if registry.dir_epoch.load(Ordering::SeqCst) != epoch {
-                (HashMap::new(), None)
-            } else {
-                let full = cache.len() >= self.dir_cache_capacity && !cache.contains_key(dir);
-                let evicted = if full {
-                    std::mem::take(&mut *cache)
-                } else {
-                    HashMap::new()
-                };
-                let replaced = cache.insert(dir.to_string(), h.clone());
-                (evicted, replaced)
+            let mut evicted = Vec::new();
+            let mut keep = cache.end(lookup);
+            for (end, id) in &way {
+                let part = &dir[..*end];
+                let same = |cached: &(_, Option<ObjectId>)| id.is_some() && cached.1 == *id;
+                if id.is_none() || !cache.dirs.get(part).map_or(true, same) {
+                    // The path leads elsewhere by now, or did when the other
+                    // one was looked up. Which is the later answer is not
+                    // known, so neither stays.
+                    evicted.append(&mut cache.evict(part));
+                    keep = false;
+                }
             }
+            // Read again together with the insert.
+            keep &= registry.dir_epoch.load(Ordering::SeqCst) == epoch;
+            if let (Ok(Some(h)), true) = (&found, keep) {
+                if cache.dirs.len() >= self.dir_cache_capacity && !cache.dirs.contains_key(dir) {
+                    evicted.extend(cache.dirs.drain().map(|(_, (h, _))| h));
+                }
+                let id = way.last().and_then(|(_, id)| *id);
+                let replaced = cache.dirs.insert(dir.to_string(), (h.clone(), id));
+                evicted.extend(replaced.map(|(h, _)| h));
+            }
+            evicted
         };
-        drop(replaced);
         drop(evicted);
-        Ok(h)
+        match found? {
+            Some(h) => Ok(h),
+            None => self.lookup_dir(op, dir),
+        }
     }
 
     /// One `dfs_ostat` on a cached directory handle: true when the entry it
@@ -1238,14 +1272,9 @@ impl Mount {
 
     /// Drop cache entries at or below `dir`.
     pub(crate) fn evict(&self, dir: &str) {
-        let removed: Vec<Arc<DirHandle>> = {
+        let removed = {
             let mut cache = self.dir_cache.lock().unwrap_or_else(|e| e.into_inner());
-            let keys: Vec<String> = cache
-                .keys()
-                .filter(|k| path::is_at_or_below(k, dir))
-                .cloned()
-                .collect();
-            keys.into_iter().filter_map(|k| cache.remove(&k)).collect()
+            cache.evict(dir)
         };
         drop(removed);
     }
@@ -1265,24 +1294,32 @@ impl Mount {
         f: impl Fn(*mut dfs_obj_t, &CStr) -> Result<T>,
     ) -> Result<T> {
         let (parent, name) = parent_and_name(path)?;
-        if parent == "/" {
-            return f(std::ptr::null_mut(), &name);
-        }
-        let (h, cached) = self.dir_handle(op, parent)?;
-        match f(h.obj.0, &name) {
-            Err(e)
-                if cached
-                    && matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ESTALE)) =>
-            {
-                if self.handle_valid(op, &h) {
-                    return Err(e);
-                }
-                drop(h);
-                self.evict(parent);
-                f(self.new_dir_handle(op, parent)?.obj.0, &name)
+        let ask = || {
+            if parent == "/" {
+                return f(std::ptr::null_mut(), &name);
             }
-            r => r,
+            let (h, cached) = self.dir_handle(op, parent)?;
+            match f(h.obj.0, &name) {
+                Err(e)
+                    if cached
+                        && matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ESTALE)) =>
+                {
+                    if self.handle_valid(op, &h) {
+                        return Err(e);
+                    }
+                    drop(h);
+                    self.evict(parent);
+                    f(self.new_dir_handle(op, parent)?.obj.0, &name)
+                }
+                r => r,
+            }
+        };
+        let answer = ask();
+        if matches!(&answer, Err(e) if e.raw_os_error() == Some(libc::ENOENT)) {
+            // Nothing is there now, so no directory either.
+            self.evict(path);
         }
+        answer
     }
 
     /// The parent directory (`None`: the root) of the normalised non-root
@@ -1304,6 +1341,51 @@ impl Mount {
             _ => Some(self.new_dir_handle(op, parent)?),
         };
         Ok((dir, name))
+    }
+}
+
+/// Directory handles by their paths, with the object ids.
+type Dirs = HashMap<String, (Arc<DirHandle>, Option<ObjectId>)>;
+
+/// The directory cache of a mount.
+#[derive(Default)]
+struct DirCache {
+    dirs: Dirs,
+    /// The lookups that are under way, each with its path, and whether the
+    /// cache may keep what it finds.
+    lookups: HashMap<u64, (String, bool)>,
+    next_lookup: u64,
+}
+
+impl DirCache {
+    /// Note that `dir` is being looked up.
+    fn begin(&mut self, dir: &str) -> u64 {
+        let id = self.next_lookup;
+        self.next_lookup += 1;
+        self.lookups.insert(id, (dir.to_string(), true));
+        id
+    }
+
+    /// End a lookup; `false` when an eviction has overtaken it. What it has
+    /// found can be from the time before that.
+    fn end(&mut self, id: u64) -> bool {
+        self.lookups.remove(&id).is_some_and(|(_, keep)| keep)
+    }
+
+    /// Take out the entries at or below `dir`, for the caller to drop after the
+    /// lock is released.
+    fn evict(&mut self, dir: &str) -> Vec<Arc<DirHandle>> {
+        for (path, keep) in self.lookups.values_mut() {
+            *keep &= !path::is_at_or_below(path, dir);
+        }
+        let keys: Vec<String> = self
+            .dirs
+            .keys()
+            .filter(|k| path::is_at_or_below(k, dir))
+            .cloned()
+            .collect();
+        let removed = keys.into_iter().filter_map(|k| self.dirs.remove(&k));
+        removed.map(|(h, _)| h).collect()
     }
 }
 
@@ -1712,7 +1794,7 @@ fn new_mount(
             gate: Gate::new(),
             handles: Mutex::new(HashMap::new()),
             next_slot: AtomicU64::new(1),
-            dir_cache: Mutex::new(HashMap::new()),
+            dir_cache: Mutex::default(),
             dir_cache_capacity,
             seen_epoch: AtomicU64::new(cont.backend.registry().dir_epoch.load(Ordering::SeqCst)),
             state: AtomicU64::new(state::pack(state::MOUNTED, 0)),
@@ -2255,6 +2337,14 @@ impl Dfs {
                 }
                 space::for_entry(&self.mount, op, parent, name, "dfs_mkdir", p)?;
                 Err(e)
+            }
+            // The servers look for free space before the name. Another client
+            // may have just made the directory with the last of it.
+            Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
+                match remove::entry_kind(&self.mount, op, parent, name, p) {
+                    Ok(FileType::Dir) => Ok(()),
+                    _ => Err(e),
+                }
             }
             r => r,
         }
@@ -4372,6 +4462,218 @@ mod link_tests {
         }
     }
 
+    /// A lookup that began before a directory was moved away ends after a call
+    /// that has found the name missing.
+    #[test]
+    fn a_slow_lookup_does_not_bring_back_what_has_left_the_cache() {
+        let (mem, ours, _) = clients(&ConnectOptions::new("p", "c"));
+        let other = elsewhere(&mem);
+        other.write("/p/q/f", b"old").unwrap();
+        std::thread::scope(|s| {
+            // Has the handle of `q` and gives back the one of `p`.
+            let slow = mem.pause_next("dfs_release");
+            let first = s.spawn(|| ours.metadata("/p/q/f").map(|_| ()));
+            assert!(slow.wait_entered(LIMIT));
+            move_unnoticed(&other, "/p/q", "/p/old");
+            assert!(!ours.exists("/p/q/f").unwrap());
+            other.write("/p/q/f", b"new").unwrap();
+            drop(slow);
+            first.join().unwrap().unwrap();
+        });
+        assert_eq!(ours.read("/p/q/f").unwrap(), b"new");
+    }
+
+    /// What a call finds changed on its way leaves the cache, together with
+    /// everything below it.
+    #[test]
+    fn what_is_found_changed_on_the_way_leaves_the_cache() {
+        type Change = fn(&MemDfs, &Dfs);
+        let changes: [(&str, Change, &str, Option<&[u8]>); 5] = [
+            (
+                "link",
+                |mem, dfs| mem.symlink(dfs, "/a/b", "../n"),
+                "/a/b/x/f",
+                Some(b"new"),
+            ),
+            ("nothing", |_, _| {}, "/a/b/x/f", None),
+            (
+                "file",
+                |_, dfs| dfs.write("/a/b", b"file").unwrap(),
+                "/a/b/x/f",
+                None,
+            ),
+            (
+                "directory",
+                |_, dfs| dfs.write("/a/b/c/f", b"new").unwrap(),
+                "/a/b/x/f",
+                Some(b"new"),
+            ),
+            // The last component, asked for in the cached parent.
+            ("nothing at the end", |_, _| {}, "/a/b", None),
+        ];
+        for (name, change, asked, expected) in changes {
+            let (mem, ours, _) = clients(&ConnectOptions::new("p", "c"));
+            let other = elsewhere(&mem);
+            other.write("/a/b/c/f", b"old").unwrap();
+            other.write("/n/c/f", b"new").unwrap();
+            for cached in ["/a/b", "/a/b/c", "/a/b/c/f"] {
+                assert!(ours.exists(cached).unwrap(), "{name}");
+            }
+            move_unnoticed(&other, "/a/b", "/moved");
+            change(&mem, &other);
+            assert!(!ours.exists(asked).unwrap(), "{name}");
+            match (ours.read("/a/b/c/f"), expected) {
+                (Ok(found), Some(expected)) => assert_eq!(found, expected, "{name}"),
+                (Err(e), None) => assert_eq!(e.raw_os_error(), Some(libc::ENOENT), "{name}"),
+                (found, _) => panic!("{name}: {found:?}"),
+            }
+        }
+    }
+
+    /// The directory of the source gets the name of the one of the destination
+    /// between the walks. The two paths were never there together.
+    #[test]
+    fn a_move_notices_that_its_directory_was_moved() {
+        for to in ["/new/g", "/new/f"] {
+            for consistency in [Consistency::Relaxed, Consistency::Balanced] {
+                let options = ConnectOptions::new("p", "c").consistency(consistency);
+                let (mem, ours, _) = clients(&options);
+                let other = elsewhere(&mem);
+                other.write("/old/f", b"f").unwrap();
+                other.write("/old/g", b"g").unwrap();
+                let [one, two] = [mem.pause_next("dfs_lookup"), mem.pause_also("dfs_lookup")];
+                let error = std::thread::scope(|s| {
+                    let call = s.spawn(|| ours.rename("/old/f", to));
+                    assert!(one.wait_entered(LIMIT));
+                    drop(one);
+                    assert!(two.wait_entered(LIMIT));
+                    other.rename_dir("/old", "/new").unwrap();
+                    drop(two);
+                    call.join().unwrap().unwrap_err()
+                });
+                assert_eq!(error.raw_os_error(), Some(libc::ENOENT), "{to}: {error}");
+                assert_eq!(other.read("/new/f").unwrap(), b"f", "{to}");
+                assert_eq!(other.read("/new/g").unwrap(), b"g", "{to}");
+            }
+        }
+    }
+
+    /// Each path goes through a link of its own, and both links are replaced
+    /// between the walks.
+    #[test]
+    fn a_move_does_not_mix_the_states_of_two_links() {
+        let options = ConnectOptions::new("p", "c").consistency(Consistency::Balanced);
+        let (mem, ours, other) = clients(&options);
+        two_versions(&other);
+        let point_to = |version: &str| {
+            for link in ["/from", "/to"] {
+                if other.exists(link).unwrap() {
+                    other.remove_file(link).unwrap();
+                }
+                mem.symlink(&other, link, version);
+            }
+        };
+        point_to("v1");
+        let before = state(&other, "/v1");
+        let [one, two] = [mem.pause_next("dfs_lookup"), mem.pause_also("dfs_lookup")];
+        std::thread::scope(|s| {
+            let call = s.spawn(|| ours.rename("/from/x", "/to/y"));
+            assert!(one.wait_entered(LIMIT));
+            drop(one);
+            assert!(two.wait_entered(LIMIT));
+            point_to("v2");
+            drop(two);
+            call.join().unwrap().unwrap();
+        });
+        assert_eq!(state(&other, "/v1"), before);
+        assert!(!other.exists("/v2/x").unwrap());
+        assert_eq!(other.read("/v2/y").unwrap(), b"/v2/x");
+    }
+
+    /// One walk comes to a link twice and finds two values: the directory it
+    /// ends at never had the path.
+    #[test]
+    fn directory_defaults_do_not_mix_the_states_of_a_link() {
+        let options = ConnectOptions::new("p", "c").consistency(Consistency::Balanced);
+        let (mem, ours, other) = clients(&options);
+        other.create_dir_all("/v2/d").unwrap();
+        mem.symlink(&other, "/l", "/");
+        let defaults = DirDefaults {
+            chunk_size: Some(1 << 20),
+            ..DirDefaults::default()
+        };
+        let set = |path: &str| ours.set_dir_defaults(path, &defaults);
+        let point_to = |value: &str| {
+            other.remove_file("/l").unwrap();
+            mem.symlink(&other, "/l", value);
+        };
+        let pause = || mem.pause_next("dfs_lookup_rel");
+        let error = std::thread::scope(|s| {
+            let one = pause();
+            let call = s.spawn(|| set("/l/l/d"));
+            assert!(one.wait_entered(LIMIT));
+            let two = pause();
+            drop(one);
+            assert!(two.wait_entered(LIMIT));
+            point_to("/v2");
+            drop(two);
+            call.join().unwrap().unwrap_err()
+        });
+        assert_eq!(error.raw_os_error(), Some(libc::ENOENT), "{error}");
+        // The path is resolved twice in each attempt, and the link changes in
+        // between.
+        let open = mem.open_objects();
+        let mut walk = mem.pause_next("dfs_lookup");
+        let error = std::thread::scope(|s| {
+            let call = s.spawn(|| set("/l/d"));
+            for lookup in 0..8 {
+                assert!(walk.wait_entered(LIMIT));
+                if lookup % 2 == 1 {
+                    point_to("/v2");
+                }
+                if lookup < 7 {
+                    walk = mem.pause_next("dfs_lookup");
+                }
+            }
+            drop(walk);
+            call.join().unwrap().unwrap_err()
+        });
+        assert_eq!(error.raw_os_error(), Some(libc::EAGAIN), "{error}");
+        assert_eq!(mem.open_objects(), open);
+        assert_eq!(mem.calls("dfs_obj_set_chunk_size"), 0);
+        set("/l/d").unwrap();
+        assert_eq!(mem.calls("dfs_obj_set_chunk_size"), 1);
+    }
+
+    /// The servers can answer that there is no space for a directory that
+    /// another client has just made.
+    #[test]
+    fn a_directory_made_with_the_last_space_is_found() {
+        let (mem, ours, other) = clients(&ConnectOptions::new("p", "c"));
+        let full = mem.pause_failing("dfs_mkdir", libc::ENOSPC);
+        std::thread::scope(|s| {
+            let call = s.spawn(|| ours.create_dir_all("/a/b"));
+            assert!(full.wait_entered(LIMIT));
+            other.create_dir_all("/a/b").unwrap();
+            drop(full);
+            call.join().unwrap().unwrap();
+        });
+        // Nothing is there, or a file.
+        for file in [false, true] {
+            let full = mem.pause_failing("dfs_mkdir", libc::ENOSPC);
+            let error = std::thread::scope(|s| {
+                let call = s.spawn(|| ours.create_dir_all("/a/f"));
+                assert!(full.wait_entered(LIMIT));
+                if file {
+                    other.write("/a/f", b"file").unwrap();
+                }
+                drop(full);
+                call.join().unwrap().unwrap_err()
+            });
+            assert_eq!(error.raw_os_error(), Some(libc::ENOSPC), "{file}");
+        }
+    }
+
     /// The link changes in every attempt.
     #[test]
     fn a_move_gives_up_when_the_link_never_stays() {
@@ -4387,14 +4689,15 @@ mod link_tests {
         let mut walk = mem.pause_next("dfs_lookup");
         let error = std::thread::scope(|s| {
             let moved = s.spawn(|| ours.rename("/current/x", "/current/y"));
-            // Two walks in each attempt; the link changes before the second.
-            for attempt in 0..ATTEMPTS {
+            // Both paths are resolved twice in each attempt. The link changes
+            // in between.
+            for lookup in 0..4 * ATTEMPTS {
                 assert!(walk.wait_entered(LIMIT));
-                walk = mem.pause_next("dfs_lookup");
-                assert!(walk.wait_entered(LIMIT));
-                other.remove_file("/current").unwrap();
-                mem.symlink(&other, "/current", ["v2", "v1"][attempt % 2]);
-                if attempt + 1 < ATTEMPTS {
+                if lookup % 4 == 2 {
+                    other.remove_file("/current").unwrap();
+                    mem.symlink(&other, "/current", ["v2", "v1"][lookup / 4 % 2]);
+                }
+                if lookup + 1 < 4 * ATTEMPTS {
                     walk = mem.pause_next("dfs_lookup");
                 }
             }
@@ -4510,12 +4813,13 @@ mod link_tests {
     fn a_failed_release_on_the_way_is_reported() {
         let (mem, ours, _other) = clients(&ConnectOptions::new("p", "c"));
         ours.write("/a/b/f", b"f").unwrap();
-        for (path, op, errno) in [
-            ("/a/b/f", "dfs_release", libc::EIO),
-            ("/a/none/f", "dfs_lookup", libc::ENOENT),
-            ("/a/b/f/g", "dfs_release", libc::EIO),
+        for (path, passed, op, errno) in [
+            ("/a/b/f", 0, "dfs_release", libc::EIO),
+            ("/a/none/f", 0, "dfs_lookup", libc::ENOENT),
+            // After `f` was found, which is no directory.
+            ("/a/b/f/g", 1, "dfs_release", libc::EIO),
         ] {
-            mem.fail_next("dfs_release", libc::EIO);
+            mem.fail_nth("dfs_release", passed, libc::EIO, 1);
             match ours.remove_file(path).unwrap_err() {
                 Error::Dfs {
                     op: o, errno: e, ..
@@ -4523,6 +4827,10 @@ mod link_tests {
                 e => panic!("{path}: {e}"),
             }
         }
+        mem.fail_nth("dfs_lookup_rel", 1, libc::EACCES, 1);
+        mem.fail_next("dfs_release", libc::EIO);
+        let error = ours.remove_file("/a/b/f").unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EACCES), "{error}");
         assert_eq!(ours.read("/a/b/f").unwrap(), b"f");
     }
 

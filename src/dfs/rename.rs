@@ -13,8 +13,9 @@
 use std::sync::atomic::Ordering;
 
 use super::metadata::FileType;
-use super::walk::{object_id, Last, Walk};
-use super::{remove, Dfs, EffectiveConsistency, Op};
+use super::remove::{self, Look};
+use super::walk::{object_id, resolve_twice, Last, Walk};
+use super::{Dfs, EffectiveConsistency, Op};
 use crate::error::{Error, Result};
 use crate::path;
 use crate::sys::api::opt;
@@ -324,15 +325,14 @@ fn move_entry(dfs: &Dfs, from: &str, to: &str, moved: Moved) -> Result<()> {
     for _ in 0..remove::MAX_ATTEMPTS {
         // One pass from the first lookup to the release of the last handle.
         let op = mount.enter()?;
-        let a = Walk::resolve(mount, &op, &src, false, "rename")?;
-        let b = Walk::resolve(mount, &op, &dst, false, "rename")?;
-        let result = if a.agrees_with(&b) {
-            errno = libc::ENOENT;
-            check_and_move(dfs, &op, &a, &src, &b, &dst, moved)
-        } else {
+        let Some(mut walks) = resolve_twice(mount, &op, &[&src, &dst], false, "rename")? else {
             errno = libc::EAGAIN;
-            Ok(false)
+            continue;
         };
+        errno = libc::ENOENT;
+        let b = walks.pop().expect("a walk for each path");
+        let a = walks.pop().expect("a walk for each path");
+        let result = check_and_move(dfs, &op, &a, &src, &b, &dst, moved);
         // Both are released whatever happened; a failed release is reported
         // only when nothing failed before it.
         let released_b = b.finish();
@@ -433,13 +433,17 @@ fn check_and_move(
         if let Some(e) = op.backend().lacks("dfs_move") {
             return Err(e);
         }
-        if !remove::is_seen(op, src_obj, src)? {
-            let mount = &dfs.mount;
-            let (parent, name) = (a.parent().obj.0, a.name());
-            let (other, _) =
-                remove::what_took_the_place(mount, op, parent, name, src_id, "rename", src)?;
-            remove::release(op, other, src)?;
-            return Ok(false);
+        match remove::is_seen(op, src_obj, src)? {
+            Look::Seen => {}
+            Look::Changed => return Ok(false),
+            Look::NotSeen => {
+                let mount = &dfs.mount;
+                let (parent, name) = (a.parent().obj.0, a.name());
+                let (other, _) =
+                    remove::what_took_the_place(mount, op, parent, name, src_id, "rename", src)?;
+                remove::release(op, other, src)?;
+                return Ok(false);
+            }
         }
     }
     // libdfs does not check that a directory stays outside itself.
