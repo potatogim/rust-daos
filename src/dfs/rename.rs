@@ -148,10 +148,13 @@ impl Dfs {
     /// must leave the file, the three names, and the directories and links of their
     /// paths alone.
     ///
-    /// 1. Check that the two are names of one object: [`file_type`](Dfs::file_type)
-    ///    is a file for both, and [`layout`](Dfs::layout) has the same `object_id`.
-    ///    `layout` follows a symbolic link, so it does not tell a link from a
-    ///    second name.
+    /// 1. Check that these are two names of one object, and stop if not:
+    ///    - [`file_type`](Dfs::file_type) is a file for both. `layout` follows a
+    ///      symbolic link, so it does not tell a link from a second name.
+    ///    - [`layout`](Dfs::layout) has the same `object_id` for both.
+    ///    - When the last components are the same, `layout` has different
+    ///      `object_id`s for the two parent directories. Otherwise both paths lead
+    ///      to one name, and removing it empties the file under the second one.
     /// 2. Copy the content to a new file under a third name, close it, and
     ///    compare the copy with what you expect.
     /// 3. Give the new file the extended attributes of `from`, if they matter.
@@ -295,11 +298,11 @@ impl Dfs {
     ///   compare its object with the one you noted. For the cache of directories
     ///   see "Two names for one file".
     ///   - Only one name has the object: compare the content with what you have
-    ///     written. The file is empty when another client has removed a second
-    ///     name of it meanwhile. When the content is not the same, stop. When it
-    ///     is, the move is complete under the final name. Under the staging name,
-    ///     repeat it once nothing has the final name: what is there now, if
-    ///     anything, is from another client.
+    ///     written. Another client that removes a second name empties the file.
+    ///     Stop when the content differs. When it is right, the move is complete
+    ///     under the final name. Under the staging name, repeat the move once the
+    ///     final name is free: what is there now, if anything, is from another
+    ///     client.
     ///   - Both have it: see "Two names for one file".
     ///   - Neither has it, or a look fails: remove nothing until you know why.
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
@@ -855,6 +858,33 @@ mod tests {
         d.rename("/c", "/old").unwrap();
         assert_eq!(d.read("/old").unwrap(), b"keep");
         assert_eq!(m.mem.open_objects(), open);
+    }
+
+    /// The first step of the recovery: with the same last component only the
+    /// parent directories tell two names from two paths to one name.
+    #[test]
+    fn the_parents_tell_two_names_from_two_paths_to_one() {
+        let m = mounts();
+        let n = &m.nodtx;
+        n.write("/a/f", b"data").unwrap();
+        n.create_dir("/b").unwrap();
+        m.mem.symlink(n, "/pub", "/b");
+        m.mem.fail_move_after("insert");
+        assert_eq!(errno(n.rename("/a/f", "/pub/f"), "dfs_move"), libc::EIO);
+        let id = |path: &str| n.layout(path).unwrap().object_id;
+        for (target, two_names) in [("/b", true), ("/a", false)] {
+            n.remove_file("/pub").unwrap();
+            m.mem.symlink(n, "/pub", target);
+            for path in ["/a/f", "/pub/f"] {
+                assert_eq!(n.file_type(path).unwrap(), FileType::File);
+                assert_eq!(id(path), id("/b/f"));
+            }
+            assert_eq!(id("/a") != id("/pub"), two_names, "{target}");
+        }
+        // What the check prevents: this empties the file of the other name.
+        n.remove_file("/a/f").unwrap();
+        assert!(n.remove_file("/pub/f").unwrap_err().is_not_found());
+        assert_eq!(n.read("/b/f").unwrap(), b"");
     }
 
     #[test]

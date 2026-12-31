@@ -57,8 +57,8 @@ Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
   another client had moved out of the tree. The call went on in the directory at its
   new place. All versions since 0.1.0 have this without DTX, and 0.2.2 also with DTX
   on DAOS 2.6. The call reads up to 1024 names at a time. Before it uses them, it now
-  looks whether the directories are still in their places. It can miss a move that
-  comes while it works on these names, and the move of a directory above the tree.
+  checks that the directories are still in place. It can miss a later move, and the
+  move of a directory above the tree.
 - The same two calls in 0.2.2 did not end when they came to a directory that is
   below itself. A failed `rename` without DTX can leave one, when another client has
   put a directory in the place of the file. Where the crate removes the entries one
