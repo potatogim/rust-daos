@@ -527,7 +527,7 @@ tool like the case above. `links_to_the_parent_are_followed`,
 `links_that_lead_up_twice`, `a_link_to_a_file_is_no_directory` and
 `a_replaced_link_leads_to_the_new_directory` copy trees in the same way. The
 second one has links by which `dfs_lookup` comes to a wrong directory. In the third
-one a path goes on after a link to a file, where `dfs_lookup` damages the memory.
+one a path goes on after a link to a file, where `dfs_lookup` can corrupt the memory.
 The last one replaces a link of a live mount. The in-memory backend makes links
 through its `dfs_open`, which the unit tests call directly.
 

@@ -288,7 +288,8 @@ impl Dfs {
     /// on, the staging file can be the only one with content: read it back before
     /// you remove the old one if the pool may have lost a target, and keep it
     /// until the move has returned `Ok`. The extended attributes of the old file go
-    /// with it, so copy the ones you need to the new file before the removal.
+    /// with it. Copy the ones you need to the staging file and check them there
+    /// before the removal. Use paths without symbolic links for this.
     ///
     /// - When [`remove_file`](Dfs::remove_file) returns [`Error::Unsupported`],
     ///   a replace had put the old file there, and its name stays. In a full

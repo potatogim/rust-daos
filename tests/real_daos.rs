@@ -1845,7 +1845,7 @@ fn links_that_lead_up_twice() {
     finish(dfs, &base);
 }
 
-/// A path that goes on after a link to a file, where `dfs_lookup` damages the
+/// A path that goes on after a link to a file, where `dfs_lookup` can corrupt the
 /// memory. The answers are those for the file itself.
 fn a_link_to_a_file_is_no_directory() {
     needs_copy();
@@ -1860,8 +1860,8 @@ fn a_link_to_a_file_is_no_directory() {
     for below in ["y", "y/z", "y/z/more"] {
         let answers = |name: &str| {
             let path = at(&format!("{name}/{below}"));
+            assert!(!dfs.exists(&path).unwrap());
             [
-                dfs.exists(&path).map(|there| assert!(!there)),
                 dfs.metadata(&path).map(drop),
                 dfs.read(&path).map(drop),
                 dfs.read_dir(&path).map(drop),
@@ -1874,12 +1874,11 @@ fn a_link_to_a_file_is_no_directory() {
                 dfs.rename(&at("file"), &path),
                 dfs.rename(&path, &at("new")),
             ]
-            .map(|answer| answer.map_err(|e| e.raw_os_error()))
+            .map(|answer| answer.unwrap_err().raw_os_error())
         };
         let (link, file) = (answers("link"), answers("file"));
         println!("{below}: {link:?}");
         assert_eq!(link, file, "{below}");
-        assert!(link[1..].iter().all(|answer| answer.is_err()));
     }
     assert_eq!(sorted_names(&dfs, &at("")), ["file", "link"]);
     assert_eq!(dfs.read(&at("file")).unwrap(), b"content");

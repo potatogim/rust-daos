@@ -3980,7 +3980,7 @@ mod link_tests {
     }
 
     /// The answers for a path that goes on after a link to a file are those for
-    /// the file. `dfs_lookup` damages the memory there.
+    /// the file. `dfs_lookup` can corrupt the memory there.
     #[test]
     fn a_link_to_a_file_is_no_directory() {
         for cached in [0, 1024] {
@@ -3991,8 +3991,8 @@ mod link_tests {
             for below in ["y", "y/z", "y/z/more"] {
                 let answers = |name: &str| {
                     let path = format!("/d/{name}/{below}");
+                    assert!(!dfs.exists(&path).unwrap());
                     [
-                        dfs.exists(&path).map(|there| assert!(!there)),
                         dfs.metadata(&path).map(drop),
                         dfs.read(&path).map(drop),
                         dfs.read_dir(&path).map(drop),
@@ -4005,7 +4005,7 @@ mod link_tests {
                         dfs.rename("/d/file", &path),
                         dfs.rename(&path, "/d/new"),
                     ]
-                    .map(|answer| answer.map_err(|e| e.raw_os_error()))
+                    .map(|answer| answer.unwrap_err().raw_os_error())
                 };
                 assert_eq!(answers("link"), answers("file"), "{below}");
             }
@@ -5319,7 +5319,8 @@ mod link_tests {
             }
             e => panic!("{e}"),
         }
-        assert!(mem.calls("dfs_release") > releases);
+        // The link and the root.
+        assert_eq!(mem.calls("dfs_release") - releases, 2);
         // This finds neither of the two errors again.
         ours.remove_file("/l/b/f").unwrap();
     }

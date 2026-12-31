@@ -561,7 +561,7 @@ impl State {
                 continue;
             }
             // libdfs uses the handle of a file as one of a directory here, which
-            // damages the memory.
+            // can corrupt the memory.
             assert_eq!(kind, sys::S_IFDIR, "a lookup below a link to a file");
             let child = *node.children.get(token).ok_or(libc::ENOENT)?;
             let entry = self.nodes.get(&child).ok_or(libc::ENOENT)?;
