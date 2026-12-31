@@ -327,14 +327,6 @@ fn remove_emptied(
     }
 }
 
-/// A directory to remove with everything below it.
-struct Tree {
-    top: Arc<DirHandle>,
-    /// The directory that has it as `name`; `None` is the root.
-    parent: Option<Arc<DirHandle>>,
-    name: CString,
-}
-
 /// A directory being emptied by [`Dfs::remove_tree`].
 struct Level {
     dir: Arc<DirHandle>,
@@ -462,70 +454,89 @@ impl Dfs {
             } if expect == Expect::Any => Error::dfs("dfs_remove", libc::ENOENT, p.as_str()),
             e => e,
         };
-        let checked = conditional(mount);
-        // The look at the entry and its removal go by the same parent: the
-        // path can lead to another directory a moment later.
-        let removed = mount.with_parent_dir(&op, &p, false, |dir, name| {
-            let parent = parent_ptr(dir);
-            let is_dir = if simple && expect == Expect::Any {
-                false
-            } else {
-                entry_kind(mount, &op, parent, name, &p)? == FileType::Dir
-            };
-            let refused = |errno| Err(Error::dfs("dfs_remove", errno, p.as_str()));
-            match expect {
-                Expect::File if is_dir => return refused(libc::EISDIR),
-                Expect::Dir if !is_dir => return refused(libc::ENOTDIR),
-                _ => {}
-            }
-            let one_by_one = is_dir && force && !simple;
-            // Every function the call will use, before the first change.
-            let needed = [
-                (one_by_one || checked, "dfs_lookup_rel"),
-                (one_by_one || checked, "dfs_obj2id"),
-                (checked && (one_by_one || !is_dir), "dfs_osetattr"),
-            ];
-            for (used, name) in needed {
-                if let Some(e) = op.backend().lacks(name).filter(|_| used) {
-                    return Err(e);
-                }
-            }
+        if simple && expect == Expect::Any {
             mount.evict(&p);
-            if !one_by_one && !checked {
-                // Without force where the recursion of libdfs is not to
-                // be used: another client may have just put a directory
-                // in place of the file.
-                remove_entry(&op, parent, name, force && simple, &p)?;
-                return Ok(None);
+            let r = mount.with_parent(&op, &p, false, |parent, name| {
+                remove_entry(&op, parent, name, force, &p)
+            });
+            mount.evict(&p);
+            return r.map_err(missing);
+        }
+        // Only this look can start again with another parent, when a cached
+        // one is outdated.
+        let look = |dir: Option<&Arc<DirHandle>>, name: &CStr| {
+            let kind = entry_kind(mount, &op, parent_ptr(dir), name, &p)?;
+            Ok((dir.cloned(), name.to_owned(), kind))
+        };
+        let (dir, name, kind) = mount
+            .with_parent_dir(&op, &p, false, look)
+            .map_err(missing)?;
+        // The parent stays the same from here on: a moment later the path can
+        // lead to another directory, with another entry of this name.
+        let parent = parent_ptr(dir.as_ref());
+        let is_dir = kind == FileType::Dir;
+        match expect {
+            Expect::File if is_dir => return Err(Error::dfs("dfs_remove", libc::EISDIR, p)),
+            Expect::Dir if !is_dir => return Err(Error::dfs("dfs_remove", libc::ENOTDIR, p)),
+            _ => {}
+        }
+        let one_by_one = is_dir && force && !simple;
+        let checked = conditional(mount);
+        // Every function the call will use, before the first change.
+        let needed = [
+            (one_by_one || checked, "dfs_lookup_rel"),
+            (one_by_one || checked, "dfs_obj2id"),
+            (checked && (one_by_one || !is_dir), "dfs_osetattr"),
+        ];
+        for (used, name) in needed {
+            if let Some(e) = op.backend().lacks(name).filter(|_| used) {
+                return Err(e);
             }
-            let (obj, mode) = open_entry(mount, &op, parent, name, &p)?;
-            // Another client may have just put something else there.
-            let now_dir = mode & sys::S_IFMT == sys::S_IFDIR;
-            if now_dir != is_dir {
-                release(&op, obj, &p)?;
-                return refused(if now_dir { libc::EISDIR } else { libc::ENOTDIR });
-            }
-            if one_by_one {
-                return Ok(Some(Tree {
-                    top: mount.adopt_dir(obj),
-                    parent: dir.cloned(),
-                    name: name.to_owned(),
-                }));
-            }
-            remove_opened(mount, &op, (obj, mode), parent, name, &p)?;
-            Ok(None)
-        });
-        drop(op);
-        let r = match removed {
-            Ok(Some(tree)) => self.remove_tree(tree, &p),
-            Ok(None) => Ok(()),
-            Err(e) => Err(e),
+        }
+        mount.evict(&p);
+        let r = if one_by_one || checked {
+            self.remove_known(op, dir, name, is_dir, one_by_one, &p)
+        } else {
+            // Without force where the recursion of libdfs is not to be used:
+            // another client may have just put a directory in place of the
+            // file.
+            remove_entry(&op, parent, &name, force && simple, &p)
         };
         // Another thread of this mount may have cached a handle below `p`
         // between the first eviction and the removal. A removal that failed
         // may have removed directories below it.
         mount.evict(&p);
         r.map_err(missing)
+    }
+
+    /// Open the entry `name` of `dir` (`None`: the root), whose type was
+    /// `is_dir`, and remove it by its handle; with `one_by_one` a directory
+    /// with everything below it.
+    fn remove_known(
+        &self,
+        op: Op<'_>,
+        dir: Option<Arc<DirHandle>>,
+        name: CString,
+        is_dir: bool,
+        one_by_one: bool,
+        p: &str,
+    ) -> Result<()> {
+        let mount = &self.mount;
+        let parent = parent_ptr(dir.as_ref());
+        let (obj, mode) = open_entry(mount, &op, parent, &name, p)?;
+        // Another client may have just put something else there.
+        let now_dir = mode & sys::S_IFMT == sys::S_IFDIR;
+        if now_dir != is_dir {
+            release(&op, obj, p)?;
+            let errno = if now_dir { libc::EISDIR } else { libc::ENOTDIR };
+            return Err(Error::dfs("dfs_remove", errno, p));
+        }
+        if !one_by_one {
+            return remove_opened(mount, &op, (obj, mode), parent, &name, p);
+        }
+        let top = mount.adopt_dir(obj);
+        drop(op);
+        self.remove_tree(top, dir, name, p)
     }
 
     fn level(&self, dir: Arc<DirHandle>, name: CString, path: String) -> Level {
@@ -538,13 +549,20 @@ impl Dfs {
         }
     }
 
-    /// Remove the directory `p` with everything below it, one entry at a time
-    /// and the entries of a directory before it. Each step enters the mount on
-    /// its own. The path is not looked up again.
-    fn remove_tree(&self, tree: Tree, p: &str) -> Result<()> {
+    /// Remove the directory `top`, which is `name` in `dir` (`None`: the
+    /// root), with everything below it, one entry at a time and the entries
+    /// of a directory before it. Each step enters the mount on its own. The
+    /// path `p` is not looked up again.
+    fn remove_tree(
+        &self,
+        top: Arc<DirHandle>,
+        dir: Option<Arc<DirHandle>>,
+        name: CString,
+        p: &str,
+    ) -> Result<()> {
         let mount = &self.mount;
         let gone = |e: &Error| e.raw_os_error() == Some(libc::ENOENT);
-        let mut levels = vec![self.level(tree.top, tree.name, p.to_string())];
+        let mut levels = vec![self.level(top, name, p.to_string())];
         while let Some(level) = levels.last_mut() {
             if let Some(entry) = level.listing.next() {
                 let entry = entry?;
@@ -576,7 +594,7 @@ impl Dfs {
             let op = mount.enter()?;
             let above = levels.len().checked_sub(2).map(|i| &levels[i]);
             let level = levels.last().expect("the loop runs on a level");
-            let parent = parent_ptr(above.map(|l| &l.dir).or(tree.parent.as_ref()));
+            let parent = parent_ptr(above.map(|l| &l.dir).or(dir.as_ref()));
             let removed = remove_emptied(mount, &op, &level.dir, parent, &level.name, &level.path);
             let first = above.is_none();
             drop(op);
@@ -1087,16 +1105,21 @@ mod tests {
     /// it, and the handles of the walk are released.
     #[test]
     fn a_close_ends_the_removal_of_a_tree() {
+        a_close_ends_the_removal_of("/t");
+        a_close_ends_the_removal_of("/parent/t");
+    }
+
+    fn a_close_ends_the_removal_of(tree: &str) {
         let (mem, plain, dtx, _ro) = mounts_caching(Line::V28, 0);
         let wait = Duration::from_secs(10);
-        dtx.create_dir("/t").unwrap();
+        dtx.create_dir_all(tree).unwrap();
         for name in ["a", "b", "c"] {
-            dtx.write(&format!("/t/{name}"), b"data").unwrap();
+            dtx.write(&format!("{tree}/{name}"), b"data").unwrap();
         }
         let open = mem.open_objects();
         let paused = mem.pause_next("dfs_iterate");
         std::thread::scope(|s| {
-            let removal = s.spawn(|| plain.remove_dir_all("/t"));
+            let removal = s.spawn(|| plain.remove_dir_all(tree));
             assert!(paused.wait_entered(wait));
             let close = s.spawn(|| plain.close(wait));
             let end = std::time::Instant::now() + wait;
@@ -1110,7 +1133,7 @@ mod tests {
             close.join().unwrap().unwrap();
         });
         assert_eq!(mem.open_objects(), open);
-        assert_eq!(dtx.read_dir("/t").unwrap().count(), 3);
+        assert_eq!(dtx.read_dir(tree).unwrap().count(), 3);
     }
 
     /// More entries than one list call gives: none is passed over while the

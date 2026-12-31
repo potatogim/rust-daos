@@ -18,23 +18,30 @@ Fixes only; the API is the one of 0.2.0.
   leading to `/v1`, a mount that had used a path below `/current` kept the
   handle of `/v1` in its cache. After another client had replaced the link by
   one to `/v2`, `remove_file("/current/x")` removed `/v1/x` and returned `Ok`.
-  The same happened to every call that removes, opens, reads, writes or creates
-  a file, creates or lists a directory, or asks for metadata or the type of an
-  entry. `rename`, `rename_dir`, `layout`, `read_dir_plus` and
-  `set_dir_defaults` were not affected. A path through a link is now resolved
-  on every call. Paths without links are cached as before.
+  The same happened to every call that removes a file or a directory, opens,
+  reads, writes or creates a file, creates or lists a directory, or asks for
+  metadata or the type of an entry. `rename`, `rename_dir`, `layout`,
+  `read_dir_plus` and `set_dir_defaults` were not affected. A path through a
+  link is now resolved on every call. Paths without links are cached as
+  before.
+- A removal could remove another entry than the one it had looked at.
+  `remove_file`, `remove_dir` and `remove_dir_all` looked for the directory of
+  the entry once to find out what the entry is and once more to remove it, and
+  so did `remove_all` in 0.2.2, except with DTX on DAOS 2.8. When another
+  client replaced a link on the path in between, the entry of that name in the
+  other directory was removed. It could even be of another kind, a file for
+  `remove_dir` or an empty directory for `remove_file`: on every mount up to
+  0.2.1, and with DTX in 0.2.2. Now the look and the removal go by the same
+  directory.
+- `rename` and `rename_dir` could take the entry from the directory behind the
+  old link and put it into the one behind the new, over a file there, when a
+  link that both paths begin with was replaced during the call. Such a pair of
+  paths is now resolved again.
 
-  With an older version, set `dir_cache_capacity` to 0 where links are
-  replaced. It counts when the mount is made: a connect that shares a live
-  mount gets the cache of that one. The next item then remains.
-- `remove_file`, `remove_dir` and `remove_dir_all` looked their path up once to
-  find out whether the entry is a file or a directory, and once more to remove
-  it. When another client replaced a link on the path in between, `remove_dir`
-  and `remove_dir_all` could remove a file, and `remove_file` an empty
-  directory; in 0.2.2 only through a mount with DTX. The cache of directory
-  handles hid this in most cases. The path is now looked up once.
-  `remove_dir_all` and `remove_all` stay with the directory that they began
-  with to the end.
+With an older version, a `dir_cache_capacity` of 0 avoids the first of these. It
+counts when the mount is made: a connect that shares a live mount gets the cache
+of that one. For the other two, do not replace a link while another client
+removes or moves entries through it.
 
 ## [0.2.2] - 2026-12-31
 

@@ -1599,13 +1599,12 @@ fn file_resize_and_punch() {
 fn links_to_the_parent_leave_no_handle_open() {
     use std::os::unix::fs::symlink;
     let (e, dfs, base) = setup();
-    let local = std::env::temp_dir().join(format!("rust-daos-up-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&local);
+    let local = LocalDir::new("up");
+    let local = &local.0;
     std::fs::create_dir_all(local.join("up/a/b")).unwrap();
     std::fs::write(local.join("up/a/one"), b"1").unwrap();
     symlink("..", local.join("up/a/b/up")).unwrap();
     copy_into(&e, &local.join("up"), &base);
-    let _ = std::fs::remove_dir_all(&local);
     let link = format!("{base}/up/a/b/up");
     assert_eq!(dfs.file_type(&link).unwrap(), FileType::Symlink);
     let mut listed: Vec<String> = dfs
@@ -1652,8 +1651,8 @@ fn links_to_the_parent_leave_no_handle_open() {
 /// ```
 fn copy_link_tree(e: &Env, base: &str) -> String {
     use std::os::unix::fs::symlink;
-    let local = std::env::temp_dir().join(format!("rust-daos-links-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&local);
+    let local = LocalDir::new("links");
+    let local = &local.0;
     let tree = local.join("tree");
     let copy = format!("{base}/tree");
     for dir in ["data", "dir", "sub"] {
@@ -1666,8 +1665,26 @@ fn copy_link_tree(e: &Env, base: &str) -> String {
     symlink("../data", tree.join("sub/reldir")).unwrap();
     symlink("nowhere", tree.join("sub/dangling")).unwrap();
     copy_into(e, &tree, base);
-    let _ = std::fs::remove_dir_all(&local);
     copy
+}
+
+/// A directory for local files, removed at the end of the case, also of one
+/// that fails.
+struct LocalDir(std::path::PathBuf);
+
+impl LocalDir {
+    fn new(name: &str) -> LocalDir {
+        let name = format!("rust-daos-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        LocalDir(dir)
+    }
+}
+
+impl Drop for LocalDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Copy the local directory `src` into the directory `dir` of the test
@@ -1693,8 +1710,8 @@ fn copy_into(e: &Env, src: &std::path::Path, dir: &str) {
 fn a_replaced_link_leads_to_the_new_directory() {
     use std::os::unix::fs::symlink;
     let (e, dfs, base) = setup();
-    let local = std::env::temp_dir().join(format!("rust-daos-relink-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&local);
+    let local = LocalDir::new("relink");
+    let local = &local.0;
     let tree = local.join("t");
     for v in ["v1", "v2"] {
         std::fs::create_dir_all(tree.join(v).join("sub")).unwrap();
@@ -1728,7 +1745,6 @@ fn a_replaced_link_leads_to_the_new_directory() {
     std::fs::create_dir_all(&tree).unwrap();
     symlink("v2", tree.join("current")).unwrap();
     copy_into(&e, &tree, &base);
-    let _ = std::fs::remove_dir_all(&local);
 
     assert_eq!(dfs.read(&at("current/read")).unwrap(), b"v2");
     dfs.remove_file(&at("current/removed")).unwrap();

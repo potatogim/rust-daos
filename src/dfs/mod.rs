@@ -116,6 +116,8 @@ pub struct ConnectOptions {
     /// Mount read-only (`O_RDONLY`); default false (`O_RDWR`).
     pub read_only: bool,
     /// Number of cached directory handles; default 1024, 0 disables the cache.
+    /// It counts when the mount is made: a connect that shares a live mount
+    /// gets the cache of that one (see [`Dfs::connect_with`]).
     ///
     /// With the cache, operations on `/a/b/c/f` do not resolve `/a/b/c`
     /// every time. A handle refers to a directory object, not to its path.
@@ -123,8 +125,8 @@ pub struct ConnectOptions {
     /// makes a new one with the same name, libdfs still accepts creates
     /// through the old handle, and the new entries cannot be reached. The
     /// crate therefore checks a cached handle with one `dfs_ostat`, which
-    /// compares the object id of the entry, before every create and before
-    /// [`Dfs::read_dir`], and when another call through it reports `ENOENT`
+    /// compares the object id of the entry, before every create, before
+    /// [`Dfs::read_dir`] of a directory other than the root, and when another call through it reports `ENOENT`
     /// or `ESTALE`. A stale handle is dropped and looked up again. A
     /// directory move through any mount of this process
     /// ([`Dfs::rename_dir`]) empties the caches of all of them.
@@ -173,7 +175,8 @@ impl ConnectOptions {
         self
     }
 
-    /// Set the directory handle cache capacity (0 disables it).
+    /// Set the directory handle cache capacity (0 disables it), see
+    /// [`dir_cache_capacity`](ConnectOptions::dir_cache_capacity).
     pub fn dir_cache_capacity(mut self, n: usize) -> Self {
         self.dir_cache_capacity = n;
         self
@@ -1069,10 +1072,10 @@ impl Mount {
     }
 
     /// Look up a directory other than the root one component at a time and
-    /// follow no link. Where it succeeds it makes as many requests as
-    /// `dfs_lookup`. `None` when there is a link on the path or this does not
-    /// end at a directory for another reason: [`Mount::lookup_dir`] has the
-    /// answer then.
+    /// follow no link. Where it succeeds it asks the servers for as many
+    /// entries as `dfs_lookup`, with a call of libdfs for each. `None` when
+    /// there is a link on the path or this does not end at a directory for
+    /// another reason: [`Mount::lookup_dir`] has the answer then.
     fn lookup_dir_without_links(&self, op: &Op<'_>, dir: &str) -> Option<Arc<DirHandle>> {
         let mut found: Option<Arc<DirHandle>> = None;
         for name in dir.split('/').filter(|n| !n.is_empty()) {
@@ -1225,8 +1228,10 @@ impl Mount {
     /// call is retried once with a fresh lookup.
     ///
     /// Two calls of this can end in two directories, when another client
-    /// replaces a link on the path meanwhile. What looks at an entry and then
-    /// changes it does both in one `f`.
+    /// replaces a link on the path meanwhile, and so can the two calls of
+    /// `f`. An `f` that looks at an entry and then changes it must be good
+    /// for both: what it found out about the first entry says nothing about
+    /// the second.
     pub(crate) fn with_parent<T>(
         &self,
         op: &Op<'_>,
@@ -1461,7 +1466,8 @@ impl MountOptions {
         Self::default()
     }
 
-    /// Set the directory handle cache capacity (0 disables it).
+    /// Set the directory handle cache capacity (0 disables it), see
+    /// [`dir_cache_capacity`](ConnectOptions::dir_cache_capacity).
     pub fn dir_cache_capacity(mut self, n: usize) -> Self {
         self.dir_cache_capacity = n;
         self
@@ -3737,31 +3743,212 @@ mod link_tests {
         }
     }
 
+    /// Whether `remove_all` is one `dfs_remove`, without a look at the entry.
+    fn in_one_request(dfs: &Dfs) -> bool {
+        dfs.effective_consistency() == EffectiveConsistency::Dtx
+            && dfs.mount.backend.line() == sys::Line::V28
+    }
+
     /// The directory that the call began with is the one it changes to the
     /// end.
     #[test]
     fn a_removal_does_not_change_over_to_another_tree() {
         each_mount(|mem, ours, other, what| {
-            two_versions(other);
-            mem.symlink(other, "/current", "v1");
-            use_all(ours, "/current");
-            let kept = state(other, "/v2");
-            let paused = mem.pause_next("dfs_remove");
-            std::thread::scope(|s| {
-                let removal = s.spawn(|| ours.remove_dir_all("/current/tree"));
-                assert!(paused.wait_entered(LIMIT), "{what}");
-                other.remove_file("/current").unwrap();
-                mem.symlink(other, "/current", "v2");
-                drop(paused);
-                removal.join().unwrap().unwrap();
-            });
-            assert_eq!(state(other, "/v2"), kept, "{what}");
-            assert!(!other.exists("/v1/tree").unwrap(), "{what}");
+            for removal in [Dfs::remove_dir_all, Dfs::remove_all] {
+                one_tree_is_removed(mem, ours, other, what, removal);
+                other.remove_all("/current").unwrap();
+                other.remove_all("/links").unwrap();
+                other.remove_all("/v1").unwrap();
+                other.remove_all("/v2").unwrap();
+            }
         });
     }
 
+    fn one_tree_is_removed(
+        mem: &Arc<MemDfs>,
+        ours: &Dfs,
+        other: &Dfs,
+        what: &str,
+        remove: fn(&Dfs, &str) -> Result<()>,
+    ) {
+        two_versions(other);
+        mem.symlink(other, "/current", "v1");
+        use_all(ours, "/current");
+        let kept = state(other, "/v2");
+        let paused = mem.pause_next("dfs_remove");
+        std::thread::scope(|s| {
+            let removal = s.spawn(|| remove(ours, "/current/tree"));
+            assert!(paused.wait_entered(LIMIT), "{what}");
+            other.remove_file("/current").unwrap();
+            mem.symlink(other, "/current", "v2");
+            drop(paused);
+            removal.join().unwrap().unwrap();
+        });
+        assert_eq!(state(other, "/v2"), kept, "{what}");
+        assert!(!other.exists("/v1/tree").unwrap(), "{what}");
+    }
+
+    /// The parent comes from the cache and is replaced by a link after the
+    /// file was looked at. The answer of the removal, that the file is gone,
+    /// does not send the call to the directory behind the link.
+    #[test]
+    fn a_removal_does_not_begin_again_with_another_entry() {
+        type Call = fn(&Dfs, &str) -> Result<()>;
+        let calls: [(&str, Call); 2] = [
+            ("remove_all", Dfs::remove_all),
+            ("remove_file", Dfs::remove_file),
+        ];
+        for (name, call) in calls {
+            each_mount(|mem, ours, other, what| {
+                if name == "remove_all" && in_one_request(ours) {
+                    return;
+                }
+                other.write("/p/x", b"gone").unwrap();
+                other.write("/safe/x/keep", b"kept").unwrap();
+                ours.metadata("/p/x").unwrap();
+                let kept = state(other, "/safe");
+                let paused = mem.pause_next("dfs_remove");
+                let removed = std::thread::scope(|s| {
+                    let removal = s.spawn(|| call(ours, "/p/x"));
+                    assert!(paused.wait_entered(LIMIT), "{name}, {what}");
+                    other.remove_file("/p/x").unwrap();
+                    other.remove_dir("/p").unwrap();
+                    mem.symlink(other, "/p", "/safe");
+                    drop(paused);
+                    removal.join().unwrap()
+                });
+                assert_eq!(state(other, "/safe"), kept, "{name}, {what}");
+                assert!(removed.unwrap_err().is_not_found(), "{name}, {what}");
+            });
+        }
+    }
+
+    /// A cached parent that is outdated before the call is looked up again.
+    #[test]
+    fn a_removal_finds_a_parent_that_was_made_again() {
+        each_mount(|mem, ours, other, what| {
+            for name in ["file", "all", "tree/f", "empty/f"] {
+                other.write(&format!("/p/{name}"), b"old").unwrap();
+            }
+            ours.metadata("/p/file").unwrap();
+            other.remove_dir_all("/p").unwrap();
+            for name in ["file", "all", "tree/f"] {
+                other.write(&format!("/p/{name}"), b"new").unwrap();
+            }
+            other.create_dir("/p/empty").unwrap();
+            let open = mem.open_objects();
+            ours.remove_file("/p/file").unwrap();
+            ours.remove_all("/p/all").unwrap();
+            ours.remove_dir("/p/empty").unwrap();
+            ours.remove_dir_all("/p/tree").unwrap();
+            assert_eq!(state(other, "/p"), [], "{what}");
+            assert!(mem.open_objects() <= open + 1, "{what}");
+        });
+    }
+
+    /// A removal that is refused before it changes anything leaves the cache
+    /// as it is.
+    #[test]
+    fn a_refused_removal_keeps_the_cache() {
+        let (mem, ours, _other) = clients(&ConnectOptions::new("p", "c"));
+        ours.write("/d/sub/f", b"f").unwrap();
+        ours.metadata("/d/sub/f").unwrap();
+        ours.remove_file("/d").unwrap_err();
+        let lookups = || mem.calls("dfs_lookup") + mem.calls("dfs_lookup_rel");
+        let before = lookups();
+        ours.metadata("/d/sub/f").unwrap();
+        assert_eq!(lookups(), before);
+    }
+
+    /// A move whose two paths begin with one link, which is replaced between
+    /// the walks along them.
+    #[test]
+    fn a_move_stays_behind_one_link() {
+        type Call = fn(&Dfs, &str, &str) -> Result<()>;
+        let calls: [(Call, &str, &str, bool); 6] = [
+            // With DTX the second name is replaced.
+            (Dfs::rename, "x", "y", true),
+            (Dfs::rename, "x", "sub/y", true),
+            (Dfs::rename, "x", "new", false),
+            (Dfs::rename, "sub/x", "sub/x", false),
+            (Dfs::rename_dir, "tree", "empty", true),
+            (Dfs::rename_dir, "tree", "tree", false),
+        ];
+        for (call, from, to, dtx) in calls {
+            each_mount(|mem, ours, other, what| {
+                if dtx && ours.effective_consistency() != EffectiveConsistency::Dtx {
+                    return;
+                }
+                let what = format!("{from} to {to}, {what}");
+                two_versions(other);
+                mem.symlink(other, "/current", "v1");
+                let (first, mut second) = (state(other, "/v1"), state(other, "/v2"));
+                let walks = [mem.pause_next("dfs_lookup"), mem.pause_also("dfs_lookup")];
+                let [one, two] = walks;
+                std::thread::scope(|s| {
+                    let (from, to) = (format!("/current/{from}"), format!("/current/{to}"));
+                    let moved = s.spawn(move || call(ours, &from, &to));
+                    assert!(one.wait_entered(LIMIT), "{what}");
+                    drop(one);
+                    assert!(two.wait_entered(LIMIT), "{what}");
+                    other.remove_file("/current").unwrap();
+                    mem.symlink(other, "/current", "v2");
+                    drop(two);
+                    moved.join().unwrap().unwrap();
+                });
+                assert_eq!(state(other, "/v1"), first, "{what}");
+                if from != to {
+                    let (from, to) = (format!("/v2/{from}"), format!("/v2/{to}"));
+                    second.retain(|(p, _)| *p != to);
+                    for (path, _) in &mut second {
+                        if *path == from || path.starts_with(&format!("{from}/")) {
+                            path.replace_range(..from.len(), &to);
+                        }
+                    }
+                    second.sort();
+                }
+                assert_eq!(state(other, "/v2"), second, "{what}");
+            });
+        }
+    }
+
+    /// The link changes in every attempt.
+    #[test]
+    fn a_move_gives_up_when_the_link_never_stays() {
+        let options = ConnectOptions::new("p", "c").consistency(Consistency::Balanced);
+        let (mem, ours, other) = clients(&options);
+        two_versions(&other);
+        mem.symlink(&other, "/current", "v1");
+        let both = || (state(&other, "/v1"), state(&other, "/v2"));
+        let before = both();
+        let open = mem.open_objects();
+        let mut walk = mem.pause_next("dfs_lookup");
+        let error = std::thread::scope(|s| {
+            let moved = s.spawn(|| ours.rename("/current/x", "/current/y"));
+            // Two walks in each attempt; the link changes before the second.
+            for attempt in 0..remove::MAX_ATTEMPTS {
+                assert!(walk.wait_entered(LIMIT));
+                walk = mem.pause_next("dfs_lookup");
+                assert!(walk.wait_entered(LIMIT));
+                other.remove_file("/current").unwrap();
+                let value = ["v2", "v1"][attempt as usize % 2];
+                mem.symlink(&other, "/current", value);
+                if attempt + 1 < remove::MAX_ATTEMPTS {
+                    walk = mem.pause_next("dfs_lookup");
+                }
+            }
+            drop(walk);
+            moved.join().unwrap().unwrap_err()
+        });
+        assert!(error.is_transient(), "{error}");
+        assert_eq!(error.raw_os_error(), Some(libc::EAGAIN), "{error}");
+        assert_eq!(mem.calls("dfs_move"), 0);
+        assert_eq!(mem.open_objects(), open);
+        assert_eq!(both(), before);
+    }
+
     /// The link changes after the look at the entry has begun. What has the
-    /// name in the new directory is of another kind, which the call refuses.
+    /// name in the new directory stays, whether it is of the same kind or not.
     #[test]
     fn a_removal_removes_the_entry_it_has_looked_at() {
         type Make = fn(&Dfs, &str);
@@ -3769,16 +3956,23 @@ mod link_tests {
         let empty: Make = |d, p| d.create_dir(p).unwrap();
         let tree: Make = |d, p| d.write(&format!("{p}/a/b"), b"kept").unwrap();
         type Call = fn(&Dfs, &str) -> Result<()>;
-        let calls: [(&str, Call, Make, Make); 6] = [
+        let calls: [(&str, Call, Make, Make); 10] = [
             ("remove_file", Dfs::remove_file, file, empty),
             ("remove_file", Dfs::remove_file, file, file),
             ("remove_dir", Dfs::remove_dir, empty, file),
             ("remove_dir", Dfs::remove_dir, empty, empty),
             ("remove_dir_all", Dfs::remove_dir_all, tree, file),
             ("remove_dir_all", Dfs::remove_dir_all, tree, tree),
+            ("remove_all", Dfs::remove_all, file, file),
+            ("remove_all", Dfs::remove_all, file, tree),
+            ("remove_all", Dfs::remove_all, tree, file),
+            ("remove_all", Dfs::remove_all, tree, tree),
         ];
         for (name, call, first, second) in calls {
             each_mount(|mem, ours, other, what| {
+                if name == "remove_all" && in_one_request(ours) {
+                    return;
+                }
                 other.create_dir("/v1").unwrap();
                 other.create_dir("/v2").unwrap();
                 first(other, "/v1/x");
@@ -3812,6 +4006,27 @@ mod link_tests {
         assert_eq!(lookups(), before + 1);
         drop(ours.read_dir("").unwrap());
         assert_eq!(lookups(), before + 1);
+    }
+
+    /// Two listings through one handle begin at the start each, also after a
+    /// move that empties the cache.
+    #[test]
+    fn the_root_is_listed_anew_every_time() {
+        let options = ConnectOptions::new("p", "c").consistency(Consistency::Balanced);
+        let (_mem, ours, _other) = clients(&options);
+        let names = || {
+            let list = ours.read_dir("/").unwrap();
+            let mut names: Vec<_> = list.map(|e| e.unwrap().path()).collect();
+            names.sort();
+            names
+        };
+        ours.create_dir("/a").unwrap();
+        ours.create_dir("/b").unwrap();
+        assert_eq!(names(), ["/a", "/b"]);
+        assert_eq!(names(), ["/a", "/b"]);
+        ours.rename_dir("/a", "/c").unwrap();
+        assert_eq!(names(), ["/b", "/c"]);
+        assert_eq!(names(), ["/b", "/c"]);
     }
 
     #[test]
@@ -3848,7 +4063,8 @@ mod link_tests {
         }
         assert_eq!(mem.open_objects(), open);
 
-        // Without the function that shows links nothing is cached.
+        // Without the function that shows links no other directory than the
+        // root is added to the cache.
         mem.set_absent("dfs_lookup_rel", true);
         ours.metadata("/v2/tree/a/b").unwrap();
         let before = mem.calls("dfs_lookup");

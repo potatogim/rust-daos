@@ -49,6 +49,9 @@ pub(crate) struct Walk<'a> {
     stack: Vec<Dir>,
     last: Last,
     name: CString,
+    /// The directory reached after 0, 1, ... components of the path as it
+    /// was given, up to the parent of the last one.
+    reached: Vec<ObjectId>,
 }
 
 /// The object id of an open handle (`dfs_obj2id`).
@@ -116,6 +119,7 @@ impl<'a> Walk<'a> {
             stack: Vec::new(),
             last: Last::Parent,
             name: CString::default(),
+            reached: Vec::new(),
         };
         let mut root: *mut dfs_obj_t = std::ptr::null_mut();
         // SAFETY: valid dfs_t under the gate; NUL-terminated path;
@@ -143,7 +147,14 @@ impl<'a> Walk<'a> {
 
         let mut pending: VecDeque<Vec<u8>> = components(path.as_bytes()).collect();
         let mut links = 0;
-        while let Some(name) = pending.pop_front() {
+        let given = pending.len();
+        while !pending.is_empty() {
+            // Nothing is left of a link value in front of the next component
+            // of the path.
+            if pending.len() + walk.reached.len() == given {
+                walk.reached.push(walk.parent().id);
+            }
+            let name = pending.pop_front().expect("not empty");
             if name == b"." {
                 continue;
             }
@@ -241,6 +252,22 @@ impl<'a> Walk<'a> {
     /// The directory that holds the last component.
     pub(crate) fn parent(&self) -> &Dir {
         self.stack.last().expect("the root is never popped")
+    }
+
+    /// Whether the components that the paths of both walks begin with led
+    /// both to the same directories. They do not when another client replaced
+    /// a link or a directory on the way between the walks.
+    pub(crate) fn agrees_with(&self, other: &Walk<'_>, path: &str, other_path: &str) -> bool {
+        let same = components(path.as_bytes())
+            .zip(components(other_path.as_bytes()))
+            .take_while(|(a, b)| a == b)
+            .count();
+        // One directory more than components, the root.
+        self.reached
+            .iter()
+            .zip(&other.reached)
+            .take(same + 1)
+            .all(|(a, b)| a == b)
     }
 
     /// The object ids of the directories from the root to the parent of the

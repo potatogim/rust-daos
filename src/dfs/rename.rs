@@ -39,6 +39,13 @@ impl Dfs {
     /// object it was given. The call can then return `Ok` and leave the
     /// file under neither name that can be opened; it can also fail, for
     /// example with `ENOENT`. This happens with and without DTX.
+    ///
+    /// The two paths are resolved one after the other. When another client
+    /// replaces a symbolic link in between that both paths begin with, they
+    /// are resolved again, so that the file does not go from the directory
+    /// behind the old link to the one behind the new. After four attempts
+    /// the call fails with `EAGAIN` and has changed nothing.
+    ///
     /// Atomic replacement is promised only on a mount whose
     /// [`effective_consistency`](Dfs::effective_consistency) is
     /// [`EffectiveConsistency::Dtx`], and under that condition.
@@ -237,7 +244,9 @@ impl Dfs {
     /// resolved the path, the call can return `Ok` and leave the moved
     /// directory, with everything below it, unreachable; it can also fail,
     /// for example with `ENOENT`. The DTX this call needs does not prevent
-    /// this. Atomic replacement is promised only under that condition.
+    /// this. Atomic replacement is promised only under that condition. A
+    /// link that is replaced while the two paths are resolved is treated as
+    /// in [`rename`](Dfs::rename).
     ///
     /// Every move between two different entries needs a mount whose
     /// [`effective_consistency`](Dfs::effective_consistency) is
@@ -295,12 +304,19 @@ fn move_entry(dfs: &Dfs, from: &str, to: &str, moved: Moved) -> Result<()> {
             return Err(Error::dfs("rename", libc::EBUSY, p.as_str()));
         }
     }
+    let mut errno = libc::ENOENT;
     for _ in 0..remove::MAX_ATTEMPTS {
         // One pass from the first lookup to the release of the last handle.
         let op = mount.enter()?;
         let a = Walk::resolve(mount, &op, &src, false, "rename")?;
         let b = Walk::resolve(mount, &op, &dst, false, "rename")?;
-        let result = check_and_move(dfs, &op, &a, &src, &b, &dst, moved);
+        let result = if a.agrees_with(&b, &src, &dst) {
+            errno = libc::ENOENT;
+            check_and_move(dfs, &op, &a, &src, &b, &dst, moved)
+        } else {
+            errno = libc::EAGAIN;
+            Ok(false)
+        };
         // Both are released whatever happened; a failed release is reported
         // only when nothing failed before it.
         let released_b = b.finish();
@@ -311,8 +327,9 @@ fn move_entry(dfs: &Dfs, from: &str, to: &str, moved: Moved) -> Result<()> {
             return Ok(());
         }
     }
-    // Each file that was found has been removed by another client.
-    Err(Error::dfs("rename", libc::ENOENT, src))
+    // Each time another client removed the file that was found (`ENOENT`) or
+    // changed where the paths lead (`EAGAIN`).
+    Err(Error::dfs("rename", errno, src))
 }
 
 /// `false` when another client has put another file in the place of the source
