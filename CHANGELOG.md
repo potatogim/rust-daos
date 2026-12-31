@@ -43,9 +43,9 @@ Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
 - Calls that only read could go on with an old directory although a lookup of this
   mount had already found that the path leads elsewhere. What the lookup of a
   directory finds changed now leaves the cache, with everything below it, and an
-  earlier lookup that ends later does not put it back. Until then such calls can
-  still find the old directory, see `dir_cache_capacity`.
-- A removal could take place in another directory than the check before it. When
+  earlier lookup that ends later does not put it back. Until then these calls can
+  still find the old directory. See `dir_cache_capacity`.
+- A removal could check an entry in one directory and remove one in another. When
   another client replaced a link or a directory on the path during the call, the
   entry of the same name in the other directory was removed, with everything below
   it by `remove_dir_all` and `remove_all`. It could be of another kind, a file for
@@ -53,11 +53,16 @@ Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
   have this, 0.2.2 in fewer cases. A recursive removal in 0.2.2 could also empty
   the first directory and then fail with `ENOENT`. The check and the removal now
   use the same directory.
-- `remove_dir_all` and `remove_all` in 0.2.2 could remove new files from a directory
-  that another client had moved out of the tree: on every writable mount on DAOS
-  2.6, and on DAOS 2.8 without DTX. The call went on in the directory at its new
-  place. It now looks whether the directories still have their places, each time it
-  has read names, and before it removes a directory or lists it again.
+- `remove_dir_all` and `remove_all` could remove new files from a directory that
+  another client had moved out of the tree. The call went on in the directory at its
+  new place. All versions since 0.1.0 have this without DTX, and 0.2.2 also with DTX
+  on DAOS 2.6. The call now looks each time it has read names, up to 1024 at once,
+  whether the directories still have their places. It can miss a move that comes
+  while it works on these names, and the move of a directory above the tree.
+- The same two calls in 0.2.2 did not end when they came to a directory that is
+  below itself. A failed `rename` without DTX can leave one, when another client has
+  put a directory in the place of the file. Where the crate removes the entries one
+  by one, the calls now fail with `ELOOP`.
 - `rename` and `rename_dir` could take the two paths from different states of the
   container when another client replaced a link or moved a directory during the
   call. The entry went from the directory behind the old link into the one behind
@@ -68,17 +73,18 @@ Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
   the results differ. When they still differ at the fourth attempt, the call fails
   with `EAGAIN`.
 - `set_dir_defaults` could set the defaults of a directory that its path never led
-  to, when the path goes through one link twice and another client replaced the
-  link during the call. Versions 0.2.0 to 0.2.2 have this on every writable mount
-  with DAOS 2.6.4 or later. The call resolves its path twice as well.
-- `write`, `create` and other calls that create a file could fail with `ENOENT` or
-  `EEXIST` when another client removed the file of this name during the call. They
-  now try once more in the same directory.
+  to: the path went through one link twice, and another client replaced the link
+  during the call. Versions 0.2.0 to 0.2.2 have this on every writable mount with
+  DAOS 2.6.4 or later. The call resolves its path twice as well.
+- `write`, `create` and other calls that create a file could fail with `ENOENT` when
+  another client removed the file of this name during the call, and `write` also
+  with `EEXIST` when the parent is a link. They now try once more in the same
+  directory.
 - `create_dir_all` failed with `ENOSPC` when another client had made the
   directory with the last space of the pool. All versions since 0.1.0 have this.
 - Without DTX, removals and `rename` in 0.2.2 returned `ENOENT` when another client
-  had put a new entry under the name at each of four attempts, although there was
-  one. This is `EAGAIN` now.
+  had put a new entry of the same kind under the name at each of four attempts,
+  although there was one. This is `EAGAIN` now.
 - Without DTX, `remove_file`, `remove_all` and `rename` in 0.2.2 could return
   `Error::Unsupported` for a file that another client had moved away and back
   during the call. This can still happen, but only when the file was away just
@@ -87,26 +93,32 @@ Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
   of the one that had made them fail.
 
 With an older version, set `dir_cache_capacity` to 0 when the mount is made, if
-other processes replace links or move directories. Calls then do not begin in an
-outdated directory. A connection that shares an existing mount also shares its
-cache. This does not help against changes during a call. So do not replace a link
-or a directory while another client removes or moves entries through it. If that
-has happened during a removal that failed, look at both directories before you
-repeat it.
+other processes replace links, or move, remove or replace directories. Calls then
+do not begin in an outdated directory. A connection that shares an existing mount
+also shares its cache. This does not help against changes during a call. So do not
+replace a link or a directory while another client removes or moves entries through
+it. If that has happened during a removal that failed, look at both directories
+before you repeat it.
 
 No version can notice every change during a call, with or without DTX:
 
-- A new file can end up where no path leads to it, when its directory is removed or
-  replaced.
+- What is created or moved can end up where no path leads to it, when its new
+  directory is removed or replaced. For `rename_dir` this is a directory with
+  everything in it.
+- A write through an open file can succeed after the file was removed or replaced,
+  and no path leads to the data. Finish all writes before you remove or replace a
+  file.
 - An entry that has just got the name can be removed or replaced instead of the one
   that was checked, a file by `remove_dir` for example.
-- A file that is moved while it is removed without DTX can be empty under its new
-  name, also when the removal fails. Look at its content then.
+- A recursive removal can remove files from a directory that was moved away, also
+  files that were created there since.
+- A file that one client moves while another one removes it can be empty under its
+  new name when one of the two calls runs without DTX, also when a call fails. Look
+  at both names and at the content then.
 - A file that takes the place of the directory during `set_dir_defaults` can become
   unreadable.
 
-The documentation of `Dfs` now has the rules for other clients, and the one of
-`rename` says how to recover.
+See `Dfs` for the rules for other clients, and `rename` for the steps to recover.
 
 ### Changed
 
@@ -119,9 +131,10 @@ The documentation of `Dfs` now has the rules for other clients, and the one of
   1.7 ms. With a `dir_cache_capacity` of 0 only moves took longer.
 - `remove_dir_all` and `remove_all` make some more lookups for each directory where
   they remove the entries one by one.
-- A new entry gets the defaults that its directory has at that moment. Before, a
-  mount could go on with the ones it had found when it cached the directory, after
-  another process had changed them with `set_dir_defaults`.
+- A call that creates an entry uses the defaults that the lookup of the directory
+  finds, unless it is given others. Before, a mount could go on with the ones it had
+  found when it cached the directory, after another process had changed them with
+  `set_dir_defaults`.
 - A directory stays in the cache only when its lookup met no symbolic link. With a
   cache a path through a link can take two walks on every call, the second one by
   libdfs, which follows the links. Paths without links are cached for calls that
