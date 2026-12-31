@@ -133,8 +133,8 @@ pub struct ConnectOptions {
     /// leaves the cache, which can take as long as the mount lives. Until then
     /// they find the files of the old directory under the old name, also those
     /// that were created there since, and miss the files of the new one. A write
-    /// to the same path or its removal works in the new directory, so it can
-    /// change another file than the one that was read. Use 0 when other processes
+    /// to the same path or its removal looks the path up again, so it can change
+    /// another file than the one that was read. Use 0 when other processes
     /// do this to directories that this process reads.
     ///
     /// Often the crate notices the change. [`Dfs::read_dir`] of a directory
@@ -2258,8 +2258,9 @@ impl Dfs {
     /// metadata (see [`OpenOptions::create_new`]). On a writable mount the crate
     /// looks for the entry before it calls `dfs_mkdir`, which does not see every
     /// existing name (see "Names that a replace leaves" at
-    /// [`rename`](Dfs::rename)). On a read-only mount `dfs_mkdir` fails with
-    /// `EPERM`, whether there is an entry or not.
+    /// [`rename`](Dfs::rename)). On a read-only mount `/` is `EEXIST`, and any
+    /// other path whose parent was found is `EPERM`, whether there is an entry or
+    /// not.
     pub fn create_dir(&self, path: &str) -> Result<()> {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;
@@ -2322,9 +2323,9 @@ impl Dfs {
     /// success; an existing non-directory is an error as in
     /// [`create_dir`](Dfs::create_dir). Tolerates concurrent creators, also when
     /// they use up the space of the pool. The path is resolved again for each
-    /// directory that is missing. On a read-only mount only the root is success.
-    /// Any other path is `EPERM`, unless a lookup on the way to it fails for
-    /// another reason than a missing directory, for example with `ENOTDIR`.
+    /// directory that is missing. On a read-only mount only `/` is success. Any
+    /// other path is `EPERM`, unless the lookup of a parent fails with another
+    /// error than `ENOENT`.
     pub fn create_dir_all(&self, path: &str) -> Result<()> {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;
@@ -5087,11 +5088,12 @@ mod link_tests {
         assert_eq!(ours.read("/a/b/f").unwrap(), b"f");
         // Without the object id the directory is looked up in the other way.
         let whole = mem.calls("dfs_lookup");
-        ours.write("/a/b/f", b"new").unwrap();
+        ours.write("/a/b/f", b"usual").unwrap();
         let usual = mem.calls("dfs_lookup") - whole;
         mem.fail_next("dfs_obj2id", libc::EACCES);
         ours.write("/a/b/f", b"new").unwrap();
         assert_eq!(mem.calls("dfs_lookup") - whole, 2 * usual + 1);
+        assert_eq!(ours.read("/a/b/f").unwrap(), b"new");
         mem.fail_next("dfs_obj2id", libc::EACCES);
         mem.fail_next("dfs_release", libc::EIO);
         let error = ours.write("/a/b/f", b"newer").unwrap_err();

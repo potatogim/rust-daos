@@ -102,9 +102,9 @@ impl Dfs {
     /// them by their names. It resolves both paths twice and begins again when the
     /// results do not fit together, because another client has changed the paths
     /// then. This keeps it from taking one path from before a change and the other
-    /// from after it. Without DTX it also begins again when `from` has lost its
-    /// name or leads to another entry at the last check. After four such attempts
-    /// it fails with `EAGAIN`, and nothing has moved. A change that is undone
+    /// from after it. Without DTX a change of `from` at the last check can
+    /// also make it begin again. After four such attempts it fails with `EAGAIN`,
+    /// and nothing has moved. A change that is undone
     /// between the lookups can stay unnoticed.
     ///
     /// libdfs then reads both names once more and does not compare them with what
@@ -132,7 +132,7 @@ impl Dfs {
     ///   left.
     /// - A directory that has come under `from` can have two names afterwards, one
     ///   of them perhaps below itself. [`remove_dir_all`](Dfs::remove_dir_all) of
-    ///   either removes the entries of both.
+    ///   either can remove the entries of both, also when it fails.
     ///
     /// # Two names for one file
     ///
@@ -146,8 +146,9 @@ impl Dfs {
     /// The two are names of one object when [`file_type`](Dfs::file_type) is a
     /// file for both and [`layout`](Dfs::layout) has the same `object_id`.
     /// `layout` follows a symbolic link, so it does not tell a link from a second
-    /// name. To recover, while no other client uses the names or their
-    /// directories:
+    /// name. To recover, take the steps below. Until all of them are done, other
+    /// clients must leave the three names and the directories and links of their
+    /// paths alone:
     ///
     /// 1. Copy the content to a new file under a third name, close it, and
     ///    compare the copy with what you expect.
@@ -292,10 +293,11 @@ impl Dfs {
     ///   compare its object with the one you noted. For the cache of directories
     ///   see "Two names for one file".
     ///   - Only one name has the object: compare the content with what you have
-    ///     written. It is lost when another client has removed the other name
-    ///     meanwhile. If it is right, the move is complete when this is the final
-    ///     name. When it is the staging name, what has the final name, if
-    ///     anything, is from another client, and the move can be repeated.
+    ///     written. The object is empty when another client has removed a second
+    ///     name of it meanwhile. If the content is right, the move is complete
+    ///     when this is the final name. When it is the staging name, repeat the
+    ///     move once nothing has the final name: what is there now, if anything,
+    ///     is from another client.
     ///   - Both have it: see "Two names for one file".
     ///   - Neither has it, or a look fails: remove nothing until you know why.
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {

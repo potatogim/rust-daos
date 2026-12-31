@@ -56,13 +56,15 @@ Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
 - `remove_dir_all` and `remove_all` could remove new files from a directory that
   another client had moved out of the tree. The call went on in the directory at its
   new place. All versions since 0.1.0 have this without DTX, and 0.2.2 also with DTX
-  on DAOS 2.6. The call now looks each time it has read names, up to 1024 at once,
-  whether the directories still have their places. It can miss a move that comes
-  while it works on these names, and the move of a directory above the tree.
+  on DAOS 2.6. The call asks for up to 1024 names at once. After each request it now
+  looks whether the directories still have their places. It can miss a move that
+  comes while it works on these names, and the move of a directory above the tree.
 - The same two calls in 0.2.2 did not end when they came to a directory that is
   below itself. A failed `rename` without DTX can leave one, when another client has
   put a directory in the place of the file. Where the crate removes the entries one
-  by one, the calls now fail with `ELOOP`.
+  by one, the calls now fail with `ELOOP`. With DTX on DAOS 2.8 libdfs removes the
+  tree. It does not notice such a directory, and the process can run out of
+  stack.
 - `rename` and `rename_dir` could take the two paths from different states of the
   container when another client replaced a link or moved a directory during the
   call. The entry went from the directory behind the old link into the one behind
@@ -110,8 +112,8 @@ No version can notice every change during a call, with or without DTX:
   file.
 - An entry that has just got the name can be removed or replaced instead of the one
   that was checked, a file by `remove_dir` for example.
-- A recursive removal can remove files from a directory that was moved away, also
-  files that were created there since.
+- A recursive removal can remove files from a directory that another client has
+  moved out of the tree, also files that were created there after the move.
 - A file that one client moves while another one removes it can be empty under its
   new name when one of the two calls runs without DTX, also when a call fails. Look
   at both names and at the content then.

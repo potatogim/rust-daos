@@ -473,8 +473,8 @@ DFS:
 - On DAOS 2.6 and 2.8, an entry that `rename` or `rename_dir` has put in place
   of an existing one can for some time be removed and moved only through a
   mount with DTX. On a mount without it these calls can return
-  `Error::Unsupported`. The error does not promise that a file still has its
-  content, see the next item and [`Dfs::remove_file`][remove_file]. A recursive
+  `Error::Unsupported`. The error says nothing about the content of a file. See
+  the next item and [`Dfs::remove_file`][remove_file]. A recursive
   removal ends there: the entries it came to before are gone, also those of a
   directory put in place that way. On a default dfuse mount the removal of such a
   file returns `ENOENT` and leaves the name, but its content is gone.
