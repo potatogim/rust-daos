@@ -123,16 +123,25 @@ pub fn skip(reason: &str) -> ! {
 /// it is skipped where the tool cannot be started, and fails there with
 /// `RUST_DAOS_REQUIRE_REAL=1`.
 pub fn daos_tool(args: &[&str]) -> std::process::Output {
-    let tool = std::env::var("RUST_DAOS_TOOL").unwrap_or_else(|_| "daos".into());
-    match Command::new(&tool).args(args).stdin(Stdio::null()).output() {
+    match start_daos_tool(args) {
         Ok(out) => out,
         Err(e) => {
             if std::env::var("RUST_DAOS_REQUIRE_REAL").as_deref() == Ok("1") {
-                panic!("RUST_DAOS_REQUIRE_REAL=1 but `{tool}` cannot be run: {e}");
+                panic!("RUST_DAOS_REQUIRE_REAL=1 but the `daos` tool cannot be run: {e}");
             }
-            skip(&format!("the `{tool}` tool cannot be run: {e}"));
+            skip(&format!("the `daos` tool cannot be run: {e}"));
         }
     }
+}
+
+/// As [`daos_tool`], with the error when the tool cannot be started.
+pub fn start_daos_tool(args: &[&str]) -> std::io::Result<std::process::Output> {
+    let tool = std::env::var("RUST_DAOS_TOOL").unwrap_or_else(|_| "daos".into());
+    Command::new(&tool)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{tool}: {e}")))
 }
 
 /// The words of `RUST_DAOS_CASE_WRAPPER`; empty when it is unset, empty or

@@ -41,13 +41,22 @@ impl Dfs {
     /// example with `ENOENT`. This happens with and without DTX.
     ///
     /// The two paths are resolved one after the other. When both have been
-    /// resolved and a symbolic link, a directory or another entry that they
-    /// share was not the same each time, another client has replaced it, and
-    /// both are resolved again. So the file does not go from the directory
-    /// behind an old link to the one behind the new. After four attempts the
-    /// call fails with `EAGAIN` and has changed nothing. A change after the
-    /// paths were resolved is not noticed, and one that leaves a path without
-    /// a directory ends the call with `ENOENT`.
+    /// resolved and a link, a directory or another entry that they share was
+    /// not the same each time, another client has replaced it, and both are
+    /// resolved again. So the file does not go from the directory behind an
+    /// old link to the one behind the new. A path that leads to no directory
+    /// at that moment ends the call at once, with `ENOENT` or `ENOTDIR`.
+    ///
+    /// There are four attempts, also when another client replaces `from`
+    /// itself and the mount has no DTX. If the last one ends like this the
+    /// call has changed nothing. It fails with `EAGAIN` when the paths did not
+    /// agree, and with `ENOENT` when `from` was replaced.
+    ///
+    /// After that libdfs reads both names once more, in the directories that
+    /// were found, and does not compare them with what was checked. What
+    /// another client has put there by then is moved or replaced. If `from`
+    /// has become a symbolic link, the call can return `Ok` and nothing has
+    /// moved.
     ///
     /// Atomic replacement is promised only on a mount whose
     /// [`effective_consistency`](Dfs::effective_consistency) is
@@ -155,7 +164,7 @@ impl Dfs {
     ///   client makes at the same time, and an entry that another client puts
     ///   there at that moment can get and keep the group of the old one. In a
     ///   pool without free space for the check a move fails with `ENOSPC` and
-    ///   `op` `"dfs_osetattr"`.
+    ///   `op` `"dfs_osetattr"`, and nothing has moved.
     ///
     ///   A name that another client removes and enters again during the call
     ///   is not refused: the call goes on with the new entry. When that has
@@ -262,7 +271,11 @@ impl Dfs {
     /// libdfs lets a directory replace a file and lets a directory be moved
     /// below itself; this call refuses both. The second check compares the
     /// object id of `from` with every directory on the resolved path of
-    /// `to`, after symbolic links.
+    /// `to`, after symbolic links. Both checks come before the move and hold
+    /// only when no other client changes the paths. The directory replaces a
+    /// file that one creates under `to` after the check. And when one moves the
+    /// directory of `to` below `from` after the check, no path leads to either
+    /// of them any more, nor to what is in them.
     ///
     /// After the call (also a failed one that reached libdfs) every mount
     /// of this process drops its cached directory handles, so paths below

@@ -492,16 +492,18 @@ DFS:
 - `remove_dir_all` and `remove_all` list a tree and remove its entries one by
   one on a mount without DTX and on DAOS 2.6. In a test on DAOS 2.8.1 this took
   about a fifth longer than the recursion of libdfs on the same mount.
-- A move of a directory by another process is not noticed by calls that only
-  read: for a while they find the files of the old directory under the old name.
-  Calls that change something resolve their path every time. Set
-  [`dir_cache_capacity`][dircache] to 0 when other processes move directories
-  that this one reads. It is set when the mount is made: a connect that shares
-  a live mount gets the cache of that one.
+- Calls that only read can miss that another process has moved, removed or
+  replaced a directory of their path: for a while they find the old files under
+  the old name. Calls that change something resolve their path every time. Set
+  [`dir_cache_capacity`][dircache] to 0 when other processes do this to
+  directories that this one reads. It is set when the mount is made: a connect
+  that shares a live mount gets the cache of that one.
 - A call finds the directory of its path first and then works in it. When
   another client removes or moves this directory in between, a call that creates
   a file can return `Ok` for a file that no path leads to, also with DTX. Do not
-  remove or move a directory while others create entries in it ([`Dfs`][dfs]).
+  remove or move a directory while others create entries in it.
+  [`Dfs`][dfs] tells what else can happen when several clients change the same
+  names.
 - The defaults of the container root cannot be changed after the container was
   created.
 
@@ -644,7 +646,7 @@ left out, and the limitation stays documented.
 | Version | Content |
 |---|---|
 | 0.2.x | Fixes that leave the API as it is |
-| 0.3 | Files replaced in one step on every writable mount, by `rename`, or by an exchange of the entries of two names; afterwards every call takes both names, while today some calls refuse for a time the name that a replacing `rename` has left; reads that notice when their file was removed meanwhile; shortening of erasure-code files on DAOS 2.6 only on request; the cause in `Error::Unsupported` |
+| 0.3 | Replacing a file in one step on every writable mount, with `rename`. Exchanging the entries of two names in one step. No name that some calls refuse afterwards, as `rename` leaves one today. Reads that notice when their file was removed meanwhile. Shortening of erasure-code files on DAOS 2.6 only on request. The cause in `Error::Unsupported` |
 | 0.4 | An explicit restart of DAOS in a fork child, if it proves reliable; listings, metadata calls, opens and connects that run in the background and can be waited for with a time limit; a limit on blocking calls that run at once and a shutdown at the end of the process, both optional |
 | 0.5 | Names that are not UTF-8; symbolic links, extended attributes, mode, owner and times; directory handles; several ranges in one read or write |
 | 0.6 | Conditions for object and key-value operations of a queue, and transactions for these and array operations; attributes of pools and containers, container ACLs, extent maps, unified namespace paths |

@@ -50,6 +50,8 @@ pub(crate) struct Walk<'a> {
     last: Last,
     name: CString,
     seen: Vec<Seen>,
+    /// The object ids and the values of the links that were followed.
+    links: Vec<(ObjectId, Vec<u8>)>,
 }
 
 /// What a walk has found under a name, links included.
@@ -126,6 +128,7 @@ impl<'a> Walk<'a> {
             last: Last::Parent,
             name: CString::default(),
             seen: Vec::new(),
+            links: Vec::new(),
         };
         let mut root: *mut dfs_obj_t = std::ptr::null_mut();
         // SAFETY: valid dfs_t under the gate; NUL-terminated path;
@@ -236,6 +239,7 @@ impl<'a> Walk<'a> {
                 for part in components(&value).rev() {
                     pending.push_front(part);
                 }
+                walk.links.push((id, value));
                 // The path as it stands now: the directories walked so far
                 // and what is still to resolve.
                 let above: usize = walk.stack.iter().map(|d| d.len).sum();
@@ -251,7 +255,7 @@ impl<'a> Walk<'a> {
                 return Ok(walk);
             }
             if kind != sys::S_IFDIR {
-                walk.release(obj)?;
+                let _ = walk.release(obj);
                 return Err(own(libc::ENOTDIR));
             }
             walk.stack.push(Dir {
@@ -273,12 +277,22 @@ impl<'a> Walk<'a> {
     /// another client has replaced a link, a directory or another entry
     /// meanwhile, and the two paths belong to different states of the
     /// container. This includes a link that the paths reach in different ways.
+    ///
+    /// The values of the links are compared as well: libdfs asks for the
+    /// object id and for the value in two requests, and the second can already
+    /// be answered from the link that has taken the place of the first.
     pub(crate) fn agrees_with(&self, other: &Walk<'_>) -> bool {
         let mut first = HashMap::new();
+        let mut values = HashMap::new();
         self.seen
             .iter()
             .chain(&other.seen)
             .all(|s| *first.entry((s.dir, &s.name)).or_insert(s.found) == s.found)
+            && self
+                .links
+                .iter()
+                .chain(&other.links)
+                .all(|(id, value)| *values.entry(id).or_insert(value) == value)
     }
 
     /// The object ids of the directories from the root to the parent of the

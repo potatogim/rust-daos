@@ -157,7 +157,8 @@ struct Node {
     /// When the data was last changed. As in DAOS, the file then reports this
     /// time as the one of its last modification, also after a move.
     written: Option<i64>,
-    /// A part of the data is lost: `dfs_stat` fails with `EINVAL`.
+    /// A part of the data is lost: `dfs_stat` fails with `EINVAL`, and so does
+    /// `dfs_ostat` through a handle that was opened for reading only.
     lost: bool,
     /// Value of a symbolic link.
     link: Vec<u8>,
@@ -541,7 +542,8 @@ impl State {
         while let Some(token) = tokens.next() {
             let node = self.nodes.get(&cur.oid).ok_or(libc::ENOENT)?;
             if node.mode & sys::S_IFMT != sys::S_IFDIR {
-                return Err(libc::ENOTDIR);
+                // As libdfs, which does not answer `ENOTDIR` here.
+                return Err(libc::ENOENT);
             }
             if token == b".." {
                 if cur.oid == ROOT {
@@ -1553,6 +1555,17 @@ impl MemDfs {
         for n in self.state.lock().unwrap().nodes.values_mut() {
             n.lost = n.mode & sys::S_IFMT == sys::S_IFREG;
         }
+    }
+
+    /// Give the symbolic link `path` another value and leave its object id.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn retarget(&self, path: &str, value: &str) {
+        let mut st = self.state.lock().unwrap();
+        let names = path.split('/').filter(|n| !n.is_empty());
+        let oid = names.fold(ROOT, |dir, name| st.child(dir, name.as_bytes()).unwrap());
+        let node = st.nodes.get_mut(&oid).unwrap();
+        assert_eq!(node.mode & sys::S_IFMT, sys::S_IFLNK, "{path}");
+        node.link = value.into();
     }
 
     /// Objects opened (`dfs_open`, `dfs_lookup`) and not yet released.
@@ -3738,8 +3751,7 @@ unsafe impl Raw for MemDfs {
             return libc::EINVAL;
         }
         let st = self.state.lock().unwrap();
-        // Component by component, so that a file in the middle gives
-        // ENOTDIR and links are followed.
+        // Component by component, as libdfs; links are followed.
         let found = tri!(st.walk(ROOT, &p, flags & libc::O_NOFOLLOW == 0, 0));
         let e = match st.nodes.get(&found.oid) {
             Some(e) => e,
@@ -4242,6 +4254,9 @@ unsafe impl Raw for MemDfs {
             .filter(|oid| *oid == o.oid)
             .and_then(|oid| st.nodes.get(&oid))
         {
+            Some(e) if e.lost && o.flags & libc::O_ACCMODE == libc::O_RDONLY => {
+                return libc::EINVAL
+            }
             // SAFETY: out-pointer from the caller.
             Some(e) => Self::fill_stat(e, unsafe { &mut *stbuf }),
             None => return libc::ENOENT,

@@ -22,14 +22,17 @@ before, see the end of this section.
   happened to every call that removes a file or a directory, opens, reads, writes
   or creates a file, creates or lists a directory, or asks for metadata, the type
   or the existence of an entry. `rename`, `rename_dir`, `layout`, `read_dir_plus`
-  and `set_dir_defaults` were not affected. A directory that was reached through
-  a link is no longer kept in the cache.
-- After another process had moved a directory and put another one in its place,
-  the same calls went on in the old directory: `remove_file` removed the old file
-  and `write` replaced its content. The documentation of `dir_cache_capacity`
-  named this. All versions since 0.1.0 have it. A call that creates or removes an
-  entry or opens a file for writing now resolves its path every time. Calls that
-  only read still use the cache, see `dir_cache_capacity`.
+  and `set_dir_defaults` do not use the cache and were not affected. A directory
+  that was reached through a link is no longer kept there.
+- After another process had moved a directory and put another one, or a link, in
+  its place, the same calls could go on in the old directory: `remove_file`
+  removed the old file and returned `Ok`. A call that creates an entry looked at
+  the directory just above it first, so `write` and `create_dir` missed only a
+  change further up the path: `write("/a/b/f")` replaced the old file when `/a`
+  had been moved. All versions since 0.1.0 have this. A call that creates or
+  removes an entry or opens a file for writing now looks up every directory of
+  its path each time. Calls that only read still use the cache, see
+  `dir_cache_capacity`.
 - `write`, `create`, `create_dir` and other calls that create an entry could do
   so in a directory that another client had removed, and return `Ok`. The new
   entry could not be found anywhere. It took two threads of this process: one had
@@ -47,28 +50,36 @@ before, see the end of this section.
   up to 0.2.1, and with DTX in 0.2.2. A recursive removal in 0.2.2 could also
   empty the first directory and then fail with `ENOENT`. The check and the
   removal now use the same directory.
+- `remove_all` could begin again in another directory, in 0.1.0 to 0.2.1 on
+  every mount and in 0.2.2 with DTX on DAOS 2.8. It took a directory from the
+  cache, and when another client removed the entry and put a link in place of
+  this directory during the call, it removed what had the name behind the link,
+  with everything below it.
 - `rename` and `rename_dir` could mix two directories when a link or directory
   that both paths go through was replaced during the call. The entry went from
   the directory behind the old link into the one behind the new, and replaced a
   file there. `rename_dir("/p", "/p/new")` could move a new `/p` into itself,
   where no path leads to it. Versions 0.2.0 to 0.2.2 have this: without DTX for a
   file that gets a new name, with DTX for every move. The paths are now resolved
-  again, and after four attempts the call fails with `EAGAIN`.
+  again. After four attempts the call fails with `EAGAIN`.
 
 With an older version, a `dir_cache_capacity` of 0 avoids the first three of
-these. It is set when the mount is made: a connect that shares a live mount gets
-the cache of that one. For the other two, do not replace a link or directory
-while another client removes or moves entries through it. If that has happened
-during a removal that failed, look at both directories before you repeat it.
+these and the one of `remove_all`. It is set when the mount is made: a connect
+that shares a live mount gets the cache of that one. For the others, do not
+replace a link or directory while another client removes or moves entries through
+it. If that has happened during a removal that failed, look at both directories
+before you repeat it.
 
 ### Changed
 
 - A call that creates or removes an entry or opens a file for writing looks up
-  each directory of its path, with one request for each. Before, it used the
-  directory in the cache, and checked it with one request when it created an
-  entry. The difference is largest on systems that keep metadata only in memory.
+  each directory of its path, with one call to libdfs for each. Before, it used
+  the directory in the cache, and made one call to check it when it created an
+  entry.
 - A path through a symbolic link is resolved on every call, also by calls that
-  only read. Paths without links are cached for these as before.
+  only read. With a cache this can take two walks along the path, the second one
+  by libdfs, which follows the links. Paths without links are cached for calls
+  that only read, as before.
 
 ## [0.2.2] - 2026-12-31
 

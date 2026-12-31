@@ -364,10 +364,15 @@ fn dir_cache_eviction_and_stale_retry() {
         Some(libc::ESTALE)
     );
     assert_eq!(lookups(&m), before);
-    // Own remove evicts at or below the path; a recreated directory is found.
+    // Own remove evicts at or below the path: a directory that another mount
+    // makes there is looked up at once, not after a try with the old handle.
+    let other = Dfs::connect_mock_with(m.clone(), &ConnectOptions::new("other", "c")).unwrap();
     dfs.remove_dir_all("/c/d").unwrap();
-    dfs.write("/c/d/f2", b"2").unwrap();
+    other.write("/c/d/f2", b"2").unwrap();
+    let (before, ostats) = (lookups(&m), m.calls("dfs_ostat"));
     assert_eq!(dfs.read("/c/d/f2").unwrap(), b"2");
+    assert!(lookups(&m) > before);
+    assert_eq!(m.calls("dfs_ostat"), ostats);
 }
 
 /// Two mounts over one tree: B removes and recreates a directory that A has

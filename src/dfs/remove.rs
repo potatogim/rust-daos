@@ -153,6 +153,10 @@ pub(super) fn release(op: &Op<'_>, obj: ObjPtr, path: &str) -> Result<()> {
 /// that the name exists. What another client puts there between the two steps
 /// gets the group of the old file, and this answers `true`. Every flag of the
 /// call has this gap.
+///
+/// Both functions also ask for the size. For a file that has lost a part of
+/// its data this fails with `EINVAL` through a handle that was opened for
+/// reading only, but not through this one.
 pub(super) fn is_seen(op: &Op<'_>, obj: ObjPtr, path: &str) -> Result<bool> {
     let mut st = sys::zeroed_stat();
     let mut call = "dfs_ostat";
@@ -362,10 +366,18 @@ impl Dfs {
     /// group; or remove it through a mount with DTX, which does without the
     /// request.
     ///
-    /// Do not move the file either while it is removed without DTX. libdfs
-    /// empties the file first and removes the name after that: a file that
-    /// another client moves in between is empty under its new name, and the
-    /// removal returns `ENOENT`.
+    /// Do not move the file either while it is removed without DTX, and do not
+    /// use its name again. libdfs empties the file first and then removes the
+    /// name, whatever has it by then. A file that another client moves in
+    /// between is empty under its new name. The removal returns `ENOENT`, or
+    /// `Ok` after it has removed the name of an entry that came in its place,
+    /// even of a directory with entries, which no path leads to then. An error
+    /// of the servers between the two steps leaves the file empty under its
+    /// name.
+    ///
+    /// On every mount libdfs looks the name up once more to remove it, and does
+    /// not know what the call has found before. An empty directory that takes
+    /// the place of the file at that moment is removed.
     ///
     /// When another client removes the file during the call and creates it
     /// anew, a call without DTX removes the new one. When that has happened to
@@ -392,8 +404,10 @@ impl Dfs {
 
     /// Remove an empty directory. `ENOTDIR` for a file, `ENOTEMPTY` when not
     /// empty. An entry that another client creates in it during the call can
-    /// be lost, see [`Dfs`]. [`Error::Unsupported`] on a mount without DTX
-    /// when a replacing [`rename_dir`](Dfs::rename_dir) left the name, see
+    /// be lost, see [`Dfs`]. So can a file that takes the place of the
+    /// directory just before the removal: libdfs looks the name up once more
+    /// and removes a file as well. [`Error::Unsupported`] on a mount without
+    /// DTX when a replacing [`rename_dir`](Dfs::rename_dir) left the name, see
     /// [`remove_file`](Dfs::remove_file).
     pub fn remove_dir(&self, path: &str) -> Result<()> {
         self.remove_impl(path, Expect::Dir, false)
@@ -409,20 +423,25 @@ impl Dfs {
     /// whose data then takes up space in the pool under no name. It takes
     /// more requests for each entry.
     ///
-    /// An error ends the call. What was removed until then stays removed, and
-    /// the call can be repeated. [`Error::Unsupported`] when an entry can only
-    /// be removed through a mount with DTX: a file keeps its content, unless
-    /// the pool is full (see [`remove_file`](Dfs::remove_file)), but a
-    /// directory has lost its entries by then. [`Error::Closed`] when the
-    /// mount is closed meanwhile.
+    /// An error ends the call. What was removed until then stays removed. An
+    /// error can also follow a removal that is complete, when libdfs cannot
+    /// close its transaction or a handle. Look at what has the name before you
+    /// repeat the call: it can be something new. [`Error::Unsupported`] when an
+    /// entry can only be removed through a mount with DTX: a file keeps its
+    /// content, unless the pool is full (see
+    /// [`remove_file`](Dfs::remove_file)), but a directory has lost its entries
+    /// by then. [`Error::Closed`] when the mount is closed meanwhile.
     ///
     /// Other clients should leave the tree alone during the call. Where it
     /// removes the entries one by one, it looks before the removal of a
     /// directory whether the name still leads to the one it has emptied. If
     /// not, it fails with `ENOTDIR` or `ENOENT` at `path`, and lists the
-    /// directory above once more further down. What another client puts in
-    /// place of an entry between this look and the removal is removed, unless
-    /// it is a directory with entries.
+    /// directory above once more further down. A tree that another client
+    /// moves away during the call has lost entries under its new name as well.
+    /// What another client puts into the tree, or in place of an entry between
+    /// the look and the removal, can be removed too. With DTX on DAOS 2.8 this
+    /// is also true for `path` itself: a file or a whole tree that takes its
+    /// place just before the removal is removed.
     pub fn remove_dir_all(&self, path: &str) -> Result<()> {
         self.remove_impl(path, Expect::Dir, true)
     }
@@ -529,6 +548,8 @@ impl Dfs {
         // Another client may have just put something else there.
         let now_dir = mode & sys::S_IFMT == sys::S_IFDIR;
         if now_dir != is_dir {
+            // As everywhere, a failed release does not hide an error that was
+            // found before it.
             let _ = release(&op, obj, p);
             let errno = if now_dir { libc::EISDIR } else { libc::ENOTDIR };
             return Err(Error::dfs("dfs_remove", errno, p));
@@ -1238,6 +1259,9 @@ mod tests {
                 }
                 mem.lose_data();
                 assert_eq!(errno(dfs.metadata("/t/a"), "dfs_stat"), libc::EINVAL);
+                let read_only = dfs.open("/t/a").unwrap();
+                assert_eq!(errno(read_only.metadata(), "dfs_ostat"), libc::EINVAL);
+                drop(read_only);
                 let mut new = OpenOptions::new();
                 let e = dfs.open_with("/t/a", new.write(true).create_new(true));
                 assert_eq!(errno(e.map(drop), "dfs_open"), libc::EEXIST);
@@ -1355,7 +1379,8 @@ mod tests {
     /// The same when another client removes the entry after it was looked at.
     #[test]
     fn an_entry_that_goes_missing_is_reported_as_a_missing_one() {
-        let (mem, plain, dtx, _ro) = mounts(Line::V28);
+        // Without a cache, so that `dfs_lookup_rel` is only sent for the entry.
+        let (mem, plain, dtx, _ro) = mounts_caching(Line::V28, 0);
         plain.create_dir("/d").unwrap();
         for dir in [false, true] {
             if dir {

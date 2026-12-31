@@ -348,6 +348,11 @@ impl Dfs {
     /// Symbolic links in `path` are followed by the crate, also in the last
     /// component and with absolute values in any directory.
     ///
+    /// Do not let another client replace the directory during the call: libdfs
+    /// writes both values by the name, to whatever has it by then. A file gets
+    /// the chunk size recorded as its own and cannot be read correctly any
+    /// more.
+    ///
     /// The defaults of the container root cannot be changed:
     /// [`Error::Unsupported`], also through a symbolic link that leads to
     /// the root. Every mount keeps its own copy of the root's defaults,

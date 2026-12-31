@@ -110,7 +110,9 @@ fn setup() -> (Env, Dfs, String) {
         .as_nanos();
     let case = std::env::var("RUST_DAOS_CASE").unwrap();
     let base = format!("{ROOT}/{case}-{}-{nanos}", std::process::id());
-    dfs.create_dir_all(&base).unwrap();
+    dfs.create_dir_all(ROOT).unwrap();
+    // The case removes it at its end, so it must not be there already.
+    dfs.create_dir(&base).unwrap();
     (e, dfs, base)
 }
 
@@ -1594,9 +1596,9 @@ fn file_resize_and_punch() {
 }
 
 /// A link to the directory above. The native lookup cannot end on it; the
-/// calls that resolve their path in the crate follow it, and the container
-/// closes afterwards.
-fn links_to_the_parent_leave_no_handle_open() {
+/// calls that resolve their path in the crate follow it. The mount and the
+/// container can be closed afterwards.
+fn links_to_the_parent_are_followed() {
     use std::os::unix::fs::symlink;
     needs_copy();
     let (e, dfs, base) = setup();
@@ -1629,8 +1631,6 @@ fn links_to_the_parent_leave_no_handle_open() {
     let native = dfs.read_dir(&link).map(|_| ()).unwrap_err();
     println!("the native lookup on the same path: {native}");
     assert_eq!(native.raw_os_error(), Some(libc::ENOTSUP));
-    // Everything is released: the mount goes, and then the container
-    // handle.
     let container = dfs.container_handle().unwrap();
     dfs.remove_all(&base).unwrap();
     dfs.close(T).unwrap();
@@ -1696,8 +1696,8 @@ impl Drop for LocalDir {
 }
 
 /// Skip the case where [`copy_into`] cannot work, before it makes anything.
-/// `daos filesystem copy` has no option for another DAOS system in every
-/// release, and does not use it in the others.
+/// On DAOS 2.6.0 `daos filesystem copy` has no option for another DAOS system.
+/// Later releases have one, but do not use it.
 fn needs_copy() {
     if let Some(sys) = env().sys.filter(|s| s != "daos_server") {
         skip(&format!("the copy tool does not reach the system {sys}"));
@@ -1706,11 +1706,13 @@ fn needs_copy() {
 }
 
 /// Copy the local directory `src` into the directory `dir` of the test
-/// container, below its own name. What is there already stays.
+/// container, below its own name. Entries with other names stay there.
 fn copy_into(e: &Env, src: &std::path::Path, dir: &str) {
     let src = src.display().to_string();
     let dst = format!("daos://{}/{}{dir}", e.pool, e.cont);
-    let out = daos_tool(&["filesystem", "copy", "--src", &src, "--dst", &dst]);
+    // Not a reason to skip the case, which has made its directory by now.
+    let out = start_daos_tool(&["filesystem", "copy", "--src", &src, "--dst", &dst])
+        .expect("starting the daos tool");
     assert!(
         out.status.success(),
         "daos filesystem copy: {:?}\n{}{}",
@@ -3291,8 +3293,8 @@ fn main() {
         },
         case("layout_and_write_with", layout_and_write_with),
         case(
-            "links_to_the_parent_leave_no_handle_open",
-            links_to_the_parent_leave_no_handle_open,
+            "links_to_the_parent_are_followed",
+            links_to_the_parent_are_followed,
         ),
         case("file_resize_and_punch", file_resize_and_punch),
         case(

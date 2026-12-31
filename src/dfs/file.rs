@@ -260,30 +260,30 @@ impl File {
             }
             open_as(parent, name, flags)
         };
-        let open_once = || {
-            if !options.write {
-                return mount.with_parent(&op, &p, open_in);
-            }
-            let (dir, name) = mount.parent_now(&op, &p)?;
-            open_in(parent_ptr(dir.as_ref()), &name)
-        };
-        let obj = match open_once() {
-            // Parents are created only when the first attempt shows that one
-            // is missing, so the common case costs no extra calls.
-            Err(e)
-                if options.create_parents && creating && e.raw_os_error() == Some(libc::ENOENT) =>
-            {
-                let (parent, _) = path::split_parent(&p).expect("non-root path");
-                if parent == "/" {
-                    return Err(e);
+        let is_missing = |e: &Error| e.raw_os_error() == Some(libc::ENOENT);
+        let obj = if options.write {
+            let (dir, name) = match mount.parent_now(&op, &p) {
+                // Parents are created only when the lookup shows that one is
+                // missing, so the common case costs no extra calls.
+                Err(e) if options.create_parents && creating && is_missing(&e) => {
+                    let (parent, _) = path::split_parent(&p).expect("non-root path");
+                    crate::Dfs {
+                        mount: mount.clone(),
+                    }
+                    .mkdir_all(&op, parent)?;
+                    mount.parent_now(&op, &p)?
                 }
-                crate::Dfs {
-                    mount: mount.clone(),
-                }
-                .mkdir_all(&op, parent)?;
-                open_once()?
+                r => r?,
+            };
+            let parent = parent_ptr(dir.as_ref());
+            match open_in(parent, &name) {
+                // libdfs found the name taken and then free: another client
+                // has removed the file in between.
+                Err(e) if creating && is_missing(&e) => open_in(parent, &name)?,
+                r => r?,
             }
-            r => r?,
+        } else {
+            mount.with_parent(&op, &p, open_in)?
         };
         let (slot, entry) = mount.track(obj);
         drop(op);
