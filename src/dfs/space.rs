@@ -13,6 +13,7 @@
 
 use std::ffi::CStr;
 
+use super::remove::{release, then_released, Failed};
 use super::walk::object_id;
 use super::{Mount, ObjPtr, Op};
 use crate::conn::require;
@@ -55,7 +56,7 @@ pub(super) fn for_entry(
     name: &CStr,
     what: &'static str,
     path: &str,
-) -> Result<()> {
+) -> std::result::Result<(), Failed> {
     require(op.backend(), Group::Object)?;
     let dir = if parent.is_null() {
         root_id(mount, op, path)?
@@ -80,7 +81,7 @@ pub(super) fn for_entry(
         )
     };
     if rc != 0 {
-        return Err(failed(rc));
+        return Err(failed(rc).into());
     }
     let mut dkey = iov(name.to_bytes());
     let mut value = iov(&VALUE);
@@ -132,16 +133,14 @@ pub(super) fn for_entry(
         };
     }
     // SAFETY: the handle opened above, not used again.
-    let closed = unsafe { op.backend().daos_obj_close(oh, std::ptr::null_mut()) };
-    match rc {
-        0 => {}
-        rc if DerCode::from_rc(rc) == DerCode::NONEXIST => {}
-        rc => return Err(failed(rc)),
-    }
-    match closed {
+    let closed = match unsafe { op.backend().daos_obj_close(oh, std::ptr::null_mut()) } {
         0 => Ok(()),
         rc => Err(failed(rc)),
+    };
+    if rc == 0 || DerCode::from_rc(rc) == DerCode::NONEXIST {
+        return Ok(closed?);
     }
+    Err(Failed::new(failed(rc), closed))
 }
 
 /// The object id of the root directory. libdfs answers this from its mount.
@@ -163,8 +162,7 @@ fn root_id(mount: &Mount, op: &Op<'_>, path: &str) -> Result<ObjectId> {
         return Err(Error::dfs("dfs_lookup", rc, "/"));
     }
     let id = object_id(op, ObjPtr(root), path);
-    super::remove::release(op, ObjPtr(root), path)?;
-    id
+    then_released(id, release(op, ObjPtr(root), path))
 }
 
 fn iov(b: &[u8]) -> d_iov_t {

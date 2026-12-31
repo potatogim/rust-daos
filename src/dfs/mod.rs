@@ -130,12 +130,12 @@ pub struct ConnectOptions {
     /// A handle refers to a directory object, not to its path. When another
     /// process moves, removes or replaces a directory on the path, the calls
     /// that use the cache can go on with the old directory until its handle
-    /// leaves the cache, which can take as long as the mount lives. They then
-    /// find the files of the old directory under the old name, also those that
-    /// were created there since, and miss the files of the new one. So a file
-    /// that was found this way need not be the one that a call changes when it
-    /// writes to the same path or removes it. Use 0 when other processes do this
-    /// to directories that this process reads.
+    /// leaves the cache, which can take as long as the mount lives. Until then
+    /// they find the files of the old directory under the old name, also those
+    /// that were created there since, and miss the files of the new one. A write
+    /// to the same path or its removal works in the new directory, so it can
+    /// change another file than the one that was read. Use 0 when other processes
+    /// do this to directories that this process reads.
     ///
     /// Often the crate notices the change. [`Dfs::read_dir`] of a directory
     /// other than the root checks a cached handle with one `dfs_ostat`, and so
@@ -1861,7 +1861,7 @@ fn new_mount(
 /// removed or replaced since.
 ///
 /// An open [`File`] stays with its file. What is written through it after the
-/// file was removed or replaced goes to a file that no path leads to, without an
+/// file was removed or replaced can end up where no path leads to it, without an
 /// error. So the last write through every handle must have ended before a file
 /// is removed or replaced.
 ///
@@ -2255,11 +2255,11 @@ impl Dfs {
 
     /// Create a directory (mode 0755). The parent must exist; an existing
     /// entry is `EEXIST`, or `ENOSPC` in a pool without free space for
-    /// metadata (see [`OpenOptions::create_new`]). On a read-only mount the call
-    /// fails with `EPERM` when the parent was found, whether there is an entry or
-    /// not. The crate looks for the entry before it calls `dfs_mkdir`, which does
-    /// not see every existing name (see "Names that a replace leaves" at
-    /// [`rename`](Dfs::rename)).
+    /// metadata (see [`OpenOptions::create_new`]). On a writable mount the crate
+    /// looks for the entry before it calls `dfs_mkdir`, which does not see every
+    /// existing name (see "Names that a replace leaves" at
+    /// [`rename`](Dfs::rename)). On a read-only mount `dfs_mkdir` fails with
+    /// `EPERM`, whether there is an entry or not.
     pub fn create_dir(&self, path: &str) -> Result<()> {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;
@@ -2322,9 +2322,9 @@ impl Dfs {
     /// success; an existing non-directory is an error as in
     /// [`create_dir`](Dfs::create_dir). Tolerates concurrent creators, also when
     /// they use up the space of the pool. The path is resolved again for each
-    /// directory that is missing. On a read-only mount it fails with `EPERM`, also
-    /// for an existing directory other than the root; a lookup that fails on the
-    /// way to it comes first, for example with `ENOTDIR` for a file.
+    /// directory that is missing. On a read-only mount only the root is success.
+    /// Any other path is `EPERM`, unless a lookup on the way to it fails for
+    /// another reason than a missing directory, for example with `ENOTDIR`.
     pub fn create_dir_all(&self, path: &str) -> Result<()> {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;
@@ -2372,7 +2372,8 @@ impl Dfs {
         p: &str,
     ) -> Result<()> {
         let look = || remove::entry_kind(&self.mount, op, parent, name, p);
-        let full = match self.mkdir_in(op, parent, name, p, sys::OC_UNKNOWN, false) {
+        let is_full = |e: &Error| e.raw_os_error() == Some(libc::ENOSPC);
+        let (full, released) = match self.mkdir_in(op, parent, name, p, sys::OC_UNKNOWN, false) {
             Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
                 let (kind, released) = look()?;
                 if kind == FileType::Dir {
@@ -2380,16 +2381,20 @@ impl Dfs {
                 }
                 match space::for_entry(&self.mount, op, parent, name, "dfs_mkdir", p) {
                     Ok(()) => return Err(e),
-                    Err(e) => e,
+                    Err(f) if is_full(&f.error) => {
+                        let full = Error::dfs("dfs_mkdir", libc::ENOSPC, p);
+                        (full, released.and(f.passed_over()))
+                    }
+                    Err(f) => return Err(f.error),
                 }
             }
-            Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => e,
+            Err(e) if is_full(&e) => (e, Ok(())),
             r => return r,
         };
         // The servers look for free space before the name. Another client may
         // have just made the directory with the last of it.
         match look() {
-            Ok((FileType::Dir, released)) => released,
+            Ok((FileType::Dir, last)) => released.and(last),
             _ => Err(full),
         }
     }
@@ -3770,6 +3775,7 @@ mod mount_tests {
 mod link_tests {
     use super::*;
     use crate::mock::MemDfs;
+    use crate::DerCode;
 
     const LIMIT: Duration = Duration::from_secs(10);
 
@@ -4847,6 +4853,46 @@ mod link_tests {
         }
     }
 
+    /// What failed before the directory was found is reported, although another
+    /// client has made the directory.
+    #[test]
+    fn a_failure_before_the_directory_is_found_is_reported() {
+        let (mem, ours, other) = clients(&ConnectOptions::new("p", "c"));
+        let full = -DerCode::NOSPACE.0;
+        for (update, op, passed, rc, expected) in [
+            // The handle of the file that was there first.
+            (full, "dfs_release", 1, libc::EIO, libc::EIO),
+            (full, "daos_obj_close", 0, -DerCode::IO.0, libc::EIO),
+            // This is not about space.
+            (-DerCode::TIMEDOUT.0, "", 0, 0, libc::ETIMEDOUT),
+        ] {
+            other.write("/a/f", b"file").unwrap();
+            if !op.is_empty() {
+                mem.fail_nth(op, passed, rc, 1);
+            }
+            let update = mem.pause_failing("daos_obj_update", update);
+            let made = std::thread::scope(|s| {
+                let call = s.spawn(|| ours.create_dir_all("/a/f"));
+                assert!(update.wait_entered(LIMIT));
+                other.remove_file("/a/f").unwrap();
+                other.create_dir("/a/f").unwrap();
+                drop(update);
+                call.join().unwrap()
+            });
+            assert_eq!(made.unwrap_err().raw_os_error(), Some(expected), "{op}");
+            mem.clear_faults();
+            other.remove_dir("/a/f").unwrap();
+        }
+        // The first error counts, also for the handle of the root directory.
+        other.write("/f", b"file").unwrap();
+        mem.fail_next("dfs_obj2id", libc::EACCES);
+        mem.fail_nth("dfs_release", 2, libc::EIO, 1);
+        let e = ours.create_dir_all("/f").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{e}");
+        let released = mem.log_of("dfs_release");
+        assert_eq!(released.last().unwrap().returned, Some(libc::EIO));
+    }
+
     /// The link changes in every attempt.
     #[test]
     fn a_move_gives_up_when_the_link_never_stays() {
@@ -5040,8 +5086,12 @@ mod link_tests {
         assert_eq!(error.raw_os_error(), Some(libc::EACCES), "{error}");
         assert_eq!(ours.read("/a/b/f").unwrap(), b"f");
         // Without the object id the directory is looked up in the other way.
+        let whole = mem.calls("dfs_lookup");
+        ours.write("/a/b/f", b"new").unwrap();
+        let usual = mem.calls("dfs_lookup") - whole;
         mem.fail_next("dfs_obj2id", libc::EACCES);
         ours.write("/a/b/f", b"new").unwrap();
+        assert_eq!(mem.calls("dfs_lookup") - whole, 2 * usual + 1);
         mem.fail_next("dfs_obj2id", libc::EACCES);
         mem.fail_next("dfs_release", libc::EIO);
         let error = ours.write("/a/b/f", b"newer").unwrap_err();

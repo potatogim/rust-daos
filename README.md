@@ -316,7 +316,8 @@ fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
   the name. [`Dfs`][dfs] has the rule, and [`Dfs::rename`][rename] tells what a move
   can do then.
 - Before a file is removed or replaced, the last write through every open handle of
-  it must have ended. A later one returns `Ok`, and no path leads to the data.
+  it must have ended. A later one can return `Ok` although no path leads to the
+  data.
 - Replacing a file empties the old one, also for readers that have it open: they
   get no more data, and `Dfs::read` can return an empty file.
   [`Dfs::rename`][rename] has an example that publishes a file in one step, and
@@ -471,13 +472,13 @@ DFS:
   with a `..` component (see [paths][path]).
 - On DAOS 2.6 and 2.8, an entry that `rename` or `rename_dir` has put in place
   of an existing one can for some time be removed and moved only through a
-  mount with DTX. On a mount without it these calls return `Error::Unsupported`.
-  A file mostly keeps its content then, but the error does not promise it: see the
-  next item, and [`Dfs::remove_file`][remove_file]. A recursive removal ends there:
-  the entries it came to before are gone, also those of a directory put in place
-  that way. On a default dfuse mount the
-  removal of such a file returns `ENOENT` and leaves the name, but its content
-  is gone. [`Dfs::rename`][rename] says how long this was seen to last.
+  mount with DTX. On a mount without it these calls can return
+  `Error::Unsupported`. The error does not promise that a file still has its
+  content, see the next item and [`Dfs::remove_file`][remove_file]. A recursive
+  removal ends there: the entries it came to before are gone, also those of a
+  directory put in place that way. On a default dfuse mount the removal of such a
+  file returns `ENOENT` and leaves the name, but its content is gone.
+  [`Dfs::rename`][rename] says how long this was seen to last.
   The defaults of such a directory cannot be set meanwhile, on any mount:
   `set_dir_defaults`, which needs DAOS 2.6.4 or later, returns `ENOENT`, or
   `ENOSPC` in a full pool.
@@ -485,8 +486,7 @@ DFS:
   space for metadata in the pool. When it fails with `ENOSPC`, a move fails with
   it, and a removal goes on without the check: if `rename` had put the file in
   place of another one a short time before, it is emptied, its name stays, and
-  the call returns `Error::Unsupported`. The error does not tell whether the
-  file still has its content.
+  the call returns `Error::Unsupported`.
 - The same request, also made before a move without DTX, sets the owning group
   that the file had. When another client changes the group or creates a new
   entry under the name at that moment, the entry can end up with the old group.
@@ -499,7 +499,7 @@ DFS:
   on a DAOS release after 2.8.1, although the mount has DTX. Ask for
   `Consistency::Balanced` there.
 - `remove_dir_all` and `remove_all` list a tree and remove its entries one by
-  one on a mount without DTX and on DAOS 2.6. This takes longer than the
+  one on a mount without DTX and on DAOS 2.6. This takes more requests than the
   recursion of libdfs.
 - Calls that only read can miss that another process has moved, removed or
   replaced a directory of their path: they find the old files under the old name

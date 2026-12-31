@@ -251,10 +251,9 @@ impl File {
                 if let Err(e) = space::for_entry(mount, &op, parent, name, "dfs_open", &p) {
                     // Not opened in either case: another client may have
                     // created the file since.
-                    return Err(if entry_exists(mount, &op, parent, name, &p)? {
-                        e
-                    } else {
-                        Error::dfs("dfs_open", libc::ENOENT, p.as_str())
+                    return Err(match entry_exists(mount, &op, parent, name, &p) {
+                        Ok(false) => Error::dfs("dfs_open", libc::ENOENT, p.as_str()),
+                        _ => e.into(),
                     });
                 }
             }

@@ -348,11 +348,10 @@ impl Dfs {
     ///
     /// Symbolic links in `path` are followed by the crate, also in the last
     /// component and with absolute values in any directory. The path is resolved
-    /// twice. When both succeed but do not find the same, another client has
-    /// changed the path, and the call tries again, up to four times in all. Then
-    /// it fails with `EAGAIN` and has changed nothing. A lookup that fails ends
-    /// the call at once. A change that is undone between the lookups can stay
-    /// unnoticed.
+    /// twice. When the results do not fit together, another client has changed the
+    /// path, and the call begins again. After four such attempts it fails with
+    /// `EAGAIN` and has changed nothing. A change that is undone between the
+    /// lookups can stay unnoticed.
     ///
     /// Do not let another client replace the directory during the call: libdfs
     /// writes both values by the name, to whatever has it by then. A file gets

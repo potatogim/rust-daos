@@ -1803,9 +1803,15 @@ fn a_moved_directory_is_left_alone() {
     // Each call has a tree of its own: the first one that finds the new
     // directory drops the handles of the old one.
     type Call = fn(&Dfs, &str) -> daos::Result<()>;
-    let calls: [(&str, Call, &[&str]); 5] = [
+    let calls: [(&str, Call, &[&str]); 6] = [
         (
             "remove_file",
+            |d, p| d.remove_file(&format!("{p}/f")),
+            &["d"],
+        ),
+        // The old directory has a directory of this name.
+        (
+            "other_kind",
             |d, p| d.remove_file(&format!("{p}/f")),
             &["d"],
         ),
@@ -1830,13 +1836,14 @@ fn a_moved_directory_is_left_alone() {
     let other = connect_mode(&e, Consistency::Balanced);
     for (name, call, left) in calls {
         let at = |rest: &str| format!("{base}/{name}/{rest}");
-        for v in ["v1", "v2"] {
-            for file in ["f", "d/a/b"] {
+        let old = [if name == "other_kind" { "f/in" } else { "f" }, "d/a/b"];
+        for (v, files) in [("v1", old), ("v2", ["f", "d/a/b"])] {
+            for file in files {
                 let path = at(&format!("{v}/p/{file}"));
                 dfs.write(&path, v.as_bytes()).unwrap();
             }
         }
-        for file in ["f", "d/a/b"] {
+        for file in old {
             assert_eq!(dfs.read(&at(&format!("v1/p/{file}"))).unwrap(), b"v1");
         }
         for (from, to) in [("v1", "old"), ("v2", "v1")] {
@@ -1851,7 +1858,7 @@ fn a_moved_directory_is_left_alone() {
         call(&dfs, &at("v1/p")).unwrap_or_else(|e| panic!("{name}: {e}"));
 
         assert_eq!(names(&other, &at("old/p")), ["d", "f"], "{name}");
-        for file in ["f", "d/a/b"] {
+        for file in old {
             let path = at(&format!("old/p/{file}"));
             assert_eq!(other.read(&path).unwrap(), b"v1", "{name}");
         }

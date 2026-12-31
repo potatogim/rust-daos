@@ -139,26 +139,26 @@ pub(super) fn release(op: &Op<'_>, obj: ObjPtr, path: &str) -> Result<()> {
 
 /// The first result, or the failure to release a handle after it. An error is
 /// not hidden by a later one.
-fn then_released<T>(first: Result<T>, released: Result<()>) -> Result<T> {
+pub(super) fn then_released<T>(first: Result<T>, released: Result<()>) -> Result<T> {
     first.and_then(|value| released.map(|()| value))
 }
 
-/// Why an entry was not removed, and whether the handle of what has its name
-/// could be released. A call that ends here returns the error. One that goes on
-/// has to look at the other as well.
-struct Failed {
-    error: Error,
+/// Why something failed, for example the removal of an entry, and whether the
+/// handle that was open meanwhile could be released. A call that ends here
+/// returns the error. One that goes on has to look at the other as well.
+pub(super) struct Failed {
+    pub(super) error: Error,
     released: std::result::Result<(), Box<Error>>,
 }
 
 impl Failed {
-    fn new(error: Error, released: Result<()>) -> Failed {
+    pub(super) fn new(error: Error, released: Result<()>) -> Failed {
         let released = released.map_err(Box::new);
         Failed { error, released }
     }
 
     /// For a call that goes on.
-    fn passed_over(self) -> Result<()> {
+    pub(super) fn passed_over(self) -> Result<()> {
         self.released.map_err(|e| *e)
     }
 }
@@ -302,7 +302,7 @@ fn remove_entry(
 /// On a mount without DTX, what another client puts in its place meanwhile is
 /// removed as well, checked like the first one, unless a directory takes the
 /// place of something else (`EISDIR`) or the other way round (`ENOTDIR`).
-/// `EAGAIN` when there is something new after each attempt.
+/// `EAGAIN` when there is something new after each of `attempts`.
 fn remove_opened(
     mount: &Mount,
     op: &Op<'_>,
@@ -310,6 +310,7 @@ fn remove_opened(
     parent: *mut dfs_obj_t,
     name: &CStr,
     path: &str,
+    attempts: u32,
 ) -> std::result::Result<(), Failed> {
     let is_dir = |mode: u32| mode & sys::S_IFMT == sys::S_IFDIR;
     let (mut obj, mut mode) = entry;
@@ -318,19 +319,19 @@ fn remove_opened(
         return Ok(remove_entry(op, parent, name, false, path)?);
     }
     let what = "dfs_remove";
-    let mut attempts = 0;
+    let mut made = 0;
     loop {
         let refused = match (is_dir(entry.1), is_dir(mode)) {
             (false, true) => Some(libc::EISDIR),
             (true, false) => Some(libc::ENOTDIR),
-            _ if attempts == MAX_ATTEMPTS => Some(libc::EAGAIN),
+            _ if made == attempts => Some(libc::EAGAIN),
             _ => None,
         };
         if let Some(errno) = refused {
             let error = Error::dfs(what, errno, path);
             return Err(Failed::new(error, release(op, obj, path)));
         }
-        attempts += 1;
+        made += 1;
         let look = object_id(op, obj, path).and_then(|id| {
             // Only a file has content to lose; the rest can be tried.
             if mode & sys::S_IFMT != sys::S_IFREG {
@@ -343,7 +344,12 @@ fn remove_opened(
                 look => Ok((id, Some(look?))),
             }
         });
-        let (id, look) = then_released(look, release(op, obj, path))?;
+        let released = release(op, obj, path);
+        let (id, look) = match look {
+            Ok(found) => found,
+            Err(e) => return Err(Failed::new(e, released)),
+        };
+        released?;
         if matches!(look, None | Some(Look::Seen)) {
             match remove_entry(op, parent, name, false, path) {
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
@@ -478,8 +484,8 @@ impl Dfs {
     /// the place of the file at that moment is removed.
     ///
     /// When another client removes the file during the call and creates it
-    /// anew, a call without DTX can remove the new one. After four attempts it
-    /// fails with `EAGAIN`, and there is a file of this name.
+    /// anew, a call without DTX can remove the new one. It tries this with four
+    /// files at most. When it then finds yet another one, it fails with `EAGAIN`.
     ///
     /// `dfs_osetattr` writes to the metadata of the pool. In a pool without free
     /// space for it the file is removed without the check, because a removal is
@@ -527,30 +533,35 @@ impl Dfs {
     /// more requests for each entry.
     ///
     /// An error ends the call. Where the entries are removed one by one, what was
-    /// removed until then stays removed. An error can also follow a removal that
-    /// is complete, when libdfs cannot close its transaction or a handle, as for
-    /// every removal. Look at what has the name before you repeat the call: it
-    /// can be something new. [`Error::Closed`] when the mount is closed meanwhile.
+    /// removed until then stays removed, and entries that other clients remove
+    /// meanwhile are passed over. A directory that still has entries after four
+    /// listings is `ENOTEMPTY`. One that is found below itself, which a failed
+    /// [`rename`](Dfs::rename) without DTX can leave, is `ELOOP`.
+    ///
+    /// An error can also follow a removal that is complete, when libdfs cannot
+    /// close its transaction or a handle, as for every removal. Look at what has
+    /// the name before you repeat the call: it can be something new.
+    /// [`Error::Closed`] when the mount is closed meanwhile.
     ///
     /// [`Error::Unsupported`] when an entry can only be removed through a mount
-    /// with DTX. A directory has lost its entries by then. A file mostly keeps
+    /// with DTX. A directory has lost its entries by then. A file can still have
     /// its content, but the error does not promise it, see
     /// [`remove_file`](Dfs::remove_file).
     ///
-    /// Other clients must leave the tree alone during the call. What another
-    /// client puts into the tree, or in place of an entry between the look and
-    /// the removal, can be removed. With DTX on DAOS 2.8 this is also true for
-    /// `path` itself: a file or a whole tree that takes its place just before the
-    /// removal is removed.
+    /// Other clients must leave the tree and the directories above it alone
+    /// during the call. What another client puts into the tree, or in place of an
+    /// entry between the look and the removal, can be removed. This is also true
+    /// for `path` itself: for a file that takes its place just before the removal,
+    /// and with DTX on DAOS 2.8 for a whole tree.
     ///
-    /// Where the entries are removed one by one, a directory that another client
-    /// moves out of the tree can lose the entries that it had before. The call
-    /// looks whether the directories from `path` down to the one it works on
-    /// still have their places: each time it has read names, up to 1024 at once,
-    /// and before it removes an emptied directory or lists it again because of
-    /// new entries. When `path` itself does not, the call fails with `ENOTDIR` or
-    /// `ENOENT`. For one further down it goes on with the directory above, and
-    /// lists that again when it is not empty at the end.
+    /// Where the entries are removed one by one, the call goes on in a directory
+    /// that another client has moved away, and can remove the entries that it
+    /// has there, also new ones. To limit this, the call looks whether the
+    /// directories from `path` down still have their places, each time it has
+    /// read names, up to 1024 at once. When `path` itself does not, the call fails
+    /// with `ENOTDIR` or `ENOENT`. For one further down it goes on with the
+    /// directory above. It does not notice when a directory above `path` is
+    /// moved.
     pub fn remove_dir_all(&self, path: &str) -> Result<()> {
         self.remove_impl(path, Expect::Dir, true)
     }
@@ -663,7 +674,16 @@ impl Dfs {
             return then_released(refused, release(&op, obj, p));
         }
         if !one_by_one {
-            return Ok(remove_opened(mount, &op, (obj, mode), parent, &name, p)?);
+            let entry = (obj, mode);
+            return Ok(remove_opened(
+                mount,
+                &op,
+                entry,
+                parent,
+                &name,
+                p,
+                MAX_ATTEMPTS,
+            )?);
         }
         let top = self.level(&op, mount.adopt_dir(obj), name, p.to_string())?;
         drop(op);
@@ -734,9 +754,11 @@ impl Dfs {
             let asks = level.listing.asks_next();
             if let Some(entry) = level.listing.next() {
                 let entry = entry?;
-                // The directories are still in the tree now, so they were when
-                // these names were read. After a move the listing can give
-                // names that never belonged to the tree.
+                // A directory that another client has moved away can give
+                // names that never belonged to the tree. This finds a move that
+                // came before the names were read, unless more moves follow. It
+                // does not find a later one before the next names are read: a
+                // look for each entry would not close the gap either.
                 if asks && !self.end_moved(&mut levels, dir.as_ref())? {
                     continue;
                 }
@@ -754,10 +776,17 @@ impl Dfs {
                 };
                 if mode & sys::S_IFMT == sys::S_IFDIR {
                     let below = self.level(&op, mount.adopt_dir(obj), name, path)?;
+                    // A failed move without DTX can leave a directory below
+                    // itself, and the way down would have no end.
+                    if levels.iter().any(|l| l.id == below.id) {
+                        return Err(Error::dfs("dfs_remove", libc::ELOOP, below.path));
+                    }
                     levels.push(below);
                     continue;
                 }
-                match remove_opened(mount, &op, (obj, mode), parent, &name, &path) {
+                // What another client has put in the place of the entry is left
+                // to the next listing, with a new look at the directories.
+                match remove_opened(mount, &op, (obj, mode), parent, &name, &path, 1) {
                     Ok(()) => {}
                     Err(f) if changed_meanwhile(&f.error) => f.passed_over()?,
                     Err(f) => return Err(f.error),
@@ -1005,9 +1034,13 @@ mod tests {
         // directory and one more behind the listing.
         plain.write("/t/a", b"a").unwrap();
         mem.fail_nth("dfs_lookup_rel", 3, libc::ENOENT, 1);
-        // The directory is listed again as it still has the entry.
+        let checks = mem.calls("dfs_osetattr");
+        let listings = mem.calls("dfs_iterate");
         plain.remove_dir_all("/t").unwrap();
         assert!(!plain.exists("/t").unwrap());
+        // The directory was listed again as it still had the entry.
+        assert!(mem.calls("dfs_iterate") >= listings + 2);
+        assert_eq!(mem.calls("dfs_osetattr"), checks + 1);
         // Entries keep coming.
         plain.create_dir("/t").unwrap();
         mem.fail_nth("dfs_remove", 0, libc::ENOTEMPTY, MAX_LISTINGS);
@@ -1289,6 +1322,63 @@ mod tests {
         assert!(plain.exists("/f").unwrap());
     }
 
+    /// The tree is moved away while a file in it is looked at, and the name of
+    /// the file is used again there.
+    #[test]
+    fn a_new_file_in_a_directory_that_was_moved_stays() {
+        for line in [Line::V26, Line::V28] {
+            let (mem, plain, dtx, _ro) = mounts_caching(line, 0);
+            for moved in ["/t", "/t/a"] {
+                plain.write("/t/a/f", b"old").unwrap();
+                let look = mem.pause_next("dfs_ostat");
+                let removed = std::thread::scope(|s| {
+                    let removal = s.spawn(|| plain.remove_dir_all("/t"));
+                    assert!(look.wait_entered(Duration::from_secs(10)));
+                    dtx.rename_dir(moved, "/keep").unwrap();
+                    let file = "/t/a/f".replacen(moved, "/keep", 1);
+                    dtx.remove_file(&file).unwrap();
+                    dtx.write(&file, b"new").unwrap();
+                    drop(look);
+                    let removed = removal.join().unwrap();
+                    assert_eq!(dtx.read(&file).unwrap(), b"new", "{moved}");
+                    removed
+                });
+                match moved {
+                    "/t" => assert_eq!(errno(removed, "dfs_remove"), libc::ENOENT),
+                    _ => removed.unwrap(),
+                }
+                assert!(!dtx.exists("/t").unwrap());
+                dtx.remove_all("/keep").unwrap();
+            }
+        }
+    }
+
+    /// A move without DTX fails between its two steps, and the directory that
+    /// another client has put in the place of the file is below itself then.
+    #[test]
+    fn a_directory_below_itself_ends_the_removal() {
+        let (mem, plain, dtx, _ro) = mounts_caching(Line::V28, 0);
+        plain.write("/d/a/x", b"x").unwrap();
+        plain.write("/f", b"file").unwrap();
+        let moving = mem.pause_next("dfs_move");
+        std::thread::scope(|s| {
+            let call = s.spawn(|| plain.rename("/f", "/d/a/sub"));
+            assert!(moving.wait_entered(Duration::from_secs(10)));
+            dtx.remove_file("/f").unwrap();
+            dtx.rename_dir("/d", "/f").unwrap();
+            mem.fail_move_after("insert");
+            drop(moving);
+            assert_eq!(errno(call.join().unwrap(), "dfs_move"), libc::EIO);
+        });
+        assert_eq!(plain.read("/f/a/sub/a/sub/a/x").unwrap(), b"x");
+        let open = mem.open_objects();
+        // Not for ever if the call does not notice it.
+        mem.fail_nth("dfs_iterate", 20, libc::EIO, 1);
+        let removed = plain.remove_dir_all("/f");
+        assert_eq!(errno(removed, "dfs_remove"), libc::ELOOP);
+        assert_eq!(mem.open_objects(), open);
+    }
+
     /// The removal of a tree goes on after some failures. Then a handle that
     /// could not be released is what the caller hears of.
     #[test]
@@ -1304,8 +1394,16 @@ mod tests {
             plain.create_dir("/t").unwrap();
             mem.fail_nth("dfs_remove", 0, libc::ENOTEMPTY, MAX_LISTINGS);
             mem.fail_nth("dfs_release", 2 * listing, libc::EIO, 1);
+            let failed = || {
+                let log = mem.log_of("dfs_release");
+                log.iter().filter(|c| c.returned == Some(libc::EIO)).count()
+            };
+            let (before, removals) = (failed(), mem.calls("dfs_remove"));
             let e = plain.remove_dir_all("/t");
             assert_eq!(errno(e, expected.0), expected.1, "{listing}");
+            assert_eq!(failed(), before + 1, "{listing}");
+            let removals = mem.calls("dfs_remove") - removals;
+            assert_eq!(removals, u64::from(listing), "{listing}");
             mem.clear_faults();
             plain.remove_dir("/t").unwrap();
         }
@@ -1338,6 +1436,16 @@ mod tests {
             },
         );
         assert_eq!(errno(e, "dfs_release"), libc::EIO);
+        // The look at a file fails in a way that the walk passes over.
+        plain.write("/t/f", b"file").unwrap();
+        let look = mem.pause_failing("dfs_ostat", libc::EAGAIN);
+        std::thread::scope(|s| {
+            let removal = s.spawn(|| plain.remove_dir_all("/t"));
+            assert!(look.wait_entered(Duration::from_secs(10)));
+            mem.fail_next("dfs_release", libc::EIO);
+            drop(look);
+            assert_eq!(errno(removal.join().unwrap(), "dfs_release"), libc::EIO);
+        });
         plain.remove_dir_all("/t").unwrap();
         assert!(!plain.exists("/t").unwrap());
     }
