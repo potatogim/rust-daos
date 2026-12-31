@@ -41,10 +41,10 @@ impl Dfs {
     /// example with `ENOENT`. This happens with and without DTX.
     ///
     /// The two paths are resolved one after the other. When another client
-    /// replaces a symbolic link in between that both paths begin with, they
-    /// are resolved again, so that the file does not go from the directory
-    /// behind the old link to the one behind the new. After four attempts
-    /// the call fails with `EAGAIN` and has changed nothing.
+    /// replaces a symbolic link or a directory in between that both paths go
+    /// through, they are resolved again, so that the file does not go from
+    /// the directory behind the old link to the one behind the new. After
+    /// four attempts the call fails with `EAGAIN` and has changed nothing.
     ///
     /// Atomic replacement is promised only on a mount whose
     /// [`effective_consistency`](Dfs::effective_consistency) is
@@ -245,8 +245,8 @@ impl Dfs {
     /// directory, with everything below it, unreachable; it can also fail,
     /// for example with `ENOENT`. The DTX this call needs does not prevent
     /// this. Atomic replacement is promised only under that condition. A
-    /// link that is replaced while the two paths are resolved is treated as
-    /// in [`rename`](Dfs::rename).
+    /// link or a directory that is replaced while the two paths are resolved
+    /// is treated as in [`rename`](Dfs::rename).
     ///
     /// Every move between two different entries needs a mount whose
     /// [`effective_consistency`](Dfs::effective_consistency) is
@@ -310,12 +310,16 @@ fn move_entry(dfs: &Dfs, from: &str, to: &str, moved: Moved) -> Result<()> {
         let op = mount.enter()?;
         let a = Walk::resolve(mount, &op, &src, false, "rename")?;
         let b = Walk::resolve(mount, &op, &dst, false, "rename")?;
-        let result = if a.agrees_with(&b, &src, &dst) {
-            errno = libc::ENOENT;
-            check_and_move(dfs, &op, &a, &src, &b, &dst, moved)
-        } else {
-            errno = libc::EAGAIN;
-            Ok(false)
+        let result = match a.agrees_with(&b, &src, &dst) {
+            Ok(true) => {
+                errno = libc::ENOENT;
+                check_and_move(dfs, &op, &a, &src, &b, &dst, moved)
+            }
+            Ok(false) => {
+                errno = libc::EAGAIN;
+                Ok(false)
+            }
+            Err(e) => Err(e),
         };
         // Both are released whatever happened; a failed release is reported
         // only when nothing failed before it.

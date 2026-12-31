@@ -1136,13 +1136,25 @@ impl Mount {
                 return Ok((h, true));
             }
         }
+        Ok((self.new_dir_handle(op, dir, epoch)?, false))
+    }
+
+    /// Directory handle for `dir` (normalised), looked up now and cached if
+    /// it may be, see [`Mount::dir_handle`]. `epoch` is the `dir_epoch` read
+    /// before.
+    ///
+    /// For a call that has found the cached handle outdated: another thread
+    /// that looked `dir` up earlier can put the old directory into the cache
+    /// again at any time.
+    fn new_dir_handle(&self, op: &Op<'_>, dir: &str, epoch: u64) -> Result<Arc<DirHandle>> {
+        let registry = self.backend.registry();
         let found = match dir {
             _ if self.dir_cache_capacity == 0 => None,
             "/" => Some(self.lookup_dir(op, dir)?),
             _ => self.lookup_dir_without_links(op, dir),
         };
         let Some(h) = found else {
-            return Ok((self.lookup_dir(op, dir)?, false));
+            return self.lookup_dir(op, dir);
         };
         // Every handle that leaves the cache is dropped after the cache
         // lock is released: its drop may release its object.
@@ -1163,7 +1175,21 @@ impl Mount {
         };
         drop(replaced);
         drop(evicted);
-        Ok((h, false))
+        Ok(h)
+    }
+
+    /// Take `dir` out of the cache, whose handle `h` is outdated, and look it
+    /// up again.
+    fn renew_dir_handle(
+        &self,
+        op: &Op<'_>,
+        dir: &str,
+        h: Arc<DirHandle>,
+    ) -> Result<Arc<DirHandle>> {
+        drop(h);
+        self.evict(dir);
+        let epoch = self.backend.registry().dir_epoch.load(Ordering::SeqCst);
+        self.new_dir_handle(op, dir, epoch)
     }
 
     /// One `dfs_ostat` on a cached directory handle: true when the entry it
@@ -1195,10 +1221,7 @@ impl Mount {
         if self.handle_valid(op, &h) {
             return Ok((h, false));
         }
-        drop(h);
-        self.evict(dir);
-        let (h, _) = self.dir_handle(op, dir)?;
-        Ok((h, false))
+        Ok((self.renew_dir_handle(op, dir, h)?, false))
     }
 
     /// Drop cache entries at or below `dir`.
@@ -1266,9 +1289,7 @@ impl Mount {
                 if self.handle_valid(op, &h) {
                     return Err(e);
                 }
-                drop(h);
-                self.evict(parent);
-                let (h, _) = self.dir_handle(op, parent)?;
+                let h = self.renew_dir_handle(op, parent, h)?;
                 f(Some(&h), &cname)
             }
             r => r,
@@ -3909,6 +3930,133 @@ mod link_tests {
                 }
                 assert_eq!(state(other, "/v2"), second, "{what}");
             });
+        }
+    }
+
+    /// One path is the beginning of the other, and what it names is replaced
+    /// between the walks.
+    #[test]
+    fn a_move_does_not_mix_a_directory_with_its_successor() {
+        type Call = fn(&Dfs, &str, &str) -> Result<()>;
+        type Replace = fn(&Dfs);
+        let by_dir: Replace = |d| {
+            d.rename_dir("/p", "/old").unwrap();
+            d.write("/p/x", b"later").unwrap();
+        };
+        let by_empty: Replace = |d| {
+            d.rename_dir("/p", "/old").unwrap();
+            d.create_dir("/p").unwrap();
+        };
+        let by_file: Replace = |d| {
+            d.rename_dir("/p", "/old").unwrap();
+            d.write("/p", b"later").unwrap();
+        };
+        let calls: [(Call, &str, &str, Replace, &str, i32); 5] = [
+            (
+                Dfs::rename_dir,
+                "/p",
+                "/p/new",
+                by_dir,
+                "rename",
+                libc::EINVAL,
+            ),
+            (
+                Dfs::rename_dir,
+                "/p",
+                "/p/new",
+                by_empty,
+                "rename",
+                libc::EINVAL,
+            ),
+            (
+                Dfs::rename_dir,
+                "/p/d",
+                "/p",
+                by_empty,
+                "rename",
+                libc::ENOENT,
+            ),
+            (Dfs::rename, "/p/x", "/p", by_file, "rename", libc::ENOTDIR),
+            (Dfs::rename, "/p/x", "/p", by_dir, "rename", libc::EISDIR),
+        ];
+        for (call, from, to, replace, op, errno) in calls {
+            for cached in [0, 1024] {
+                let options = ConnectOptions::new("p", "c")
+                    .consistency(Consistency::Balanced)
+                    .dir_cache_capacity(cached);
+                let mem = Arc::new(MemDfs::new());
+                let ours = Dfs::connect_mock_with(mem.clone(), &options).unwrap();
+                let options = ConnectOptions::new("other", "c").consistency(Consistency::Balanced);
+                let other = Dfs::connect_mock_with(mem.clone(), &options).unwrap();
+                other.write("/p/x", b"first").unwrap();
+                other.create_dir("/p/d").unwrap();
+                let [one, two] = [mem.pause_next("dfs_lookup"), mem.pause_also("dfs_lookup")];
+                let (error, before) = std::thread::scope(|s| {
+                    let moved = s.spawn(|| call(&ours, from, to));
+                    assert!(one.wait_entered(LIMIT));
+                    drop(one);
+                    assert!(two.wait_entered(LIMIT));
+                    replace(&other);
+                    let before = state(&other, "/");
+                    drop(two);
+                    (moved.join().unwrap().unwrap_err(), before)
+                });
+                let what = format!("{from} to {to}: {error}");
+                assert_eq!(state(&other, "/"), before, "{what}");
+                match &error {
+                    Error::Dfs {
+                        op: o, errno: e, ..
+                    } => {
+                        assert_eq!((*o, *e), (op, errno), "{what}")
+                    }
+                    _ => panic!("{what}"),
+                }
+            }
+        }
+    }
+
+    /// A call that finds its cached parent outdated does not take the same
+    /// old directory from a slower thread.
+    #[test]
+    fn an_outdated_directory_does_not_come_back() {
+        type Call = fn(&Dfs) -> Result<()>;
+        let calls: [(&str, Call); 4] = [
+            ("write", |d| d.write("/p/q/new", b"data")),
+            ("create_dir", |d| d.create_dir("/p/q/new")),
+            ("remove_file", |d| d.remove_file("/p/q/f")),
+            ("read_dir", |d| {
+                let names: Vec<_> = d.read_dir("/p/q")?.map(|e| e.unwrap().path()).collect();
+                assert_eq!(names, ["/p/q/f"]);
+                Ok(())
+            }),
+        ];
+        for (name, call) in calls {
+            let (mem, ours, other) = clients(&ConnectOptions::new("p", "c"));
+            other.write("/p/q/f", b"old").unwrap();
+            std::thread::scope(|s| {
+                // Has the handle of `q` and gives back the one of `p`.
+                let slow = mem.pause_next("dfs_release");
+                let first = s.spawn(|| ours.metadata("/p/q/f").map(|_| ()));
+                assert!(slow.wait_entered(LIMIT), "{name}");
+                ours.metadata("/p/q/f").unwrap();
+                other.remove_dir_all("/p/q").unwrap();
+                other.write("/p/q/f", b"new").unwrap();
+                // Has taken the old `q` out of the cache.
+                let evicted = mem.pause_next("dfs_release");
+                let second = s.spawn(|| call(&ours));
+                assert!(evicted.wait_entered(LIMIT), "{name}");
+                drop(slow);
+                // Its directory went away during the call.
+                let _ = first.join().unwrap();
+                drop(evicted);
+                second.join().unwrap().unwrap();
+            });
+            let there = |path: &str| other.exists(path).unwrap();
+            match name {
+                "remove_file" => assert!(!there("/p/q/f")),
+                "read_dir" => {}
+                _ => assert!(there("/p/q/new"), "{name}"),
+            }
         }
     }
 

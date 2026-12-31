@@ -257,17 +257,45 @@ impl<'a> Walk<'a> {
     /// Whether the components that the paths of both walks begin with led
     /// both to the same directories. They do not when another client replaced
     /// a link or a directory on the way between the walks.
-    pub(crate) fn agrees_with(&self, other: &Walk<'_>, path: &str, other_path: &str) -> bool {
+    pub(crate) fn agrees_with(
+        &self,
+        other: &Walk<'_>,
+        path: &str,
+        other_path: &str,
+    ) -> Result<bool> {
         let same = components(path.as_bytes())
             .zip(components(other_path.as_bytes()))
             .take_while(|(a, b)| a == b)
             .count();
         // One directory more than components, the root.
-        self.reached
-            .iter()
-            .zip(&other.reached)
-            .take(same + 1)
-            .all(|(a, b)| a == b)
+        let mut both = self.reached.iter().zip(&other.reached).take(same + 1);
+        if both.any(|(a, b)| a != b) {
+            return Ok(false);
+        }
+        // The last component of one path in the middle of the other.
+        Ok(
+            self.last_is(other.reached.get(self.reached.len()), same, path)?
+                && other.last_is(self.reached.get(other.reached.len()), same, other_path)?,
+        )
+    }
+
+    /// Whether the last component of `path` is the directory `dir`, which
+    /// another walk reached by it. `true` when `path` has more than the `same`
+    /// components that both have, or `dir` is `None`: the other walk did not
+    /// pass there. A link is not followed here, and is `true` as well.
+    fn last_is(&self, dir: Option<&ObjectId>, same: usize, path: &str) -> Result<bool> {
+        let Some(dir) = dir.filter(|_| self.reached.len() == same) else {
+            return Ok(true);
+        };
+        match &self.last {
+            Last::Entry { obj, mode } => match mode & sys::S_IFMT {
+                sys::S_IFDIR => Ok(object_id(self.op, *obj, path)? == *dir),
+                sys::S_IFLNK => Ok(true),
+                _ => Ok(false),
+            },
+            Last::Absent => Ok(false),
+            Last::Parent => Ok(true),
+        }
     }
 
     /// The object ids of the directories from the root to the parent of the

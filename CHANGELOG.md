@@ -24,6 +24,14 @@ Fixes only; the API is the one of 0.2.0.
   `read_dir_plus` and `set_dir_defaults` were not affected. A path through a
   link is now resolved on every call. Paths without links are cached as
   before.
+- `write`, `create`, `create_dir` and other calls that create an entry could
+  do so in a directory that no longer had a name, and return `Ok`. The new file
+  could not be found anywhere. It took another client that removed a directory
+  and made it again, and two threads of this process: one had looked the
+  directory up before that, and put the old one back into the cache after the
+  other had found it outdated and dropped it. In the same way a call could
+  miss an entry that was there, with `ENOENT`. All versions since 0.1.0 have
+  this. The second thread now takes what it has looked up itself.
 - A removal could remove another entry than the one it had looked at.
   `remove_file`, `remove_dir` and `remove_dir_all` looked for the directory of
   the entry once to find out what the entry is and once more to remove it, and
@@ -33,15 +41,16 @@ Fixes only; the API is the one of 0.2.0.
   `remove_dir` or an empty directory for `remove_file`: on every mount up to
   0.2.1, and with DTX in 0.2.2. Now the look and the removal go by the same
   directory.
-- `rename` and `rename_dir` could take the entry from the directory behind the
-  old link and put it into the one behind the new, over a file there, when a
-  link that both paths begin with was replaced during the call. Such a pair of
-  paths is now resolved again.
+- `rename` and `rename_dir` could mix two directories when a link or directory
+  that both paths go through was replaced during the call. The entry went from
+  the directory behind the old link into the one behind the new, over a file
+  there, and `rename_dir("/p", "/p/new")` could move a new `/p` into itself,
+  where nothing reaches it. Such a pair of paths is now resolved again.
 
-With an older version, a `dir_cache_capacity` of 0 avoids the first of these. It
-counts when the mount is made: a connect that shares a live mount gets the cache
-of that one. For the other two, do not replace a link while another client
-removes or moves entries through it.
+With an older version, a `dir_cache_capacity` of 0 avoids the first two of
+these. It counts when the mount is made: a connect that shares a live mount gets
+the cache of that one. For the other two, do not replace a link or directory
+while another client removes or moves entries through it.
 
 ## [0.2.2] - 2026-12-31
 
