@@ -559,8 +559,8 @@ impl Dfs {
     /// and with DTX on DAOS 2.8 for a whole tree.
     ///
     /// Where the entries are removed one by one, the call reads up to 1024 names at
-    /// a time. Before it uses them, it looks whether the directories from `path`
-    /// down are still in their places. When `path` itself is not, the call fails
+    /// a time. Before it uses them, it checks that the directories from `path`
+    /// down are still in place. When `path` itself is not, the call fails
     /// with `ENOTDIR` or `ENOENT`. For one further down it goes on with the
     /// directory above. It can miss a move that comes later, and then removes
     /// entries from the directory at its new place, also new ones. It does not
@@ -1418,6 +1418,7 @@ mod tests {
                 assert!(look.wait_entered(wait));
                 if i == 3 {
                     assert_eq!(names()[before..], [b"t", b"a", b"b"]);
+                    let listings = mem.calls("dfs_iterate");
                     dtx.rename_dir("/t/a/b", "/t/z").unwrap();
                     dtx.remove_dir("/t/z/x").unwrap();
                     dtx.rename_dir("/t/a", "/t/z/x").unwrap();
@@ -1425,7 +1426,9 @@ mod tests {
                         let again = mem.pause_next("dfs_lookup_rel");
                         drop(look);
                         assert!(again.wait_entered(wait));
+                        // `x` is known as `a`, and not listed again.
                         assert_eq!(names().last().unwrap(), b"x");
+                        assert_eq!(mem.calls("dfs_iterate"), listings);
                         dtx.rename_dir("/t/z/x", "/t/a").unwrap();
                         dtx.rename_dir("/t/z", "/t/a/b").unwrap();
                     }
@@ -1493,9 +1496,12 @@ mod tests {
             mem.fail_nth("dfs_remove", 0, libc::ENOTEMPTY, MAX_LISTINGS);
             mem.fail_nth("dfs_release", 2 * listing, libc::EIO, 1);
             let before = mem.log_of("dfs_release").len();
-            let removals = mem.calls("dfs_remove");
+            let calls = || (mem.calls("dfs_iterate"), mem.calls("dfs_remove"));
+            let (listings, removals) = calls();
             let e = plain.remove_dir_all("/t");
             assert_eq!(errno(e, expected.0), expected.1, "{listing}");
+            let made = (calls().0 - listings, calls().1 - removals);
+            assert_eq!(made, (listing.into(), listing.into()));
             // Only the handle of the directory itself is released after it.
             let released = mem.log_of("dfs_release").split_off(before);
             let released = released
@@ -1509,8 +1515,6 @@ mod tests {
             let listed = mem.log_of("dfs_iterate").last().unwrap().cookie;
             assert_eq!(handles[last], listed, "{listing}");
             assert_ne!(handles[last - 1], listed, "{listing}");
-            let removals = mem.calls("dfs_remove") - removals;
-            assert_eq!(removals, u64::from(listing), "{listing}");
             mem.clear_faults();
             plain.remove_dir("/t").unwrap();
         }

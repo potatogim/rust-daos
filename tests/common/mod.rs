@@ -96,6 +96,11 @@ pub const fn case(name: &'static str, run: fn()) -> Case {
 /// Run the hidden case `helper_<name>` of this test binary as a subprocess
 /// with extra environment; returns true when it exits with status 0.
 pub fn run_helper(name: &str, env: &[(&str, &str)]) -> bool {
+    helper_output(name, env).is_some()
+}
+
+/// As [`run_helper`]: what the helper has printed when it exits with status 0.
+pub fn helper_output(name: &str, env: &[(&str, &str)]) -> Option<String> {
     let exe = std::env::current_exe().expect("current_exe");
     let mut cmd = Command::new(exe);
     cmd.env("RUST_DAOS_CASE", format!("helper_{name}"));
@@ -110,8 +115,9 @@ pub fn run_helper(name: &str, env: &[(&str, &str)]) -> bool {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+        return None;
     }
-    out.status.success()
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Mark the running case as skipped and exit.

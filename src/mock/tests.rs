@@ -694,8 +694,10 @@ fn directory_listing_lists_again_until_the_batch_is_full() {
     mem.list_names_twice(true);
     let mut a = new();
     assert_eq!(iterate(plain, &mut a, 1, 100).0, libc::EINVAL);
+    assert_eq!(iterate(plain, &mut a, 2, 3).0, libc::E2BIG);
+    assert_eq!(iterate(plain, &mut a, 2, 4), (0, 2));
     assert_eq!(iterate(plain, &mut a, 5, 100), (0, 4));
-    assert_eq!(iterate(plain, &mut a, 6, 12), (0, 6));
+    assert_eq!(iterate(plain, &mut a, 4, 12), (0, 4));
     assert_eq!(iterate(plain, &mut a, 100, 12), (0, 6));
     assert_eq!(iterate(plain, &mut a, 100, 100), (0, 4));
     assert!(a.is_eof());

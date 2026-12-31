@@ -1178,7 +1178,7 @@ fn rename_files_and_directories() {
 
 /// Remove the file `path` when it is there and create it when it is not, for
 /// four seconds. The number of removals, of those that came too late, and of
-/// those that found another new file at each attempt.
+/// those that ended with `EAGAIN`, as with another new file at each attempt.
 fn remove_and_create(dfs: &Dfs, path: &str) -> (u32, u32, u32) {
     let (mut removed, mut gone, mut again) = (0, 0, 0);
     let end = Instant::now() + Duration::from_secs(4);
@@ -1189,7 +1189,11 @@ fn remove_and_create(dfs: &Dfs, path: &str) -> (u32, u32, u32) {
             Err(e) if e.is_already_exists() => match dfs.remove_file(path) {
                 Ok(()) => removed += 1,
                 Err(e) if e.is_not_found() => gone += 1,
-                Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => again += 1,
+                Err(Error::Dfs {
+                    op: "dfs_remove",
+                    errno: libc::EAGAIN,
+                    ..
+                }) => again += 1,
                 Err(e) => panic!("{e}"),
             },
             Err(e) => panic!("{e}"),
@@ -1211,13 +1215,21 @@ fn clients_that_share_a_name() {
             .collect();
         running.into_iter().map(|t| t.join().unwrap()).collect()
     });
-    println!("removed, already gone, and always new, by each thread: {counts:?}");
+    println!("removed, already gone, EAGAIN, by each thread: {counts:?}");
     assert!(counts.iter().any(|(removed, ..)| *removed > 0));
-    let helper = || run_helper("remove_and_create", &[("RUST_DAOS_HELPER_PATH", &path)]);
-    thread::scope(|s| {
+    let helper = || {
+        let out = helper_output("remove_and_create", &[("RUST_DAOS_HELPER_PATH", &path)]);
+        let out = out.expect("the helper succeeds");
+        let counts = out.lines().find_map(|l| l.strip_prefix("counts "));
+        let counts = counts.expect("the helper prints its counts").split(' ');
+        counts.map(|n| n.parse().unwrap()).collect::<Vec<u32>>()
+    };
+    let counts: Vec<_> = thread::scope(|s| {
         let running: Vec<_> = (0..4).map(|_| s.spawn(helper)).collect();
-        assert!(running.into_iter().all(|t| t.join().unwrap()));
+        running.into_iter().map(|t| t.join().unwrap()).collect()
     });
+    println!("removed, already gone, EAGAIN, by each process: {counts:?}");
+    assert!(counts.iter().any(|c| c[0] > 0));
     finish(plain, &base);
 }
 
@@ -2051,11 +2063,7 @@ fn helper_remove_and_create() {
     let p = std::env::var("RUST_DAOS_HELPER_PATH").unwrap();
     let (removed, gone, again) = remove_and_create(&dfs, &p);
     dfs.close(T).unwrap();
-    println!(
-        "removed, already gone, and always new: {:?}",
-        (removed, gone, again)
-    );
-    assert!(removed + gone + again > 0);
+    println!("counts {removed} {gone} {again}");
 }
 
 fn helper_remove_recreate() {

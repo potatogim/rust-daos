@@ -1759,8 +1759,8 @@ impl MemDfs {
     }
 
     /// When set, `dfs_iterate` brings every name twice in one call, as it can
-    /// do for a directory of an erasure-code class. A call for one name is
-    /// `EINVAL` then.
+    /// do for a directory of an erasure-code class. With `size > 0`, a call for
+    /// one name returns `EINVAL` in this mode.
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn list_names_twice(&self, yes: bool) {
         self.iterate_twice.store(yes, Ordering::SeqCst);
