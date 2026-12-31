@@ -4089,8 +4089,12 @@ unsafe impl Raw for MemDfs {
                 return rc;
             }
             // The anchor moves past the whole page before the callbacks.
-            let max = (*nr - got) as usize;
-            let page = match self.listings.page(anchor, names.iter(), max, left) {
+            let copies = 1 + usize::from(self.iterate_twice.load(Ordering::SeqCst));
+            let max = (*nr - got) as usize / copies;
+            if max == 0 {
+                break;
+            }
+            let page = match self.listings.page(anchor, names.iter(), max, left / copies) {
                 Ok(page) => page,
                 Err(_) => return libc::E2BIG,
             };
@@ -4103,8 +4107,7 @@ unsafe impl Raw for MemDfs {
                     } else {
                         buf.as_ptr() as *const c_char
                     };
-                    let times = 1 + u32::from(self.iterate_twice.load(Ordering::SeqCst));
-                    for _ in 0..times {
+                    for _ in 0..copies {
                         // SAFETY: callback supplied by the crate; p is NULL (fault
                         // injection) or a NUL-terminated buffer alive for the call.
                         let rc = unsafe { op(dfs, obj, p, arg) };
@@ -4113,8 +4116,8 @@ unsafe impl Raw for MemDfs {
                         }
                     }
                 }
-                left -= n.len();
-                got += 1;
+                left -= n.len() * copies;
+                got += copies as u32;
             }
         }
         *nr = got;

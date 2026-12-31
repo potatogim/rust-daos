@@ -711,6 +711,24 @@ mod tests {
         assert_eq!((calls(&mem), left(&mem)), ((1, 1), (1, 1)));
     }
 
+    /// Names that come twice count twice for the limit of one request.
+    #[test]
+    fn names_that_come_twice_need_more_requests() {
+        let half = super::BATCH_NAMES as usize / 2;
+        let (mem, dfs) = ec_dir(numbered(half + 1));
+        mem.list_names_twice(true);
+        let before = mem.calls("dfs_iterate");
+        let mut listing = dfs.read_dir("/ec").unwrap();
+        for asked in [half, 1] {
+            assert!(listing.asks_next());
+            for _ in 0..2 * asked {
+                listing.next().unwrap().unwrap();
+            }
+        }
+        assert!(listing.next().is_none());
+        assert_eq!(mem.calls("dfs_iterate"), before + 2);
+    }
+
     #[test]
     fn directory_listing_without_progress_is_left_after_64_calls() {
         let (mem, dfs) = ec_dir(numbered(300));

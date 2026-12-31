@@ -559,8 +559,8 @@ impl Dfs {
     /// and with DTX on DAOS 2.8 for a whole tree.
     ///
     /// Where the entries are removed one by one, the call asks for up to 1024 names
-    /// at once, and looks after each request whether the directories from `path`
-    /// down still have their places. When `path` itself does not, the call fails
+    /// at once. After each request that brings some, it looks whether the
+    /// directories from `path` down still have their places. When `path` itself does not, the call fails
     /// with `ENOTDIR` or `ENOENT`. For one further down it goes on with the
     /// directory above. It can miss a move that comes later, and then removes
     /// entries from the directory at its new place, also new ones. It does not
@@ -713,16 +713,22 @@ impl Dfs {
 
     /// Look for each of `levels` in the one above it, and for the first in `dir`.
     /// The first one that is not there any more ends with all below it. `true`
-    /// when all are there. The top has no other to go on with: its error is
-    /// returned.
-    fn end_moved(&self, levels: &mut Vec<Level>, dir: Option<&Arc<DirHandle>>) -> Result<bool> {
+    /// when all are there, with the result of the release for the last look. The
+    /// top has no other to go on with: its error is returned.
+    fn end_moved(
+        &self,
+        levels: &mut Vec<Level>,
+        dir: Option<&Arc<DirHandle>>,
+    ) -> Result<(bool, Result<()>)> {
         let mount = &self.mount;
         let op = mount.enter()?;
         let mut above = dir;
         let mut there = 0;
+        let mut last = Ok(());
         for level in levels.iter() {
+            std::mem::replace(&mut last, Ok(()))?;
             match still_there(mount, &op, level, parent_ptr(above)) {
-                Ok(released) => released?,
+                Ok(released) => last = released,
                 Err(f) if there > 0 && changed_meanwhile(&f.error) => {
                     f.passed_over()?;
                     break;
@@ -737,7 +743,7 @@ impl Dfs {
         while levels.len() > there {
             self.end_level(levels.pop().expect("more than `there`"))?;
         }
-        Ok(all)
+        Ok((all, last))
     }
 
     fn end_level(&self, level: Level) -> Result<()> {
@@ -766,8 +772,12 @@ impl Dfs {
                 // came before the names were read, unless more moves follow. It
                 // does not find a later one before the next names are read: a
                 // look for each entry would not close the gap either.
-                if asks && !self.end_moved(&mut levels, dir.as_ref())? {
-                    continue;
+                if asks {
+                    let (all, released) = self.end_moved(&mut levels, dir.as_ref())?;
+                    released?;
+                    if !all {
+                        continue;
+                    }
                 }
                 let level = levels.last_mut().expect("none has ended");
                 let path = entry.path();
@@ -795,9 +805,13 @@ impl Dfs {
                     // A failed move without DTX can leave a directory below
                     // itself, and the way down would have no end. It can also
                     // have come here by a move since the last look.
-                    if met && self.end_moved(&mut levels, dir.as_ref())? {
-                        let below = levels.pop().expect("just added");
-                        return Err(Error::dfs("dfs_remove", libc::ELOOP, below.path));
+                    if met {
+                        let (all, released) = self.end_moved(&mut levels, dir.as_ref())?;
+                        if all {
+                            let below = levels.pop().expect("just added");
+                            return Err(Error::dfs("dfs_remove", libc::ELOOP, below.path));
+                        }
+                        released?;
                     }
                     continue;
                 }
@@ -1372,12 +1386,17 @@ mod tests {
         }
     }
 
-    /// A move without DTX fails between its two steps, and the directory that
-    /// another client has put in the place of the file is below itself then.
     /// Another client brings a directory that is being emptied under a name that
-    /// the call has read in one below it. It is never below itself.
+    /// the call has read in one below it. It is never below itself, also when the
+    /// other client puts it back before the call looks again.
     #[test]
     fn a_directory_that_was_moved_is_not_below_itself() {
+        for back in [false, true] {
+            moved_below_a_name(back);
+        }
+    }
+
+    fn moved_below_a_name(back: bool) {
         let (mem, plain, dtx, _ro) = mounts_caching(Line::V28, 0);
         plain.create_dir_all("/t/a/b/x").unwrap();
         let open = mem.open_objects();
@@ -1399,6 +1418,13 @@ mod tests {
                     dtx.rename_dir("/t/a/b", "/t/z").unwrap();
                     dtx.remove_dir("/t/z/x").unwrap();
                     dtx.rename_dir("/t/a", "/t/z/x").unwrap();
+                    if back {
+                        let again = mem.pause_next("dfs_lookup_rel");
+                        drop(look);
+                        assert!(again.wait_entered(wait));
+                        dtx.rename_dir("/t/z/x", "/t/a").unwrap();
+                        dtx.rename_dir("/t/z", "/t/a/b").unwrap();
+                    }
                 }
             }
             removal.join().unwrap().unwrap();
@@ -1407,6 +1433,8 @@ mod tests {
         assert_eq!(mem.open_objects(), open);
     }
 
+    /// A move without DTX fails between its two steps, and the directory that
+    /// another client has put in the place of the file is below itself then.
     #[test]
     fn a_directory_below_itself_ends_the_removal() {
         let (mem, plain, dtx, _ro) = mounts_caching(Line::V28, 0);
@@ -1429,6 +1457,17 @@ mod tests {
         let removed = plain.remove_dir_all("/f");
         assert_eq!(errno(removed, "dfs_remove"), libc::ELOOP);
         assert_eq!(mem.open_objects(), open);
+        // Four releases, and three more when the directories are looked at again.
+        // With the last look it is certain.
+        for (passed, expected) in [
+            (5, ("dfs_release", libc::EIO)),
+            (6, ("dfs_remove", libc::ELOOP)),
+        ] {
+            mem.fail_nth("dfs_release", passed, libc::EIO, 1);
+            let removed = plain.remove_dir_all("/f");
+            assert_eq!(errno(removed, expected.0), expected.1, "{passed}");
+        }
+        assert_eq!(mem.open_objects(), open + 2);
     }
 
     /// The removal of a tree goes on after some failures. Then a handle that
@@ -1452,10 +1491,15 @@ mod tests {
             assert_eq!(errno(e, expected.0), expected.1, "{listing}");
             // Only the handle of the directory itself is released after it.
             let released = mem.log_of("dfs_release").split_off(before);
-            let released: Vec<_> = released.iter().filter_map(|c| c.returned).collect();
-            let mut all = vec![0; 2 * listing as usize + 2];
-            all[2 * listing as usize] = libc::EIO;
+            let released = released
+                .iter()
+                .filter_map(|c| Some((c.returned?, c.cookie)));
+            let (released, handles): (Vec<_>, Vec<_>) = released.unzip();
+            let last = 2 * listing as usize + 1;
+            let mut all = vec![0; last + 1];
+            all[last - 1] = libc::EIO;
             assert_eq!(released, all, "{listing}");
+            assert_ne!(handles[last - 1], handles[last], "{listing}");
             let removals = mem.calls("dfs_remove") - removals;
             assert_eq!(removals, u64::from(listing), "{listing}");
             mem.clear_faults();
