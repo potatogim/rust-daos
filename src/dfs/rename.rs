@@ -791,13 +791,16 @@ mod tests {
 
         // A failed move that reached libdfs empties the caches as well.
         a.metadata("/b/sub/f").unwrap();
-        let lookups = looked_up();
+        let of_the_root = m.mem.calls("dfs_lookup");
         m.mem.fail_next("dfs_move", libc::EIO);
         assert_eq!(errno(b.rename_dir("/b", "/c"), "dfs_move"), libc::EIO);
+        assert!(
+            m.mem.calls("dfs_lookup") > of_the_root,
+            "the walks look the root up"
+        );
         let after_move = looked_up();
         a.metadata("/b/sub/f").unwrap();
         assert!(looked_up() > after_move);
-        assert!(after_move > lookups, "the walks look every directory up");
         // A refused move never reached libdfs and leaves the caches alone.
         let lookups = looked_up();
         a.metadata("/b/sub/f").unwrap();

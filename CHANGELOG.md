@@ -9,22 +9,32 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 
-A fix only; the API is the one of 0.2.0.
+Fixes only; the API is the one of 0.2.0.
 
 ### Fixed
 
 - A call through a symbolic link could go to the directory that the link led to
-  before. With `/current` leading to `/v1`, a mount that had used a path below
-  `/current` kept the handle of `/v1` in its cache. After another client had
-  replaced the link by one to `/v2`, `remove_file("/current/x")` removed
-  `/v1/x` and returned `Ok`. `remove_dir`, `remove_all`, `remove_dir_all`,
-  `write`, `create`, `writer`, `open`, `create_dir`, `create_dir_all`,
-  `read_dir`, `metadata`, `file_type` and `exists` were affected as well, on
-  every release of DAOS and in all versions of this crate; `rename`,
-  `rename_dir`, `layout`, `read_dir_plus` and `set_dir_defaults` were not. A
-  path through a link is now resolved on every call. Paths without links are
-  cached as before. With an older version set `dir_cache_capacity` to 0 where
-  links are replaced.
+  before, on every supported release of DAOS and since 0.1.0. With `/current`
+  leading to `/v1`, a mount that had used a path below `/current` kept the
+  handle of `/v1` in its cache. After another client had replaced the link by
+  one to `/v2`, `remove_file("/current/x")` removed `/v1/x` and returned `Ok`.
+  The same happened to every call that removes, opens, reads, writes or creates
+  a file, creates or lists a directory, or asks for metadata or the type of an
+  entry. `rename`, `rename_dir`, `layout`, `read_dir_plus` and
+  `set_dir_defaults` were not affected. A path through a link is now resolved
+  on every call. Paths without links are cached as before.
+
+  With an older version, set `dir_cache_capacity` to 0 where links are
+  replaced. It counts when the mount is made: a connect that shares a live
+  mount gets the cache of that one. The next item then remains.
+- `remove_file`, `remove_dir` and `remove_dir_all` looked their path up once to
+  find out whether the entry is a file or a directory, and once more to remove
+  it. When another client replaced a link on the path in between, `remove_dir`
+  and `remove_dir_all` could remove a file, and `remove_file` an empty
+  directory; in 0.2.2 only through a mount with DTX. The cache of directory
+  handles hid this in most cases. The path is now looked up once.
+  `remove_dir_all` and `remove_all` stay with the directory that they began
+  with to the end.
 
 ## [0.2.2] - 2026-12-31
 
