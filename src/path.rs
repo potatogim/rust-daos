@@ -16,7 +16,7 @@
 //!
 //! A link in the directories of a path is followed. Its value can be relative or
 //! absolute. One that leads above the root of the container is like a link whose
-//! target is missing: its lookup returns `ENOENT`. The 41st link of a path is
+//! target is missing: its lookup returns `ENOENT`. Following a 41st link returns
 //! `ELOOP`.
 //!
 //! In the last component [`read_dir`](crate::Dfs::read_dir),

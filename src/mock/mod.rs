@@ -537,6 +537,7 @@ impl State {
             let after_climb = std::mem::take(&mut climbed);
             let node = self.nodes.get(&cur.oid).ok_or(libc::ENOENT)?;
             match node.mode & sys::S_IFMT {
+                sys::S_IFDIR | sys::S_IFLNK if token == b"." => return Err(libc::ENOTSUP),
                 sys::S_IFDIR => {}
                 // Another link led to it, which was not followed further.
                 sys::S_IFLNK => return Err(libc::EINVAL),

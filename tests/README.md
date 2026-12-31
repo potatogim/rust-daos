@@ -523,8 +523,11 @@ The crate creates no symbolic links. `links_types_and_layout` (`real_daos`)
 builds a small tree with relative, absolute and dangling links in the local
 temporary directory and copies it into the test container with `daos
 filesystem copy`, which stores link values as they are. It needs the `daos`
-tool like the case above. The in-memory backend makes links through its
-`dfs_open`, which the unit tests call directly.
+tool like the case above. `links_to_the_parent_are_followed`,
+`links_that_lead_up_twice` and `a_replaced_link_leads_to_the_new_directory` copy
+trees in the same way. The second one has links by which `dfs_lookup` comes to a
+wrong directory, and the third one replaces a link of a live mount. The in-memory
+backend makes links through its `dfs_open`, which the unit tests call directly.
 
 ## Moves
 
@@ -542,6 +545,14 @@ checks that the calls that create an entry leave such an entry alone.
 `remove_dir_all_empties_every_file` (`real_daos`) removes a tree on both kinds
 of mount and looks for data that is left in the objects of its files, which the
 recursion of libdfs before DAOS 2.6.5 leaves.
+
+## Other clients
+
+In `clients_that_share_a_name` (`real_daos`) four threads and then four processes
+remove and create one name without a distributed transaction. `Ok`, `ENOENT` and
+`EAGAIN` are right for a removal, and the case prints how often each came.
+`a_moved_directory_is_left_alone` puts another directory in the place of one that
+the mount has in its cache, and checks that changes go to the new one only.
 
 ## Resizing
 

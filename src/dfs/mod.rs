@@ -3977,7 +3977,7 @@ mod link_tests {
         }
     }
 
-    /// The answers of DAOS 2.8.1 to the same calls.
+    /// DAOS 2.6.4, 2.6.5 and 2.8.0 gave these answers to the same calls.
     #[test]
     fn the_mock_follows_links_as_libdfs() {
         let (mem, dfs, _other) = clients(&ConnectOptions::new("p", "c"));
@@ -4009,17 +4009,25 @@ mod link_tests {
             ("/one/x", id("/z/x")),
             ("/a/empty", Err(libc::EIO)),
             ("/a/empty/z", Err(libc::EIO)),
+            ("/z/.", Err(libc::ENOTSUP)),
+            ("/a/./b", Err(libc::ENOTSUP)),
+            ("/z/x/.", Err(libc::ENOENT)),
         ] {
             assert_eq!(native(&mem, &dfs, path, 0), answer, "{path}");
         }
         for (path, answer) in [
             ("/one/x", Err(libc::EINVAL)),
+            ("/one/.", Err(libc::ENOTSUP)),
+            ("/one/..", Err(libc::EINVAL)),
             ("/two/x", id("/z/x")),
             ("/a/empty", Err(libc::EIO)),
         ] {
             let got = native(&mem, &dfs, path, libc::O_NOFOLLOW);
             assert_eq!(got, answer, "{path}, O_NOFOLLOW");
         }
+        // `dfs_lookup_rel`, which the crate uses.
+        let empty = dfs.layout("/a/empty").unwrap_err();
+        assert_eq!(empty.raw_os_error(), Some(libc::EIO));
         // The crate comes to the right directory by both paths.
         assert_eq!(id("/a/b/p/x"), id("/z/x"));
         assert_eq!(id("/a/b/p3/x"), id("/z/x"));
@@ -5209,8 +5217,12 @@ mod link_tests {
         for passed in 0..3 {
             mem.fail_nth("dfs_release", passed, libc::EIO, 1);
             match ours.remove_file("/l/b/f").unwrap_err() {
-                Error::Dfs { op, errno, .. } => {
-                    assert_eq!((op, errno), ("dfs_release", libc::EIO), "{passed}")
+                // With a path it is the one of the entry.
+                Error::Dfs {
+                    op, errno, path, ..
+                } => {
+                    let expected = ("dfs_release", libc::EIO, None);
+                    assert_eq!((op, errno, path), expected, "{passed}")
                 }
                 e => panic!("{passed}: {e}"),
             }

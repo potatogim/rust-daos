@@ -157,10 +157,11 @@ impl Dfs {
     ///      to one name.
     /// 2. Copy the content to a new file under a third name, close it, and
     ///    compare the copy with what you expect.
-    /// 3. If extended attributes matter, look at both names. They belong to the
-    ///    name, and the one that the move has made may not have all of them. Copy
-    ///    the ones you need, and check them on the new file. Stop if you cannot
-    ///    tell which to keep.
+    /// 3. If extended attributes matter, look up each name on its own with libdfs.
+    ///    They belong to the name, and the one that the move has made may not have
+    ///    all of them. Do not use dfuse, which can show those of one name for both.
+    ///    Copy the ones you need, and check them on the new file. Stop if you
+    ///    cannot tell which to keep.
     /// 4. Remove both old names, and only now: this empties their object.
     /// 5. Move the new file to `to`.
     ///
@@ -741,8 +742,8 @@ mod tests {
         check("absent function");
     }
 
-    /// Only the path that is given and the value of each link have a longest
-    /// length, not the path that they make together.
+    /// The path that is given and the value of each link have a length limit. The
+    /// path with its links followed has none.
     #[test]
     fn a_path_can_get_long_through_links() {
         let m = mounts();
@@ -753,12 +754,14 @@ mod tests {
         m.mem.symlink(d, "/above", &above);
         d.create_dir_all(&format!("/above/{below}")).unwrap();
         m.mem.symlink(d, &format!("/{above}/below"), &below);
-        // 5,629 bytes with the links followed.
+        // Both paths have more than 4,095 bytes with the links followed.
         d.create_dir("/above/below/d").unwrap();
         d.write("/above/below/d/f", b"ff").unwrap();
         d.rename("/above/below/d/f", "/above/below/d/g").unwrap();
         assert_eq!(d.read("/above/below/d/g").unwrap(), b"ff");
-        assert_eq!(d.read_dir("/above/below/d").unwrap().count(), 1);
+        let listed = d.read_dir("/above/below/d").unwrap().map(|e| e.unwrap());
+        let listed: Vec<_> = listed.map(|e| e.file_name().to_owned()).collect();
+        assert_eq!(listed, ["g"]);
         let (dir, file) = (d.layout("/above/below/d"), d.layout("/above/below/d/g"));
         assert_ne!(dir.unwrap().object_id, file.unwrap().object_id);
     }
