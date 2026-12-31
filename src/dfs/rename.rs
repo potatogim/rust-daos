@@ -143,20 +143,21 @@ impl Dfs {
     /// file. A `rename` that finds both names is refused with
     /// [`Error::Unsupported`] on every mount.
     ///
-    /// The two are names of one object when [`file_type`](Dfs::file_type) is a
-    /// file for both and [`layout`](Dfs::layout) has the same `object_id`.
-    /// `layout` follows a symbolic link, so it does not tell a link from a second
-    /// name. To recover, take the steps below. First finish all writes to the file,
-    /// also those through handles that are open. Until the last step is done, other
-    /// clients must leave the file, the three names, and the directories and links
-    /// of their paths alone:
+    /// To recover, first finish all writes to the file, also those through handles
+    /// that are open. From before step 1 until the end of step 5, other clients
+    /// must leave the file, the three names, and the directories and links of their
+    /// paths alone.
     ///
-    /// 1. Copy the content to a new file under a third name, close it, and
+    /// 1. Check that the two are names of one object: [`file_type`](Dfs::file_type)
+    ///    is a file for both, and [`layout`](Dfs::layout) has the same `object_id`.
+    ///    `layout` follows a symbolic link, so it does not tell a link from a
+    ///    second name.
+    /// 2. Copy the content to a new file under a third name, close it, and
     ///    compare the copy with what you expect.
-    /// 2. Give the new file the extended attributes of `from`, if they matter.
+    /// 3. Give the new file the extended attributes of `from`, if they matter.
     ///    They belong to the name, and `to` may not have all of them.
-    /// 3. Remove both old names, and only now: this empties their object.
-    /// 4. Move the new file to `to`.
+    /// 4. Remove both old names, and only now: this empties their object.
+    /// 5. Move the new file to `to`.
     ///
     /// Do this on a mount with a
     /// [`dir_cache_capacity`](crate::ConnectOptions::dir_cache_capacity) of 0
@@ -294,11 +295,11 @@ impl Dfs {
     ///   compare its object with the one you noted. For the cache of directories
     ///   see "Two names for one file".
     ///   - Only one name has the object: compare the content with what you have
-    ///     written. The object is empty when another client has removed a second
-    ///     name of it meanwhile, and there is nothing to move then. With the right
-    ///     content under the final name the move is complete. With the right
-    ///     content under the staging name, repeat the move once nothing has the
-    ///     final name: what is there now, if anything, is from another client.
+    ///     written. The file is empty when another client has removed a second
+    ///     name of it meanwhile. When the content is not the same, stop. When it
+    ///     is, the move is complete under the final name. Under the staging name,
+    ///     repeat it once nothing has the final name: what is there now, if
+    ///     anything, is from another client.
     ///   - Both have it: see "Two names for one file".
     ///   - Neither has it, or a look fails: remove nothing until you know why.
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
