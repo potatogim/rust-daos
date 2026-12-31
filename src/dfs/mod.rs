@@ -1049,9 +1049,11 @@ impl Mount {
 
     /// Look up a directory and follow the links on the way (no cache).
     ///
-    /// The links are followed here and not by `dfs_lookup`: after a `..` it can
-    /// go on from a wrong directory when another link lies before the next `..`
-    /// (seen on DAOS 2.6.0 to 2.8.1). See the test `links_that_lead_up_twice`.
+    /// The links are followed here and not by `dfs_lookup` of DAOS 2.6.0 to 2.8.1.
+    /// After a `..` it can go on from a wrong directory when another link lies
+    /// before the next `..`. It uses the handle of a file as one of a directory when
+    /// the path goes on after a link to a file. See the tests
+    /// `links_that_lead_up_twice` and `a_link_to_a_file_is_no_directory`.
     fn lookup_dir(&self, op: &Op<'_>, dir: &str) -> Result<Arc<DirHandle>> {
         const WHAT: &str = "dfs_lookup";
         let mut walk = walk::Walk::resolve(self, op, dir, true, WHAT).map_err(|e| {
@@ -3977,7 +3979,42 @@ mod link_tests {
         }
     }
 
-    /// DAOS 2.6.4, 2.6.5 and 2.8.0 gave these answers to the same calls.
+    /// The answers for a path that goes on after a link to a file are those for
+    /// the file. `dfs_lookup` damages the memory there.
+    #[test]
+    fn a_link_to_a_file_is_no_directory() {
+        for cached in [0, 1024] {
+            let options = ConnectOptions::new("p", "c").dir_cache_capacity(cached);
+            let (mem, dfs, _other) = clients(&options);
+            dfs.write("/d/file", b"content").unwrap();
+            mem.symlink(&dfs, "/d/link", "file");
+            for below in ["y", "y/z", "y/z/more"] {
+                let answers = |name: &str| {
+                    let path = format!("/d/{name}/{below}");
+                    [
+                        dfs.exists(&path).map(|there| assert!(!there)),
+                        dfs.metadata(&path).map(drop),
+                        dfs.read(&path).map(drop),
+                        dfs.read_dir(&path).map(drop),
+                        dfs.layout(&path).map(drop),
+                        dfs.write(&path, b"new"),
+                        dfs.create_dir(&path),
+                        dfs.create_dir_all(&path),
+                        dfs.remove_file(&path),
+                        dfs.remove_dir_all(&path),
+                        dfs.rename("/d/file", &path),
+                        dfs.rename(&path, "/d/new"),
+                    ]
+                    .map(|answer| answer.map_err(|e| e.raw_os_error()))
+                };
+                assert_eq!(answers("link"), answers("file"), "{below}");
+            }
+            assert_eq!(dfs.read_dir("/d").unwrap().count(), 2);
+            assert_eq!(dfs.read("/d/file").unwrap(), b"content");
+        }
+    }
+
+    /// DAOS 2.6.0, 2.6.4, 2.6.5 and 2.8.0 gave these answers to the same calls.
     #[test]
     fn the_mock_follows_links_as_libdfs() {
         let (mem, dfs, _other) = clients(&ConnectOptions::new("p", "c"));
@@ -3994,6 +4031,7 @@ mod link_tests {
             ("/a/r3", "../z"),
             ("/one", "two"),
             ("/two", "z"),
+            ("/f", "z/x"),
             ("/a/empty", ""),
         ] {
             mem.symlink(&dfs, link, value);
@@ -4012,6 +4050,15 @@ mod link_tests {
             ("/z/.", Err(libc::ENOTSUP)),
             ("/a/./b", Err(libc::ENOTSUP)),
             ("/z/x/.", Err(libc::ENOENT)),
+            ("/z/x/..", Err(libc::ENOENT)),
+            ("/z/x/y", Err(libc::ENOENT)),
+            ("/f", id("/z/x")),
+            ("/f/.", Err(libc::ENOTSUP)),
+            ("/f/..", Err(libc::ENOTSUP)),
+            ("/f/../z", Err(libc::ENOENT)),
+            ("/f/../x", id("/z/x")),
+            (&"/".repeat(4095), id("/")),
+            (&"/".repeat(4096), Err(libc::EINVAL)),
         ] {
             assert_eq!(native(&mem, &dfs, path, 0), answer, "{path}");
         }
@@ -4026,8 +4073,42 @@ mod link_tests {
             assert_eq!(got, answer, "{path}, O_NOFOLLOW");
         }
         // `dfs_lookup_rel`, which the crate uses.
-        let empty = dfs.layout("/a/empty").unwrap_err();
-        assert_eq!(empty.raw_os_error(), Some(libc::EIO));
+        match dfs.layout("/a/empty").unwrap_err() {
+            Error::Dfs { op, errno, .. } => {
+                assert_eq!((op, errno), ("dfs_lookup_rel", libc::EIO))
+            }
+            e => panic!("{e}"),
+        }
+        // Names and link values that libdfs refuses.
+        {
+            use crate::sys::api::Raw as _;
+            let op = dfs.mount.enter().unwrap();
+            let null = std::ptr::null_mut();
+            let mut obj: *mut dfs_obj_t = std::ptr::null_mut();
+            let mode = sys::S_IFLNK | 0o777;
+            let new = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+            // SAFETY: a live mount under the gate; NUL-terminated strings; an
+            // out-pointer to a local. The one handle is released once.
+            unsafe {
+                let found = mem.dfs_lookup_rel(
+                    op.dfs(),
+                    std::ptr::null_mut(),
+                    c".".as_ptr(),
+                    libc::O_RDONLY,
+                    &mut obj,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(found, Some(libc::ENOTSUP));
+                for (length, rc) in [(4096, libc::EINVAL), (4095, 0)] {
+                    let value = cstring(&"y".repeat(length)).unwrap();
+                    let (name, value) = (c"long".as_ptr(), value.as_ptr());
+                    let made = mem.dfs_open(op.dfs(), null, name, mode, new, 0, 0, value, &mut obj);
+                    assert_eq!(made, rc, "a link to {length} bytes");
+                }
+                assert_eq!(mem.dfs_release(obj), 0);
+            }
+        }
         // The crate comes to the right directory by both paths.
         assert_eq!(id("/a/b/p/x"), id("/z/x"));
         assert_eq!(id("/a/b/p3/x"), id("/z/x"));
@@ -5217,7 +5298,7 @@ mod link_tests {
         for passed in 0..3 {
             mem.fail_nth("dfs_release", passed, libc::EIO, 1);
             match ours.remove_file("/l/b/f").unwrap_err() {
-                // With a path it is the one of the entry.
+                // Only the release of `f` itself reports a path.
                 Error::Dfs {
                     op, errno, path, ..
                 } => {
@@ -5228,6 +5309,18 @@ mod link_tests {
             }
             assert_eq!(ours.read("/l/b/f").unwrap(), b"f", "{passed}");
         }
+        // The value of the link cannot be read, and then the link not released.
+        mem.fail_next("dfs_get_symlink_value", libc::EACCES);
+        mem.fail_next("dfs_release", libc::EIO);
+        let releases = mem.calls("dfs_release");
+        match ours.remove_file("/l/b/f").unwrap_err() {
+            Error::Dfs { op, errno, .. } => {
+                assert_eq!((op, errno), ("dfs_get_symlink_value", libc::EACCES))
+            }
+            e => panic!("{e}"),
+        }
+        assert!(mem.calls("dfs_release") > releases);
+        // This finds neither of the two errors again.
         ours.remove_file("/l/b/f").unwrap();
     }
 

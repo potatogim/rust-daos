@@ -22,6 +22,13 @@ Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
   since 0.1.0 left the links to it, except in `rename`, `rename_dir`, `layout`,
   `read_dir_plus` and `set_dir_defaults`. The crate now follows the links itself in
   every call. No setting of an older version avoids this.
+- A path that goes on after a symbolic link to a file could damage the memory of
+  the process. An example: `/link` leads to a file, and a call gets `/link/x/y`.
+  `dfs_lookup` of DAOS 2.6.0 to 2.8.1 then uses the handle of the file as one of a
+  directory. Most often the process crashes. The same calls as above were affected,
+  in all versions since 0.1.0. They now return an error, as for `/file/x/y`. If you
+  cannot update, do not take paths from others when the container can have such
+  links.
 - Links in the directories of a path now work in every call when they have an
   absolute value in a subdirectory, which was `EINVAL`, or end with `..`, which was
   `ENOTSUP`.

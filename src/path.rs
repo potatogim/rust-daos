@@ -29,7 +29,8 @@
 //! The crate follows the links itself, one component at a time. The lookup of
 //! libdfs refuses some of them, and it can go on in a wrong directory when several
 //! links lead up one after the other. For the same path a program that uses it can
-//! then read or change other files than this crate. The crate needs
+//! then read or change other files than this crate. It also damages the memory of
+//! the process when a path goes on after a link to a file. The crate needs
 //! `dfs_lookup_rel`, `dfs_obj2id` and `dfs_get_symlink_value` for this, which every
 //! release of DAOS from 2.6 on has.
 

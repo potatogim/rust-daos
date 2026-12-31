@@ -1845,6 +1845,47 @@ fn links_that_lead_up_twice() {
     finish(dfs, &base);
 }
 
+/// A path that goes on after a link to a file, where `dfs_lookup` damages the
+/// memory. The answers are those for the file itself.
+fn a_link_to_a_file_is_no_directory() {
+    needs_copy();
+    let (e, dfs, base) = setup();
+    let local = LocalDir::new("link-to-file");
+    let tree = local.0.join("t");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("file"), b"content").unwrap();
+    std::os::unix::fs::symlink("file", tree.join("link")).unwrap();
+    copy_into(&e, &tree, &base);
+    let at = |rest: &str| format!("{base}/t/{rest}");
+    for below in ["y", "y/z", "y/z/more"] {
+        let answers = |name: &str| {
+            let path = at(&format!("{name}/{below}"));
+            [
+                dfs.exists(&path).map(|there| assert!(!there)),
+                dfs.metadata(&path).map(drop),
+                dfs.read(&path).map(drop),
+                dfs.read_dir(&path).map(drop),
+                dfs.layout(&path).map(drop),
+                dfs.write(&path, b"new"),
+                dfs.create_dir(&path),
+                dfs.create_dir_all(&path),
+                dfs.remove_file(&path),
+                dfs.remove_dir_all(&path),
+                dfs.rename(&at("file"), &path),
+                dfs.rename(&path, &at("new")),
+            ]
+            .map(|answer| answer.map_err(|e| e.raw_os_error()))
+        };
+        let (link, file) = (answers("link"), answers("file"));
+        println!("{below}: {link:?}");
+        assert_eq!(link, file, "{below}");
+        assert!(link[1..].iter().all(|answer| answer.is_err()));
+    }
+    assert_eq!(sorted_names(&dfs, &at("")), ["file", "link"]);
+    assert_eq!(dfs.read(&at("file")).unwrap(), b"content");
+    finish(dfs, &base);
+}
+
 /// Another process moves a directory away and puts another one in its place,
 /// while this one has handles of the old directories in its cache.
 fn a_moved_directory_is_left_alone() {
@@ -3430,6 +3471,11 @@ fn main() {
         Case {
             name: "links_that_lead_up_twice",
             run: links_that_lead_up_twice,
+            env: &[("DFS_USE_DTX", None)],
+        },
+        Case {
+            name: "a_link_to_a_file_is_no_directory",
+            run: a_link_to_a_file_is_no_directory,
             env: &[("DFS_USE_DTX", None)],
         },
         Case {

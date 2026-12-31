@@ -535,14 +535,15 @@ impl State {
             .peekable();
         while let Some(token) = tokens.next() {
             let after_climb = std::mem::take(&mut climbed);
+            // libdfs refuses the name before it looks into the directory.
+            if token == b"." {
+                return Err(libc::ENOTSUP);
+            }
             let node = self.nodes.get(&cur.oid).ok_or(libc::ENOENT)?;
-            match node.mode & sys::S_IFMT {
-                sys::S_IFDIR | sys::S_IFLNK if token == b"." => return Err(libc::ENOTSUP),
-                sys::S_IFDIR => {}
-                // Another link led to it, which was not followed further.
-                sys::S_IFLNK => return Err(libc::EINVAL),
-                // As libdfs, which does not answer `ENOTDIR` here.
-                _ => return Err(libc::ENOENT),
+            let kind = node.mode & sys::S_IFMT;
+            // Another link led to this one, which was not followed further.
+            if kind == sys::S_IFLNK {
+                return Err(libc::EINVAL);
             }
             if token == b".." {
                 if cur.oid == ROOT {
@@ -559,12 +560,19 @@ impl State {
                 climbed = true;
                 continue;
             }
+            // libdfs uses the handle of a file as one of a directory here, which
+            // damages the memory.
+            assert_eq!(kind, sys::S_IFDIR, "a lookup below a link to a file");
             let child = *node.children.get(token).ok_or(libc::ENOENT)?;
             let entry = self.nodes.get(&child).ok_or(libc::ENOENT)?;
             let last = tokens.peek().is_none();
             let is_link = entry.mode & sys::S_IFMT == sys::S_IFLNK;
             if is_link && entry.link.is_empty() {
                 return Err(libc::EIO);
+            }
+            if entry.mode & sys::S_IFMT == sys::S_IFREG && !last {
+                // As libdfs, which does not answer `ENOTDIR` here.
+                return Err(libc::ENOENT);
             }
             if is_link && (!last || follow_last) {
                 if after_climb && entry.link.starts_with(b"..") {
@@ -3783,7 +3791,7 @@ unsafe impl Raw for MemDfs {
         }
         // SAFETY: NUL-terminated path from the caller.
         let p = unsafe { CStr::from_ptr(path) }.to_bytes().to_vec();
-        if p.first() != Some(&b'/') {
+        if p.first() != Some(&b'/') || p.len() >= sys::DFS_MAX_PATH {
             return libc::EINVAL;
         }
         let st = self.state.lock().unwrap();
@@ -3870,11 +3878,14 @@ unsafe impl Raw for MemDfs {
             if value.is_null() {
                 return libc::EINVAL;
             }
+            // SAFETY: NUL-terminated value from the caller.
+            let value = unsafe { CStr::from_ptr(value) }.to_bytes();
+            if value.len() >= sys::DFS_MAX_PATH {
+                return libc::EINVAL;
+            }
             if existing.is_some() {
                 return libc::EEXIST;
             }
-            // SAFETY: NUL-terminated value from the caller.
-            let value = unsafe { CStr::from_ptr(value) }.to_bytes();
             st.add(dir, name, mode, value, 0, 0)
         } else {
             match existing {
@@ -4352,6 +4363,9 @@ unsafe impl Raw for MemDfs {
                 .lock()
                 .unwrap()
                 .push((name.to_vec(), flags, stbuf.is_null()));
+            if name == b"." {
+                return libc::ENOTSUP;
+            }
             let child = match st.child(dir, name) {
                 Some(oid) => oid,
                 None => return libc::ENOENT,
