@@ -1177,9 +1177,10 @@ fn rename_files_and_directories() {
 }
 
 /// Remove the file `path` when it is there and create it when it is not, for
-/// four seconds. The number of removals, and of those that came too late.
-fn remove_and_create(dfs: &Dfs, path: &str) -> (u32, u32) {
-    let (mut removed, mut gone) = (0, 0);
+/// four seconds. The number of removals, of those that came too late, and of
+/// those that found another new file at each attempt.
+fn remove_and_create(dfs: &Dfs, path: &str) -> (u32, u32, u32) {
+    let (mut removed, mut gone, mut again) = (0, 0, 0);
     let end = Instant::now() + Duration::from_secs(4);
     while Instant::now() < end {
         let mut new = OpenOptions::new();
@@ -1188,12 +1189,13 @@ fn remove_and_create(dfs: &Dfs, path: &str) -> (u32, u32) {
             Err(e) if e.is_already_exists() => match dfs.remove_file(path) {
                 Ok(()) => removed += 1,
                 Err(e) if e.is_not_found() => gone += 1,
+                Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => again += 1,
                 Err(e) => panic!("{e}"),
             },
             Err(e) => panic!("{e}"),
         }
     }
-    (removed, gone)
+    (removed, gone, again)
 }
 
 /// Clients without a transaction that keep removing and creating one name: an
@@ -1209,8 +1211,8 @@ fn clients_that_share_a_name() {
             .collect();
         running.into_iter().map(|t| t.join().unwrap()).collect()
     });
-    println!("removed, and already gone, by each thread: {counts:?}");
-    assert!(counts.iter().any(|(removed, _)| *removed > 0));
+    println!("removed, already gone, and always new, by each thread: {counts:?}");
+    assert!(counts.iter().any(|(removed, ..)| *removed > 0));
     let helper = || run_helper("remove_and_create", &[("RUST_DAOS_HELPER_PATH", &path)]);
     thread::scope(|s| {
         let running: Vec<_> = (0..4).map(|_| s.spawn(helper)).collect();
@@ -2047,9 +2049,13 @@ fn helper_remove_and_create() {
     let dfs = connect(&e, false);
     assert_eq!(dfs.effective_consistency(), EffectiveConsistency::NoDtx);
     let p = std::env::var("RUST_DAOS_HELPER_PATH").unwrap();
-    let (removed, gone) = remove_and_create(&dfs, &p);
+    let (removed, gone, again) = remove_and_create(&dfs, &p);
     dfs.close(T).unwrap();
-    assert!(removed + gone > 0);
+    println!(
+        "removed, already gone, and always new: {:?}",
+        (removed, gone, again)
+    );
+    assert!(removed + gone + again > 0);
 }
 
 fn helper_remove_recreate() {

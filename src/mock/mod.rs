@@ -1174,23 +1174,24 @@ impl MemDfs {
     /// of test builds.
     fn logged(&self, op: &'static str, cookie: u64, f: impl FnOnce() -> c_int) -> c_int {
         #[cfg(all(test, feature = "mock"))]
-        let note = |returned| {
-            self.log.lock().unwrap().push(Logged {
-                op,
-                cookie,
-                thread: std::thread::current().id(),
-                thread_name: std::thread::current().name().map(str::to_string),
-                returned,
-            })
-        };
-        #[cfg(all(test, feature = "mock"))]
-        note(None);
+        self.note(op, cookie, None);
         let rc = f();
         #[cfg(all(test, feature = "mock"))]
-        note(Some(rc));
+        self.note(op, cookie, Some(rc));
         #[cfg(not(all(test, feature = "mock")))]
         let _ = (op, cookie);
         rc
+    }
+
+    #[cfg(all(test, feature = "mock"))]
+    fn note(&self, op: &'static str, cookie: u64, returned: Option<c_int>) {
+        self.log.lock().unwrap().push(Logged {
+            op,
+            cookie,
+            thread: std::thread::current().id(),
+            thread_name: std::thread::current().name().map(str::to_string),
+            returned,
+        });
     }
 
     /// The whole call log so far.
@@ -1758,7 +1759,8 @@ impl MemDfs {
     }
 
     /// When set, `dfs_iterate` brings every name twice in one call, as it can
-    /// do for a directory of an erasure-code class.
+    /// do for a directory of an erasure-code class. A call for one name is
+    /// `EINVAL` then.
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn list_names_twice(&self, yes: bool) {
         self.iterate_twice.store(yes, Ordering::SeqCst);
@@ -4042,6 +4044,8 @@ unsafe impl Raw for MemDfs {
         op: dfs_filler_cb_t,
         arg: *mut c_void,
     ) -> c_int {
+        #[cfg(all(test, feature = "mock"))]
+        self.note("dfs_iterate", obj as u64, None);
         if let Some(rc) = self.enter("dfs_iterate") {
             return rc;
         }
@@ -4079,6 +4083,10 @@ unsafe impl Raw for MemDfs {
         if size == 0 || *nr == 0 {
             return 0;
         }
+        let copies = 1 + usize::from(self.iterate_twice.load(Ordering::SeqCst));
+        if (*nr as usize) < copies {
+            return libc::EINVAL;
+        }
         let null_name = self.iterate_null_name.load(Ordering::SeqCst);
         let mut left = size;
         let mut got = 0u32;
@@ -4089,12 +4097,16 @@ unsafe impl Raw for MemDfs {
                 return rc;
             }
             // The anchor moves past the whole page before the callbacks.
-            let copies = 1 + usize::from(self.iterate_twice.load(Ordering::SeqCst));
             let max = (*nr - got) as usize / copies;
             if max == 0 {
                 break;
             }
-            let page = match self.listings.page(anchor, names.iter(), max, left / copies) {
+            // With memory attached a key must leave a byte: see `page`.
+            let room = match anchor.da_sub_anchors {
+                0 => left / copies,
+                _ => left.div_ceil(copies),
+            };
+            let page = match self.listings.page(anchor, names.iter(), max, room) {
                 Ok(page) => page,
                 Err(_) => return libc::E2BIG,
             };

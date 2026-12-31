@@ -690,6 +690,21 @@ fn directory_listing_lists_again_until_the_batch_is_full() {
     assert_eq!(iterate(ec, &mut a, 6, 100), (0, 6));
     assert_eq!((mem.attached_listings(), a.is_eof()), (0, false));
     mem.set_ec_group_keys(None);
+    // A name that comes twice counts twice, for the number and for the bytes.
+    mem.list_names_twice(true);
+    let mut a = new();
+    assert_eq!(iterate(plain, &mut a, 1, 100).0, libc::EINVAL);
+    assert_eq!(iterate(plain, &mut a, 5, 100), (0, 4));
+    assert_eq!(iterate(plain, &mut a, 6, 12), (0, 6));
+    assert_eq!(iterate(plain, &mut a, 100, 12), (0, 6));
+    assert_eq!(iterate(plain, &mut a, 100, 100), (0, 4));
+    assert!(a.is_eof());
+    let mut a = new();
+    assert_eq!(iterate(ec, &mut a, 2, 4).0, libc::E2BIG);
+    assert_eq!(iterate(ec, &mut a, 2, 5), (0, 2));
+    assert_eq!(iterate(ec, &mut a, 100, 100), (0, 18));
+    assert_eq!(mem.attached_listings(), 0);
+    mem.list_names_twice(false);
     // The first call attaches and fails.
     mem.fail_first_list_attached(libc::EIO);
     let mut a = new();
