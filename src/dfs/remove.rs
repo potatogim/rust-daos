@@ -20,6 +20,7 @@
 //! [`entry_exists`] looks before a creation, and [`is_seen`] uses the second
 //! kind to find out before the third.
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
@@ -443,6 +444,8 @@ struct Level {
     name: CString,
     path: String,
     listings: u32,
+    /// The names that were worked on since `listing` last asked for some.
+    taken: HashSet<CString>,
 }
 
 impl Dfs {
@@ -536,7 +539,9 @@ impl Dfs {
     /// removed until then stays removed, and entries that other clients remove
     /// meanwhile are passed over. A directory that still has entries after four
     /// listings is `ENOTEMPTY`. One that is found below itself, which a failed
-    /// [`rename`](Dfs::rename) without DTX can leave, is `ELOOP`.
+    /// [`rename`](Dfs::rename) without DTX can leave, is `ELOOP`. With DTX on DAOS
+    /// 2.8 libdfs does not notice such a directory, and the process can run out of
+    /// stack.
     ///
     /// An error can also follow a removal that is complete, when libdfs cannot
     /// close its transaction or a handle, as for every removal. Look at what has
@@ -544,9 +549,8 @@ impl Dfs {
     /// [`Error::Closed`] when the mount is closed meanwhile.
     ///
     /// [`Error::Unsupported`] when an entry can only be removed through a mount
-    /// with DTX. A directory has lost its entries by then. A file can still have
-    /// its content, but the error does not promise it, see
-    /// [`remove_file`](Dfs::remove_file).
+    /// with DTX. A directory has lost its entries by then. The error says nothing
+    /// about the content of a file, see [`remove_file`](Dfs::remove_file).
     ///
     /// Other clients must leave the tree and the directories above it alone
     /// during the call. What another client puts into the tree, or in place of an
@@ -554,14 +558,13 @@ impl Dfs {
     /// for `path` itself: for a file that takes its place just before the removal,
     /// and with DTX on DAOS 2.8 for a whole tree.
     ///
-    /// Where the entries are removed one by one, the call goes on in a directory
-    /// that another client has moved away, and can remove the entries that it
-    /// has there, also new ones. To limit this, the call looks whether the
-    /// directories from `path` down still have their places, each time it has
-    /// read names, up to 1024 at once. When `path` itself does not, the call fails
+    /// Where the entries are removed one by one, the call asks for up to 1024 names
+    /// at once, and looks after each request whether the directories from `path`
+    /// down still have their places. When `path` itself does not, the call fails
     /// with `ENOTDIR` or `ENOENT`. For one further down it goes on with the
-    /// directory above. It does not notice when a directory above `path` is
-    /// moved.
+    /// directory above. It can miss a move that comes later, and then removes
+    /// entries from the directory at its new place, also new ones. It does not
+    /// notice when a directory above `path` is moved.
     pub fn remove_dir_all(&self, path: &str) -> Result<()> {
         self.remove_impl(path, Expect::Dir, true)
     }
@@ -704,6 +707,7 @@ impl Dfs {
             name,
             path,
             listings: 1,
+            taken: HashSet::new(),
         })
     }
 
@@ -754,6 +758,9 @@ impl Dfs {
             let asks = level.listing.asks_next();
             if let Some(entry) = level.listing.next() {
                 let entry = entry?;
+                if asks {
+                    level.taken.clear();
+                }
                 // A directory that another client has moved away can give
                 // names that never belonged to the tree. This finds a move that
                 // came before the names were read, unless more moves follow. It
@@ -766,22 +773,32 @@ impl Dfs {
                 let path = entry.path();
                 let name = CString::new(entry.file_name().as_bytes())
                     .map_err(|_| Error::InvalidArgument("the entry name contains a NUL byte"))?;
+                // One request can bring a name twice when the directory has an
+                // erasure-code class. It can lead to something new by now, which
+                // is left to the next request and its look at the directories.
+                if !level.taken.insert(name.clone()) {
+                    continue;
+                }
                 let op = mount.enter()?;
                 let parent = level.dir.obj.0;
                 let (obj, mode) = match open_entry(mount, &op, parent, &name, &path) {
                     Ok(found) => found,
-                    // Removed by another client, or listed twice.
+                    // Removed by another client, or listed again.
                     Err(e) if gone(&e) => continue,
                     Err(e) => return Err(e),
                 };
                 if mode & sys::S_IFMT == sys::S_IFDIR {
                     let below = self.level(&op, mount.adopt_dir(obj), name, path)?;
+                    drop(op);
+                    let met = levels.iter().any(|l| l.id == below.id);
+                    levels.push(below);
                     // A failed move without DTX can leave a directory below
-                    // itself, and the way down would have no end.
-                    if levels.iter().any(|l| l.id == below.id) {
+                    // itself, and the way down would have no end. It can also
+                    // have come here by a move since the last look.
+                    if met && self.end_moved(&mut levels, dir.as_ref())? {
+                        let below = levels.pop().expect("just added");
                         return Err(Error::dfs("dfs_remove", libc::ELOOP, below.path));
                     }
-                    levels.push(below);
                     continue;
                 }
                 // What another client has put in the place of the entry is left
@@ -1326,8 +1343,10 @@ mod tests {
     /// the file is used again there.
     #[test]
     fn a_new_file_in_a_directory_that_was_moved_stays() {
-        for line in [Line::V26, Line::V28] {
+        for (line, twice) in [(Line::V26, false), (Line::V28, false), (Line::V28, true)] {
             let (mem, plain, dtx, _ro) = mounts_caching(line, 0);
+            // Every name comes twice, as from an erasure-coded directory.
+            mem.list_names_twice(twice);
             for moved in ["/t", "/t/a"] {
                 plain.write("/t/a/f", b"old").unwrap();
                 let look = mem.pause_next("dfs_ostat");
@@ -1340,7 +1359,7 @@ mod tests {
                     dtx.write(&file, b"new").unwrap();
                     drop(look);
                     let removed = removal.join().unwrap();
-                    assert_eq!(dtx.read(&file).unwrap(), b"new", "{moved}");
+                    assert_eq!(dtx.read(&file).unwrap(), b"new", "{moved} {twice}");
                     removed
                 });
                 match moved {
@@ -1355,6 +1374,39 @@ mod tests {
 
     /// A move without DTX fails between its two steps, and the directory that
     /// another client has put in the place of the file is below itself then.
+    /// Another client brings a directory that is being emptied under a name that
+    /// the call has read in one below it. It is never below itself.
+    #[test]
+    fn a_directory_that_was_moved_is_not_below_itself() {
+        let (mem, plain, dtx, _ro) = mounts_caching(Line::V28, 0);
+        plain.create_dir_all("/t/a/b/x").unwrap();
+        let open = mem.open_objects();
+        let wait = Duration::from_secs(10);
+        let mut listing = mem.pause_next("dfs_iterate");
+        std::thread::scope(|s| {
+            let removal = s.spawn(|| plain.remove_dir_all("/t"));
+            for _ in 1..3 {
+                assert!(listing.wait_entered(wait));
+                listing = mem.pause_next("dfs_iterate");
+            }
+            assert!(listing.wait_entered(wait));
+            // The look at `t`, `a` and `b`, and then the lookup of `x`.
+            let looks = [(); 4].map(|()| mem.pause_also("dfs_lookup_rel"));
+            drop(listing);
+            for (i, look) in looks.into_iter().enumerate() {
+                assert!(look.wait_entered(wait));
+                if i == 3 {
+                    dtx.rename_dir("/t/a/b", "/t/z").unwrap();
+                    dtx.remove_dir("/t/z/x").unwrap();
+                    dtx.rename_dir("/t/a", "/t/z/x").unwrap();
+                }
+            }
+            removal.join().unwrap().unwrap();
+        });
+        assert!(!dtx.exists("/t").unwrap());
+        assert_eq!(mem.open_objects(), open);
+    }
+
     #[test]
     fn a_directory_below_itself_ends_the_removal() {
         let (mem, plain, dtx, _ro) = mounts_caching(Line::V28, 0);
@@ -1394,14 +1446,16 @@ mod tests {
             plain.create_dir("/t").unwrap();
             mem.fail_nth("dfs_remove", 0, libc::ENOTEMPTY, MAX_LISTINGS);
             mem.fail_nth("dfs_release", 2 * listing, libc::EIO, 1);
-            let failed = || {
-                let log = mem.log_of("dfs_release");
-                log.iter().filter(|c| c.returned == Some(libc::EIO)).count()
-            };
-            let (before, removals) = (failed(), mem.calls("dfs_remove"));
+            let before = mem.log_of("dfs_release").len();
+            let removals = mem.calls("dfs_remove");
             let e = plain.remove_dir_all("/t");
             assert_eq!(errno(e, expected.0), expected.1, "{listing}");
-            assert_eq!(failed(), before + 1, "{listing}");
+            // Only the handle of the directory itself is released after it.
+            let released = mem.log_of("dfs_release").split_off(before);
+            let released: Vec<_> = released.iter().filter_map(|c| c.returned).collect();
+            let mut all = vec![0; 2 * listing as usize + 2];
+            all[2 * listing as usize] = libc::EIO;
+            assert_eq!(released, all, "{listing}");
             let removals = mem.calls("dfs_remove") - removals;
             assert_eq!(removals, u64::from(listing), "{listing}");
             mem.clear_faults();

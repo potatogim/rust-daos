@@ -704,6 +704,7 @@ pub struct MemDfs {
     events: Arc<events::Events>,
     iterate_stall: AtomicBool,
     iterate_null_name: AtomicBool,
+    iterate_twice: AtomicBool,
     /// Every call, counted before any lock of the backend is taken.
     #[cfg(all(test, feature = "mock"))]
     total: std::sync::atomic::AtomicU64,
@@ -853,6 +854,7 @@ impl MemDfs {
             events: Arc::default(),
             iterate_stall: AtomicBool::new(false),
             iterate_null_name: AtomicBool::new(false),
+            iterate_twice: AtomicBool::new(false),
             #[cfg(all(test, feature = "mock"))]
             total: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, feature = "mock"))]
@@ -1753,6 +1755,13 @@ impl MemDfs {
     /// library), which makes the crate's callback panic internally.
     pub fn set_iterate_null_name(&self, yes: bool) {
         self.iterate_null_name.store(yes, Ordering::SeqCst);
+    }
+
+    /// When set, `dfs_iterate` brings every name twice in one call, as it can
+    /// do for a directory of an erasure-code class.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn list_names_twice(&self, yes: bool) {
+        self.iterate_twice.store(yes, Ordering::SeqCst);
     }
 
     /// As `enter`, for a call in transaction `th`: an injected
@@ -4094,11 +4103,14 @@ unsafe impl Raw for MemDfs {
                     } else {
                         buf.as_ptr() as *const c_char
                     };
-                    // SAFETY: callback supplied by the crate; p is NULL (fault
-                    // injection) or a NUL-terminated buffer alive for the call.
-                    let rc = unsafe { op(dfs, obj, p, arg) };
-                    if rc != 0 {
-                        return rc; // like DFS: *nr is not updated
+                    let times = 1 + u32::from(self.iterate_twice.load(Ordering::SeqCst));
+                    for _ in 0..times {
+                        // SAFETY: callback supplied by the crate; p is NULL (fault
+                        // injection) or a NUL-terminated buffer alive for the call.
+                        let rc = unsafe { op(dfs, obj, p, arg) };
+                        if rc != 0 {
+                            return rc; // like DFS: *nr is not updated
+                        }
                     }
                 }
                 left -= n.len();
