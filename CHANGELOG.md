@@ -9,48 +9,66 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 
-Fixes only; the API is the one of 0.2.0.
+Fixes only; the public API is unchanged from 0.2.0. Some calls take longer than
+before, see the end of this section.
 
 ### Fixed
 
 - A call through a symbolic link could go to the directory that the link led to
-  before, on every supported release of DAOS and since 0.1.0. With `/current`
-  leading to `/v1`, a mount that had used a path below `/current` kept the
-  handle of `/v1` in its cache. After another client had replaced the link by
-  one to `/v2`, `remove_file("/current/x")` removed `/v1/x` and returned `Ok`.
-  The same happened to every call that removes a file or a directory, opens,
-  reads, writes or creates a file, creates or lists a directory, or asks for
-  metadata or the type of an entry. `rename`, `rename_dir`, `layout`,
-  `read_dir_plus` and `set_dir_defaults` were not affected. A path through a
-  link is now resolved on every call. Paths without links are cached as
-  before.
-- `write`, `create`, `create_dir` and other calls that create an entry could
-  do so in a directory that no longer had a name, and return `Ok`. The new file
-  could not be found anywhere. It took another client that removed a directory
-  and made it again, and two threads of this process: one had looked the
-  directory up before that, and put the old one back into the cache after the
-  other had found it outdated and dropped it. In the same way a call could
-  miss an entry that was there, with `ENOENT`. All versions since 0.1.0 have
-  this. The second thread now takes what it has looked up itself.
-- A removal could remove another entry than the one it had looked at.
+  before, on every supported release of DAOS and since 0.1.0. An example: a
+  mount had read `/current/x` while `/current` led to `/v1`, and kept the handle
+  of `/v1` in its cache. After another client had replaced the link by one to
+  `/v2`, `remove_file("/current/x")` removed `/v1/x` and returned `Ok`. The same
+  happened to every call that removes a file or a directory, opens, reads, writes
+  or creates a file, creates or lists a directory, or asks for metadata, the type
+  or the existence of an entry. `rename`, `rename_dir`, `layout`, `read_dir_plus`
+  and `set_dir_defaults` were not affected. A directory that was reached through
+  a link is no longer kept in the cache.
+- After another process had moved a directory and put another one in its place,
+  the same calls went on in the old directory: `remove_file` removed the old file
+  and `write` replaced its content. The documentation of `dir_cache_capacity`
+  named this. All versions since 0.1.0 have it. A call that creates or removes an
+  entry or opens a file for writing now resolves its path every time. Calls that
+  only read still use the cache, see `dir_cache_capacity`.
+- `write`, `create`, `create_dir` and other calls that create an entry could do
+  so in a directory that another client had removed, and return `Ok`. The new
+  entry could not be found anywhere. It took two threads of this process: one had
+  looked the directory up before, and put it back into the cache after the other
+  had found it outdated and dropped it. In the same way `read_dir` could return an
+  empty list, and other calls `ENOENT`, for a directory that had been made again.
+  All versions since 0.1.0 have this.
+- A removal could delete a different entry from the one it had checked.
   `remove_file`, `remove_dir` and `remove_dir_all` looked for the directory of
-  the entry once to find out what the entry is and once more to remove it, and
-  so did `remove_all` in 0.2.2, except with DTX on DAOS 2.8. When another
-  client replaced a link on the path in between, the entry of that name in the
-  other directory was removed. It could even be of another kind, a file for
-  `remove_dir` or an empty directory for `remove_file`: on every mount up to
-  0.2.1, and with DTX in 0.2.2. Now the look and the removal go by the same
-  directory.
+  the entry once to check the entry and once more to remove it, and so did
+  `remove_all` in 0.2.2, except with DTX on DAOS 2.8. When another client
+  replaced a link on the path in between, the entry of that name in the other
+  directory was removed. It could even be of another kind, a file for
+  `remove_dir` or an empty directory for `remove_file`: on every writable mount
+  up to 0.2.1, and with DTX in 0.2.2. A recursive removal in 0.2.2 could also
+  empty the first directory and then fail with `ENOENT`. The check and the
+  removal now use the same directory.
 - `rename` and `rename_dir` could mix two directories when a link or directory
   that both paths go through was replaced during the call. The entry went from
-  the directory behind the old link into the one behind the new, over a file
-  there, and `rename_dir("/p", "/p/new")` could move a new `/p` into itself,
-  where nothing reaches it. Such a pair of paths is now resolved again.
+  the directory behind the old link into the one behind the new, and replaced a
+  file there. `rename_dir("/p", "/p/new")` could move a new `/p` into itself,
+  where no path leads to it. Versions 0.2.0 to 0.2.2 have this: without DTX for a
+  file that gets a new name, with DTX for every move. The paths are now resolved
+  again, and after four attempts the call fails with `EAGAIN`.
 
-With an older version, a `dir_cache_capacity` of 0 avoids the first two of
-these. It counts when the mount is made: a connect that shares a live mount gets
+With an older version, a `dir_cache_capacity` of 0 avoids the first three of
+these. It is set when the mount is made: a connect that shares a live mount gets
 the cache of that one. For the other two, do not replace a link or directory
-while another client removes or moves entries through it.
+while another client removes or moves entries through it. If that has happened
+during a removal that failed, look at both directories before you repeat it.
+
+### Changed
+
+- A call that creates or removes an entry or opens a file for writing looks up
+  each directory of its path, with one request for each. Before, it used the
+  directory in the cache, and checked it with one request when it created an
+  entry. The difference is largest on systems that keep metadata only in memory.
+- A path through a symbolic link is resolved on every call, also by calls that
+  only read. Paths without links are cached for these as before.
 
 ## [0.2.2] - 2026-12-31
 

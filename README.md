@@ -492,11 +492,16 @@ DFS:
 - `remove_dir_all` and `remove_all` list a tree and remove its entries one by
   one on a mount without DTX and on DAOS 2.6. In a test on DAOS 2.8.1 this took
   about a fifth longer than the recursion of libdfs on the same mount.
-- A move of a directory by another process is not noticed by cached directory
-  handles: paths below the old name keep working for a while. Set
+- A move of a directory by another process is not noticed by calls that only
+  read: for a while they find the files of the old directory under the old name.
+  Calls that change something resolve their path every time. Set
   [`dir_cache_capacity`][dircache] to 0 when other processes move directories
-  that this one uses. It counts when the mount is made: a connect that shares
+  that this one reads. It is set when the mount is made: a connect that shares
   a live mount gets the cache of that one.
+- A call finds the directory of its path first and then works in it. When
+  another client removes or moves this directory in between, a call that creates
+  a file can return `Ok` for a file that no path leads to, also with DTX. Do not
+  remove or move a directory while others create entries in it ([`Dfs`][dfs]).
 - The defaults of the container root cannot be changed after the container was
   created.
 
@@ -639,7 +644,7 @@ left out, and the limitation stays documented.
 | Version | Content |
 |---|---|
 | 0.2.x | Fixes that leave the API as it is |
-| 0.3 | Files replaced in one step on every mount, by `rename` or by an exchange of two names, after which both names can be used at once by any call; reads that notice when their file was removed meanwhile; shortening of erasure-code files on DAOS 2.6 only on request; the cause in `Error::Unsupported` |
+| 0.3 | Files replaced in one step on every writable mount, by `rename`, or by an exchange of the entries of two names; afterwards every call takes both names, while today some calls refuse for a time the name that a replacing `rename` has left; reads that notice when their file was removed meanwhile; shortening of erasure-code files on DAOS 2.6 only on request; the cause in `Error::Unsupported` |
 | 0.4 | An explicit restart of DAOS in a fork child, if it proves reliable; listings, metadata calls, opens and connects that run in the background and can be waited for with a time limit; a limit on blocking calls that run at once and a shutdown at the end of the process, both optional |
 | 0.5 | Names that are not UTF-8; symbolic links, extended attributes, mode, owner and times; directory handles; several ranges in one read or write |
 | 0.6 | Conditions for object and key-value operations of a queue, and transactions for these and array operations; attributes of pools and containers, container ACLs, extent maps, unified namespace paths |
@@ -693,5 +698,6 @@ Origin sign-off.
 [cond]: https://docs.rs/daos/0.2/daos/obj/struct.Cond.html
 [set_len]: https://docs.rs/daos/0.2/daos/struct.File.html#method.set_len
 [dircache]: https://docs.rs/daos/0.2/daos/struct.ConnectOptions.html#structfield.dir_cache_capacity
+[dfs]: https://docs.rs/daos/0.2/daos/struct.Dfs.html
 [processes]: https://docs.rs/daos/0.2/daos/#processes
 [mr]: https://docs.rs/daos/0.2/daos/#known-issue-mr-cache-in-multi-threaded-processes

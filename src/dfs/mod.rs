@@ -116,34 +116,36 @@ pub struct ConnectOptions {
     /// Mount read-only (`O_RDONLY`); default false (`O_RDWR`).
     pub read_only: bool,
     /// Number of cached directory handles; default 1024, 0 disables the cache.
-    /// It counts when the mount is made: a connect that shares a live mount
+    /// It is set when the mount is made: a connect that shares a live mount
     /// gets the cache of that one (see [`Dfs::connect_with`]).
     ///
-    /// With the cache, operations on `/a/b/c/f` do not resolve `/a/b/c`
-    /// every time. A handle refers to a directory object, not to its path.
-    /// When another mount or process removes that directory, and perhaps
-    /// makes a new one with the same name, libdfs still accepts creates
-    /// through the old handle, and the new entries cannot be reached. The
-    /// crate therefore checks a cached handle with one `dfs_ostat`, which
-    /// compares the object id of the entry, before every create, before
-    /// [`Dfs::read_dir`] of a directory other than the root, and when another call through it reports `ENOENT`
-    /// or `ESTALE`. A stale handle is dropped and looked up again. A
+    /// With the cache, calls that only read do not resolve `/a/b/c` every
+    /// time they are given `/a/b/c/f`. A call that creates or removes an
+    /// entry or opens a file for writing resolves the whole path every time.
+    /// It acts on what has the name when it begins, whatever other clients
+    /// have removed, moved or replaced before.
+    ///
+    /// A handle refers to a directory object, not to its path. When another
+    /// process moves a directory, or one above it, calls that only read keep
+    /// finding the files of the old directory under the old name, until the
+    /// handle leaves the cache. Use 0 when other processes move directories
+    /// that this process reads. A removed directory is noticed:
+    /// [`Dfs::read_dir`] of a directory other than the root checks a cached
+    /// handle with one `dfs_ostat`, which compares the object id of the
+    /// entry, and so does a call through it that gets `ENOENT` or `ESTALE`.
+    /// An outdated handle is dropped and the directory looked up again. The
+    /// exception is a name that is found through the old handle, because a
+    /// client created it there while another one removed the directory. A
     /// directory move through any mount of this process
     /// ([`Dfs::rename_dir`]) empties the caches of all of them.
     ///
-    /// A move of an ancestor by another process is not noticed: paths below
-    /// the old name keep resolving to the new place of the directory until
-    /// the handle leaves the cache. Use 0 when other processes move
-    /// directories this process uses.
-    ///
-    /// Only a directory whose path has no symbolic link in it is cached. A
-    /// path through a link is resolved on every call, because another client
-    /// can replace the link by one that leads elsewhere.
+    /// A directory is cached only when its path has no symbolic link in it.
+    /// A path through a link is resolved on every call, because another
+    /// client can replace the link by one that leads elsewhere.
     ///
     /// Measured with files at depth 5 on single-engine systems of DAOS 2.6.4
     /// and 2.8.1, the cache made stats 3 to 3.6 times and whole-file reads
-    /// 2.5 to 2.9 times as fast, and creates between 1.1 times (metadata on
-    /// SSD) and twice as fast.
+    /// 2.5 to 2.9 times as fast.
     pub dir_cache_capacity: usize,
     /// Consistency mode asked of libdfs; default [`Consistency::Auto`].
     pub consistency: Consistency,
@@ -1072,23 +1074,34 @@ impl Mount {
     }
 
     /// Look up a directory other than the root one component at a time and
-    /// follow no link. Where it succeeds it asks the servers for as many
-    /// entries as `dfs_lookup`, with a call of libdfs for each. `None` when
-    /// there is a link on the path or this does not end at a directory for
-    /// another reason: [`Mount::lookup_dir`] has the answer then.
-    fn lookup_dir_without_links(&self, op: &Op<'_>, dir: &str) -> Option<Arc<DirHandle>> {
+    /// follow no link. It asks the servers for as many entries as
+    /// `dfs_lookup`, with a call of libdfs for each. `None` when there is a
+    /// link on the path or this does not end at a directory for another
+    /// reason: [`Mount::lookup_dir`] has the answer then.
+    fn lookup_dir_without_links(&self, op: &Op<'_>, dir: &str) -> Result<Option<Arc<DirHandle>>> {
         let mut found: Option<Arc<DirHandle>> = None;
         for name in dir.split('/').filter(|n| !n.is_empty()) {
-            let name = cstring(name).ok()?;
+            let name = cstring(name)?;
             let (obj, mode) =
-                remove::open_entry(self, op, parent_ptr(found.as_ref()), &name, dir).ok()?;
+                match remove::open_entry(self, op, parent_ptr(found.as_ref()), &name, dir) {
+                    Ok(entry) => entry,
+                    // No link so far, so the path does not exist.
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                        return Err(Error::dfs("dfs_lookup", libc::ENOENT, dir))
+                    }
+                    Err(_) => return Ok(None),
+                };
             let handle = self.adopt_dir(obj);
             if mode & sys::S_IFMT != sys::S_IFDIR {
-                return None;
+                return Ok(None);
             }
-            found = Some(handle);
+            if let Some(above) = found.replace(handle) {
+                // Here and not by the drop of the handle, which reports
+                // nothing.
+                self.release_slot(above.slot)?;
+            }
         }
-        found
+        Ok(found)
     }
 
     /// Take over a directory handle that a walk opened: it is tracked and
@@ -1136,22 +1149,22 @@ impl Mount {
                 return Ok((h, true));
             }
         }
-        Ok((self.new_dir_handle(op, dir, epoch)?, false))
+        Ok((self.new_dir_handle(op, dir)?, false))
     }
 
     /// Directory handle for `dir` (normalised), looked up now and cached if
-    /// it may be, see [`Mount::dir_handle`]. `epoch` is the `dir_epoch` read
-    /// before.
+    /// it may be, see [`Mount::dir_handle`].
     ///
-    /// For a call that has found the cached handle outdated: another thread
-    /// that looked `dir` up earlier can put the old directory into the cache
-    /// again at any time.
-    fn new_dir_handle(&self, op: &Op<'_>, dir: &str, epoch: u64) -> Result<Arc<DirHandle>> {
+    /// The caller gets what this call has looked up, and not what is in the
+    /// cache: another thread that looked `dir` up earlier can put an outdated
+    /// directory there at any time.
+    fn new_dir_handle(&self, op: &Op<'_>, dir: &str) -> Result<Arc<DirHandle>> {
         let registry = self.backend.registry();
+        let epoch = registry.dir_epoch.load(Ordering::SeqCst);
         let found = match dir {
             _ if self.dir_cache_capacity == 0 => None,
             "/" => Some(self.lookup_dir(op, dir)?),
-            _ => self.lookup_dir_without_links(op, dir),
+            _ => self.lookup_dir_without_links(op, dir)?,
         };
         let Some(h) = found else {
             return self.lookup_dir(op, dir);
@@ -1164,7 +1177,8 @@ impl Mount {
             if registry.dir_epoch.load(Ordering::SeqCst) != epoch {
                 (HashMap::new(), None)
             } else {
-                let evicted = if cache.len() >= self.dir_cache_capacity {
+                let full = cache.len() >= self.dir_cache_capacity && !cache.contains_key(dir);
+                let evicted = if full {
                     std::mem::take(&mut *cache)
                 } else {
                     HashMap::new()
@@ -1178,26 +1192,12 @@ impl Mount {
         Ok(h)
     }
 
-    /// Take `dir` out of the cache, whose handle `h` is outdated, and look it
-    /// up again.
-    fn renew_dir_handle(
-        &self,
-        op: &Op<'_>,
-        dir: &str,
-        h: Arc<DirHandle>,
-    ) -> Result<Arc<DirHandle>> {
-        drop(h);
-        self.evict(dir);
-        let epoch = self.backend.registry().dir_epoch.load(Ordering::SeqCst);
-        self.new_dir_handle(op, dir, epoch)
-    }
-
     /// One `dfs_ostat` on a cached directory handle: true when the entry it
     /// was looked up from still exists with the same object ID (libdfs
     /// compares the OID, `common.c` `entry_stat`, in 2.6 and 2.8) and is a
     /// directory. A directory removed (and maybe recreated) by another mount
-    /// or process fails this check. Creating through such a handle would
-    /// succeed in libdfs and leave an unreachable entry.
+    /// or process fails this check. A change further up the path is not
+    /// noticed: libdfs opens the directory above by its object ID.
     fn handle_valid(&self, op: &Op<'_>, h: &DirHandle) -> bool {
         let mut st = sys::zeroed_stat();
         // SAFETY: live handle under the gate; out-pointer to a local.
@@ -1205,23 +1205,17 @@ impl Mount {
         rc == 0 && st.st_mode & sys::S_IFMT == sys::S_IFDIR
     }
 
-    /// Directory handle for `dir`. With `validate`, a handle from the cache is
-    /// checked with [`Mount::handle_valid`] and replaced by a fresh lookup when
-    /// stale. Returns whether the handle came from the cache unchecked.
-    pub(crate) fn dir_handle_checked(
-        &self,
-        op: &Op<'_>,
-        dir: &str,
-        validate: bool,
-    ) -> Result<(Arc<DirHandle>, bool)> {
+    /// Directory handle for `dir`, to list it. A handle from the cache, other
+    /// than the one of the root, is checked with [`Mount::handle_valid`] and
+    /// looked up again when it is outdated.
+    pub(crate) fn dir_handle_checked(&self, op: &Op<'_>, dir: &str) -> Result<Arc<DirHandle>> {
         let (h, cached) = self.dir_handle(op, dir)?;
-        if !(cached && validate) {
-            return Ok((h, cached));
+        if !cached || dir == "/" || self.handle_valid(op, &h) {
+            return Ok(h);
         }
-        if self.handle_valid(op, &h) {
-            return Ok((h, false));
-        }
-        Ok((self.renew_dir_handle(op, dir, h)?, false))
+        drop(h);
+        self.evict(dir);
+        self.new_dir_handle(op, dir)
     }
 
     /// Drop cache entries at or below `dir`.
@@ -1239,62 +1233,67 @@ impl Mount {
     }
 
     /// Run `f(parent_obj, name)` for the normalised non-root `path`, with the
-    /// parent directory handle from the cache.
+    /// parent directory handle from the cache. For calls that change nothing;
+    /// the others use [`Mount::parent_now`].
     ///
-    /// `create`: the call creates an entry (`dfs_open` with `O_CREAT`,
-    /// `dfs_mkdir`). A cached parent is then validated first, because libdfs
-    /// would create the entry in a removed directory without an error.
-    ///
-    /// Otherwise an `ENOENT` or `ESTALE` from a call that used an unchecked
-    /// cached parent triggers the same validation: a valid parent means the
-    /// error stands (an ordinary "not found"); a stale one is evicted and the
-    /// call is retried once with a fresh lookup.
-    ///
-    /// Two calls of this can end in two directories, when another client
-    /// replaces a link on the path meanwhile, and so can the two calls of
-    /// `f`. An `f` that looks at an entry and then changes it must be good
-    /// for both: what it found out about the first entry says nothing about
-    /// the second.
+    /// An `ENOENT` or `ESTALE` from a call that used a cached parent triggers
+    /// the check of [`Mount::handle_valid`]: a valid parent means the error
+    /// stands (an ordinary "not found"); an outdated one is evicted and the
+    /// call is made once more with a fresh lookup.
     pub(crate) fn with_parent<T>(
         &self,
         op: &Op<'_>,
         path: &str,
-        create: bool,
         f: impl Fn(*mut dfs_obj_t, &CStr) -> Result<T>,
     ) -> Result<T> {
-        self.with_parent_dir(op, path, create, |dir, name| f(parent_ptr(dir), name))
-    }
-
-    /// [`Mount::with_parent`] for an `f` that keeps the parent directory;
-    /// `None` is the root.
-    pub(crate) fn with_parent_dir<T>(
-        &self,
-        op: &Op<'_>,
-        path: &str,
-        create: bool,
-        f: impl Fn(Option<&Arc<DirHandle>>, &CStr) -> Result<T>,
-    ) -> Result<T> {
-        let (parent, name) = path::split_parent(path)
-            .ok_or(Error::InvalidArgument("the container root has no parent"))?;
-        let cname = cstring(name)?;
+        let (parent, name) = parent_and_name(path)?;
         if parent == "/" {
-            return f(None, &cname);
+            return f(std::ptr::null_mut(), &name);
         }
-        let (h, unchecked) = self.dir_handle_checked(op, parent, create)?;
-        match f(Some(&h), &cname) {
+        let (h, cached) = self.dir_handle(op, parent)?;
+        match f(h.obj.0, &name) {
             Err(e)
-                if unchecked
+                if cached
                     && matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ESTALE)) =>
             {
                 if self.handle_valid(op, &h) {
                     return Err(e);
                 }
-                let h = self.renew_dir_handle(op, parent, h)?;
-                f(Some(&h), &cname)
+                drop(h);
+                self.evict(parent);
+                f(self.new_dir_handle(op, parent)?.obj.0, &name)
             }
             r => r,
         }
     }
+
+    /// The parent directory (`None`: the root) of the normalised non-root
+    /// `path`, and the name in it, for a call that changes something.
+    ///
+    /// The directory is looked up from the root every time. What another
+    /// client has replaced or moved before the call began, anywhere on the
+    /// path, is so seen by it: a cached handle would lead the change to a
+    /// directory that has another name now, or none. The caller does all its
+    /// requests with this one directory.
+    pub(crate) fn parent_now(
+        &self,
+        op: &Op<'_>,
+        path: &str,
+    ) -> Result<(Option<Arc<DirHandle>>, CString)> {
+        let (parent, name) = parent_and_name(path)?;
+        let dir = match parent {
+            "/" => None,
+            _ => Some(self.new_dir_handle(op, parent)?),
+        };
+        Ok((dir, name))
+    }
+}
+
+/// The path of the parent directory of the normalised `path`, and the name.
+fn parent_and_name(path: &str) -> Result<(&str, CString)> {
+    let (parent, name) = path::split_parent(path)
+        .ok_or(Error::InvalidArgument("the container root has no parent"))?;
+    Ok((parent, cstring(name)?))
 }
 
 /// The pointer by which libdfs takes a parent directory: NULL for the root.
@@ -1730,6 +1729,19 @@ fn new_mount(
 /// inside `spawn_blocking`, or read and write files through an event queue
 /// (feature `eq`).
 ///
+/// # Changes by other clients during a call
+///
+/// A call finds the directory of its path first and then works in it.
+/// Between these steps, which are separate requests with and without DTX,
+/// another client can remove the directory, move it or put another one in its
+/// place. The call then goes on in the directory that it has found. It can
+/// return `Ok` for a new file or directory that no path leads to. The same
+/// happens to an entry that one client creates in a directory while another
+/// one removes this directory because it was empty. A call that creates the
+/// missing directories of a path resolves the path again for each of them.
+/// Programs that work on the same directories have to agree on who changes
+/// what, and when.
+///
 /// ```no_run
 /// # fn main() -> Result<(), daos::Error> {
 /// unsafe { daos::init(&daos::InitOptions::default())? };
@@ -2029,7 +2041,7 @@ impl Dfs {
                 return Err(Error::dfs("dfs_stat", rc, p));
             }
         } else {
-            self.mount.with_parent(&op, &p, false, |parent, name| {
+            self.mount.with_parent(&op, &p, |parent, name| {
                 // SAFETY: parent is NULL (root) or a live handle under the
                 // gate; name is NUL-terminated; stp points to a local.
                 let rc = unsafe { op.backend().dfs_stat(op.dfs(), parent, name.as_ptr(), stp) };
@@ -2058,9 +2070,8 @@ impl Dfs {
         if p == "/" {
             return Ok(FileType::Dir);
         }
-        self.mount.with_parent(&op, &p, false, |parent, name| {
-            entry_type(&op, parent, name, &p)
-        })
+        self.mount
+            .with_parent(&op, &p, |parent, name| entry_type(&op, parent, name, &p))
     }
 
     /// As [`Dfs::file_type`], or `None` when the path does not exist
@@ -2124,30 +2135,42 @@ impl Dfs {
         class: u32,
         ask_for_space: bool,
     ) -> Result<()> {
-        self.mount.with_parent(op, p, true, |parent, name| {
-            // `dfs_mkdir` does not see every existing name, see
-            // `remove::entry_exists`. A read-only mount is left to libdfs.
-            if !self.mount.read_only && remove::entry_exists(&self.mount, op, parent, name, p)? {
-                if ask_for_space {
-                    space::for_entry(&self.mount, op, parent, name, "dfs_mkdir", p)?;
-                }
-                return Err(Error::dfs("dfs_mkdir", libc::EEXIST, p));
+        let (dir, name) = self.mount.parent_now(op, p)?;
+        self.mkdir_in(op, parent_ptr(dir.as_ref()), &name, p, class, ask_for_space)
+    }
+
+    /// As [`Dfs::mkdir_one`], for the entry `name` of `parent`.
+    fn mkdir_in(
+        &self,
+        op: &Op<'_>,
+        parent: *mut dfs_obj_t,
+        name: &CStr,
+        p: &str,
+        class: u32,
+        ask_for_space: bool,
+    ) -> Result<()> {
+        // `dfs_mkdir` does not see every existing name, see
+        // `remove::entry_exists`. A read-only mount is left to libdfs.
+        if !self.mount.read_only && remove::entry_exists(&self.mount, op, parent, name, p)? {
+            if ask_for_space {
+                space::for_entry(&self.mount, op, parent, name, "dfs_mkdir", p)?;
             }
-            // SAFETY: parent NULL or live under the gate; NUL-terminated name.
-            let rc = unsafe {
-                op.backend().dfs_mkdir(
-                    op.dfs(),
-                    parent,
-                    name.as_ptr(),
-                    sys::S_IFDIR | DIR_MODE,
-                    class,
-                )
-            };
-            if rc != 0 {
-                return Err(Error::dfs("dfs_mkdir", rc, p));
-            }
-            Ok(())
-        })
+            return Err(Error::dfs("dfs_mkdir", libc::EEXIST, p));
+        }
+        // SAFETY: parent NULL or live under the gate; NUL-terminated name.
+        let rc = unsafe {
+            op.backend().dfs_mkdir(
+                op.dfs(),
+                parent,
+                name.as_ptr(),
+                sys::S_IFDIR | DIR_MODE,
+                class,
+            )
+        };
+        if rc != 0 {
+            return Err(Error::dfs("dfs_mkdir", rc, p));
+        }
+        Ok(())
     }
 
     /// Create a directory and all missing parents. An existing directory is
@@ -2168,12 +2191,8 @@ impl Dfs {
         let mut pending: Vec<&str> = Vec::new();
         let mut cur = p;
         loop {
-            match self.mkdir_one(op, cur, sys::OC_UNKNOWN, false) {
+            match self.make_or_find_dir(op, cur) {
                 Ok(()) => break,
-                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-                    self.require_dir(op, cur, e)?;
-                    break;
-                }
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
                     let (parent, _) = path::split_parent(cur).expect("non-root path");
                     if parent == "/" {
@@ -2186,28 +2205,25 @@ impl Dfs {
             }
         }
         while let Some(dir) = pending.pop() {
-            match self.mkdir_one(op, dir, sys::OC_UNKNOWN, false) {
-                Ok(()) => {}
-                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => self.require_dir(op, dir, e)?,
-                Err(e) => return Err(e),
-            }
+            self.make_or_find_dir(op, dir)?;
         }
         Ok(())
     }
 
-    /// `exists_err` when `p` is not a directory, or `ENOSPC` as in `mkdir_one`.
-    fn require_dir(&self, op: &Op<'_>, p: &str, exists_err: Error) -> Result<()> {
-        let dir = self.mount.with_parent(op, p, false, |parent, name| {
-            if remove::entry_kind(&self.mount, op, parent, name, p)? == FileType::Dir {
-                return Ok(true);
+    /// Create the directory `p`, or find it in the same parent. Another kind
+    /// of entry there is an error as in [`Dfs::create_dir`].
+    fn make_or_find_dir(&self, op: &Op<'_>, p: &str) -> Result<()> {
+        let (dir, name) = self.mount.parent_now(op, p)?;
+        let parent = parent_ptr(dir.as_ref());
+        match self.mkdir_in(op, parent, &name, p, sys::OC_UNKNOWN, false) {
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                if remove::entry_kind(&self.mount, op, parent, &name, p)? == FileType::Dir {
+                    return Ok(());
+                }
+                space::for_entry(&self.mount, op, parent, &name, "dfs_mkdir", p)?;
+                Err(e)
             }
-            space::for_entry(&self.mount, op, parent, name, "dfs_mkdir", p)?;
-            Ok(false)
-        })?;
-        if dir {
-            Ok(())
-        } else {
-            Err(exists_err)
+            r => r,
         }
     }
 
@@ -2223,9 +2239,7 @@ impl Dfs {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;
         let op = self.mount.enter()?;
-        // A cached handle of a directory removed (and maybe recreated)
-        // elsewhere would list the old, removed object: validate it.
-        let (h, _) = self.mount.dir_handle_checked(&op, &p, p != "/")?;
+        let h = self.mount.dir_handle_checked(&op, &p)?;
         drop(op);
         Ok(ReadDir::new(self.mount.clone(), h, p))
     }
@@ -3606,11 +3620,13 @@ mod link_tests {
         (mem, ours, other.unwrap())
     }
 
-    /// `/v1` and `/v2` with the same names, their content telling which.
+    /// `/v1` and `/v2` with the same names. Every file has its own path as
+    /// its content.
     fn two_versions(dfs: &Dfs) {
         for v in ["v1", "v2"] {
             for name in ["x", "y", "sub/x", "sub/y", "tree/a/b"] {
-                dfs.write(&format!("/{v}/{name}"), v.as_bytes()).unwrap();
+                let path = format!("/{v}/{name}");
+                dfs.write(&path, path.as_bytes()).unwrap();
             }
             dfs.create_dir(&format!("/{v}/empty")).unwrap();
             dfs.write(&format!("/{v}/only-{v}"), b"").unwrap();
@@ -3618,8 +3634,25 @@ mod link_tests {
         dfs.create_dir("/links").unwrap();
     }
 
-    /// Every file and directory below `/v1` or `/v2` with the content.
-    fn state(dfs: &Dfs, root: &str) -> Vec<(String, Option<Vec<u8>>)> {
+    type State = Vec<(String, Option<Vec<u8>>)>;
+
+    /// The paths of `state` with `to` in place of the directory `from`.
+    fn moved(state: State, from: &str, to: &str) -> State {
+        let mut moved: State = state
+            .into_iter()
+            .map(|(path, data)| match path.strip_prefix(from) {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                    (format!("{to}{rest}"), data)
+                }
+                _ => (path, data),
+            })
+            .collect();
+        moved.sort();
+        moved
+    }
+
+    /// Every file and directory below `root` with the content.
+    fn state(dfs: &Dfs, root: &str) -> State {
         let mut found = Vec::new();
         let mut dirs = vec![root.to_string()];
         while let Some(dir) = dirs.pop() {
@@ -3684,18 +3717,49 @@ mod link_tests {
         }),
     ];
 
+    /// The first `few` of `all` under Miri, which is slow.
+    fn some<T>(all: &[T], few: usize) -> &[T] {
+        &all[..if cfg!(miri) { few } else { all.len() }]
+    }
+
     /// Use `path` and the directories below it, so that a cache has them.
     fn use_all(dfs: &Dfs, path: &str) {
         for name in ["x", "sub/x", "tree/a/b"] {
-            assert_eq!(dfs.read(&format!("{path}/{name}")).unwrap(), b"v1");
+            let data = dfs.read(&format!("{path}/{name}")).unwrap();
+            assert_eq!(data, format!("/v1/{name}").as_bytes());
         }
         assert!(dfs.read_dir(path).unwrap().count() > 0);
     }
 
+    /// What is below `/v2` after `change` alone.
+    fn changed(options: &ConnectOptions, change: fn(&Dfs, &str) -> Result<()>) -> State {
+        let (_mem, _ours, other) = clients(options);
+        two_versions(&other);
+        change(&other, "/v2").unwrap();
+        state(&other, "/v2")
+    }
+
+    /// A mount in the place of one of another process, without a cache.
+    fn elsewhere(mem: &Arc<MemDfs>) -> Dfs {
+        let options = ConnectOptions::new("elsewhere", "c")
+            .consistency(Consistency::Balanced)
+            .dir_cache_capacity(0);
+        Dfs::connect_mock_with(mem.clone(), &options).unwrap()
+    }
+
+    /// Move a directory as another process does it: no mount of this one
+    /// hears of it.
+    fn move_unnoticed(dfs: &Dfs, from: &str, to: &str) {
+        let epoch = &dfs.mount.backend.registry().dir_epoch;
+        let before = epoch.load(Ordering::SeqCst);
+        dfs.rename_dir(from, to).unwrap();
+        epoch.store(before, Ordering::SeqCst);
+    }
+
     #[test]
     fn a_change_goes_where_the_link_leads_now() {
-        for consistency in [Consistency::Relaxed, Consistency::Balanced] {
-            for (path, link, [first, second]) in LINKS {
+        for &consistency in some(&[Consistency::Relaxed, Consistency::Balanced], 1) {
+            for &(path, link, [first, second]) in some(&LINKS, 1) {
                 for (name, change) in CHANGES {
                     let what = format!("{name} below {path} -> {first}, {consistency:?}");
                     let options = ConnectOptions::new("p", "c").consistency(consistency);
@@ -3709,13 +3773,92 @@ mod link_tests {
                     other.remove_file(link).unwrap();
                     mem.symlink(&other, link, second);
 
-                    let before = [state(&other, "/v1"), state(&other, "/v2")];
+                    let before = state(&other, "/v1");
                     change(&ours, path).unwrap_or_else(|e| panic!("{what}: {e}"));
-                    let after = [state(&other, "/v1"), state(&other, "/v2")];
-                    assert_eq!(after[0], before[0], "{what}: the old directory");
-                    assert_ne!(after[1], before[1], "{what}: the new directory");
+                    assert_eq!(state(&other, "/v1"), before, "{what}");
+                    let expected = changed(&options, change);
+                    assert_eq!(state(&other, "/v2"), expected, "{what}");
                 }
             }
+        }
+    }
+
+    /// Another process has moved the directory away and put another one in
+    /// its place. The handles in the cache still work, and lead to the old
+    /// one.
+    #[test]
+    fn a_change_goes_to_the_directory_that_has_the_name_now() {
+        for &consistency in some(&[Consistency::Relaxed, Consistency::Balanced], 1) {
+            for (name, change) in CHANGES {
+                for &above in some(&["/above", ""], 1) {
+                    let what = format!("{name}, {consistency:?}, in {above:?}");
+                    let options = ConnectOptions::new("p", "c").consistency(consistency);
+                    let (mem, ours, _) = clients(&options);
+                    let other = elsewhere(&mem);
+                    two_versions(&other);
+                    let mut path = "/v1".to_string();
+                    let mut new = "/v2".to_string();
+                    if !above.is_empty() {
+                        for (dir, v) in [("/above", "/v1"), ("/new", "/v2")] {
+                            other.create_dir(dir).unwrap();
+                            other.rename_dir(v, &format!("{dir}/v")).unwrap();
+                        }
+                        (path, new) = ("/above/v".to_string(), "/new/v".to_string());
+                    }
+                    use_all(&ours, &path);
+                    let before = state(&other, &path);
+                    let top = |p: &str| format!("/{}", p.split('/').nth(1).unwrap());
+                    move_unnoticed(&other, &top(&path), "/old");
+                    move_unnoticed(&other, &top(&new), &top(&path));
+                    let old = path.replacen(&top(&path), "/old", 1);
+
+                    change(&ours, &path).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_eq!(state(&other, &old), moved(before, &path, &old), "{what}");
+                    let expected = moved(changed(&options, change), "/v2", &path);
+                    assert_eq!(state(&other, &path), expected, "{what}");
+                }
+            }
+        }
+    }
+
+    /// A directory that has lost its name can still get entries, from a call
+    /// that began before. A cached handle of it then finds an entry of the
+    /// name.
+    #[test]
+    fn a_change_does_not_use_a_directory_without_a_name() {
+        type Call = fn(&Dfs, &str) -> Result<()>;
+        let calls: [(&str, Call); 4] = [
+            ("remove_all", Dfs::remove_all),
+            ("remove_dir", Dfs::remove_dir),
+            ("remove_dir_all", Dfs::remove_dir_all),
+            ("create_dir_all", |d, p| {
+                d.create_dir_all(&format!("{p}/new"))
+            }),
+        ];
+        for (name, call) in calls {
+            each_mount(|mem, ours, other, what| {
+                let what = format!("{name}, {what}");
+                other.write("/p/f", b"f").unwrap();
+                ours.metadata("/p/f").unwrap();
+                other.remove_file("/p/f").unwrap();
+                let slow = mem.pause_next("dfs_mkdir");
+                std::thread::scope(|s| {
+                    let made = s.spawn(|| other.create_dir("/p/x"));
+                    assert!(slow.wait_entered(LIMIT), "{what}");
+                    let third = elsewhere(mem);
+                    third.remove_dir("/p").unwrap();
+                    third.create_dir_all("/p/x").unwrap();
+                    drop(slow);
+                    made.join().unwrap().unwrap();
+                });
+                call(ours, "/p/x").unwrap();
+                let third = elsewhere(mem);
+                if name == "create_dir_all" {
+                    assert!(third.exists("/p/x/new").unwrap(), "{what}");
+                } else {
+                    assert!(!third.exists("/p/x").unwrap(), "{what}");
+                }
+            });
         }
     }
 
@@ -3733,8 +3876,8 @@ mod link_tests {
             mem.symlink(&other, link, second);
 
             let at = |name: &str| format!("{path}/{name}");
-            assert_eq!(ours.read(&at("x")).unwrap(), b"v2", "{path}");
-            assert_eq!(ours.read(&at("sub/x")).unwrap(), b"v2", "{path}");
+            assert_eq!(ours.read(&at("x")).unwrap(), b"/v2/x", "{path}");
+            assert_eq!(ours.read(&at("sub/x")).unwrap(), b"/v2/sub/x", "{path}");
             assert!(ours.exists(&at("only-v2")).unwrap(), "{path}");
             assert!(!ours.exists(&at("only-v1")).unwrap(), "{path}");
             assert!(ours.try_file_type(&at("only-v1")).unwrap().is_none());
@@ -3747,12 +3890,17 @@ mod link_tests {
         }
     }
 
-    /// A mount with each kind of consistency, on each line, with and without
-    /// a cache. The closure gets what tells them apart.
+    /// A writable mount with each kind of consistency, on each line, with and
+    /// without a cache. The closure gets what tells them apart.
     fn each_mount(run: impl Fn(&Arc<MemDfs>, &Dfs, &Dfs, &str)) {
         for line in [sys::Line::V26, sys::Line::V28] {
             for consistency in [Consistency::Relaxed, Consistency::Balanced] {
                 for cached in [0, 1024] {
+                    // Under Miri only 2.6 without DTX and 2.8 with it.
+                    let relaxed = consistency == Consistency::Relaxed;
+                    if cfg!(miri) && (cached == 0 || relaxed != (line == sys::Line::V26)) {
+                        continue;
+                    }
                     let options = ConnectOptions::new("p", "c")
                         .consistency(consistency)
                         .dir_cache_capacity(cached);
@@ -3764,8 +3912,8 @@ mod link_tests {
         }
     }
 
-    /// Whether `remove_all` is one `dfs_remove`, without a look at the entry.
-    fn in_one_request(dfs: &Dfs) -> bool {
+    /// Whether `remove_all` sends `dfs_remove` without a look at the entry.
+    fn is_without_a_look(dfs: &Dfs) -> bool {
         dfs.effective_consistency() == EffectiveConsistency::Dtx
             && dfs.mount.backend.line() == sys::Line::V28
     }
@@ -3821,7 +3969,7 @@ mod link_tests {
         ];
         for (name, call) in calls {
             each_mount(|mem, ours, other, what| {
-                if name == "remove_all" && in_one_request(ours) {
+                if name == "remove_all" && is_without_a_look(ours) {
                     return;
                 }
                 other.write("/p/x", b"gone").unwrap();
@@ -3844,26 +3992,34 @@ mod link_tests {
         }
     }
 
-    /// A cached parent that is outdated before the call is looked up again.
+    /// The parent in the cache was outdated before the call.
     #[test]
     fn a_removal_finds_a_parent_that_was_made_again() {
+        type Call = fn(&Dfs, &str) -> Result<()>;
+        let calls: [(&str, &str, Call); 5] = [
+            ("/file", "/file/x", Dfs::remove_file),
+            ("/dir", "/dir/x", Dfs::remove_dir),
+            ("/tree", "/tree/x", Dfs::remove_dir_all),
+            ("/all", "/all/x", Dfs::remove_all),
+            ("/all-tree", "/all-tree/x", Dfs::remove_all),
+        ];
         each_mount(|mem, ours, other, what| {
-            for name in ["file", "all", "tree/f", "empty/f"] {
-                other.write(&format!("/p/{name}"), b"old").unwrap();
+            for (parent, path, _) in calls {
+                other.write(&format!("{parent}/used"), b"old").unwrap();
+                ours.metadata(&format!("{parent}/used")).unwrap();
+                other.remove_dir_all(parent).unwrap();
+                match parent {
+                    "/file" | "/all" => other.write(path, b"new").unwrap(),
+                    "/dir" => other.create_dir_all(path).unwrap(),
+                    _ => other.write(&format!("{path}/f"), b"new").unwrap(),
+                }
             }
-            ours.metadata("/p/file").unwrap();
-            other.remove_dir_all("/p").unwrap();
-            for name in ["file", "all", "tree/f"] {
-                other.write(&format!("/p/{name}"), b"new").unwrap();
-            }
-            other.create_dir("/p/empty").unwrap();
             let open = mem.open_objects();
-            ours.remove_file("/p/file").unwrap();
-            ours.remove_all("/p/all").unwrap();
-            ours.remove_dir("/p/empty").unwrap();
-            ours.remove_dir_all("/p/tree").unwrap();
-            assert_eq!(state(other, "/p"), [], "{what}");
-            assert!(mem.open_objects() <= open + 1, "{what}");
+            for (parent, path, call) in calls {
+                call(ours, path).unwrap_or_else(|e| panic!("{path}, {what}: {e}"));
+                assert_eq!(state(other, parent), [], "{path}, {what}");
+            }
+            assert!(mem.open_objects() <= open + calls.len(), "{what}");
         });
     }
 
@@ -3878,6 +4034,17 @@ mod link_tests {
         let lookups = || mem.calls("dfs_lookup") + mem.calls("dfs_lookup_rel");
         let before = lookups();
         ours.metadata("/d/sub/f").unwrap();
+        assert_eq!(lookups(), before);
+
+        let options = ConnectOptions::new("p", "c").read_only(true);
+        let reader = Dfs::connect_mock_with(mem.clone(), &options).unwrap();
+        reader.metadata("/d/sub/f").unwrap();
+        for remove in [Dfs::remove_all, Dfs::remove_dir_all] {
+            let error = remove(&reader, "/d").unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{error}");
+        }
+        let before = lookups();
+        reader.metadata("/d/sub/f").unwrap();
         assert_eq!(lookups(), before);
     }
 
@@ -3908,25 +4075,20 @@ mod link_tests {
                 let [one, two] = walks;
                 std::thread::scope(|s| {
                     let (from, to) = (format!("/current/{from}"), format!("/current/{to}"));
-                    let moved = s.spawn(move || call(ours, &from, &to));
+                    let call = s.spawn(move || call(ours, &from, &to));
                     assert!(one.wait_entered(LIMIT), "{what}");
                     drop(one);
                     assert!(two.wait_entered(LIMIT), "{what}");
                     other.remove_file("/current").unwrap();
                     mem.symlink(other, "/current", "v2");
                     drop(two);
-                    moved.join().unwrap().unwrap();
+                    call.join().unwrap().unwrap();
                 });
                 assert_eq!(state(other, "/v1"), first, "{what}");
                 if from != to {
                     let (from, to) = (format!("/v2/{from}"), format!("/v2/{to}"));
                     second.retain(|(p, _)| *p != to);
-                    for (path, _) in &mut second {
-                        if *path == from || path.starts_with(&format!("{from}/")) {
-                            path.replace_range(..from.len(), &to);
-                        }
-                    }
-                    second.sort();
+                    second = moved(second, &from, &to);
                 }
                 assert_eq!(state(other, "/v2"), second, "{what}");
             });
@@ -4015,6 +4177,101 @@ mod link_tests {
         }
     }
 
+    /// The two paths go through one link, but do not begin alike.
+    #[test]
+    fn a_move_stays_behind_a_link_with_two_paths_to_it() {
+        // The paths, and what the second one names below the link; `None`
+        // when both name one entry.
+        let calls = [
+            ("/L/x", "/alias/x", None),
+            ("/alias/x", "/L/x", None),
+            ("/L/x", "/alias/y", Some("/v2/y")),
+            ("/links/L/x", "/dir/L/sub/y", Some("/v2/sub/y")),
+        ];
+        for (from, to, replaced) in calls {
+            let options = ConnectOptions::new("p", "c").consistency(Consistency::Balanced);
+            let (mem, ours, other) = clients(&options);
+            two_versions(&other);
+            mem.symlink(&other, "/alias", "/L");
+            mem.symlink(&other, "/dir", "links");
+            let link = if from.starts_with("/links") {
+                "/links/L"
+            } else {
+                "/L"
+            };
+            mem.symlink(&other, link, "/v1");
+            let (first, mut second) = (state(&other, "/v1"), state(&other, "/v2"));
+            let [one, two] = [mem.pause_next("dfs_lookup"), mem.pause_also("dfs_lookup")];
+            std::thread::scope(|s| {
+                let call = s.spawn(|| ours.rename(from, to));
+                assert!(one.wait_entered(LIMIT));
+                drop(one);
+                assert!(two.wait_entered(LIMIT));
+                other.remove_file(link).unwrap();
+                mem.symlink(&other, link, "/v2");
+                drop(two);
+                call.join().unwrap().unwrap();
+            });
+            assert_eq!(state(&other, "/v1"), first, "{from} to {to}");
+            if let Some(to) = replaced {
+                second.retain(|(p, _)| p != to);
+                second = moved(second, "/v2/x", to);
+            }
+            assert_eq!(state(&other, "/v2"), second, "{from} to {to}");
+        }
+    }
+
+    /// A link to the same directory takes the place of the directory.
+    #[test]
+    fn a_move_notices_a_link_in_place_of_a_directory() {
+        let options = ConnectOptions::new("p", "c").consistency(Consistency::Balanced);
+        let (mem, ours, other) = clients(&options);
+        other.write("/d/f", b"f").unwrap();
+        mem.symlink(&other, "/d/up", "/");
+        let [one, two] = [mem.pause_next("dfs_lookup"), mem.pause_also("dfs_lookup")];
+        let error = std::thread::scope(|s| {
+            let call = s.spawn(|| ours.rename_dir("/d", "/d/up/new"));
+            assert!(one.wait_entered(LIMIT));
+            drop(one);
+            assert!(two.wait_entered(LIMIT));
+            elsewhere(&mem).rename_dir("/d", "/old").unwrap();
+            mem.symlink(&other, "/d", "/old");
+            drop(two);
+            call.join().unwrap().unwrap_err()
+        });
+        assert!(matches!(error, Error::Unsupported { .. }), "{error}");
+        assert_eq!(mem.calls("dfs_move"), 1);
+        assert_eq!(other.read("/old/f").unwrap(), b"f");
+        assert_eq!(other.file_type("/d").unwrap(), FileType::Symlink);
+    }
+
+    /// One walk comes to the same name twice and finds two things.
+    #[test]
+    fn a_move_notices_a_change_during_one_walk() {
+        let options = ConnectOptions::new("p", "c").consistency(Consistency::Balanced);
+        let (mem, ours, other) = clients(&options);
+        mem.symlink(&other, "/x", "/");
+        let link = mem.pause_next("dfs_lookup_rel");
+        let error = std::thread::scope(|s| {
+            let call = s.spawn(|| ours.rename("/x/x", "/x"));
+            assert!(link.wait_entered(LIMIT));
+            let last = mem.pause_next("dfs_lookup_rel");
+            drop(link);
+            assert!(last.wait_entered(LIMIT));
+            other.remove_file("/x").unwrap();
+            other.write("/x", b"file").unwrap();
+            let next = mem.pause_next("dfs_lookup");
+            drop(last);
+            assert!(next.wait_entered(LIMIT));
+            other.remove_file("/x").unwrap();
+            mem.symlink(&other, "/x", "/");
+            drop(next);
+            call.join().unwrap().unwrap_err()
+        });
+        assert!(matches!(error, Error::Unsupported { .. }), "{error}");
+        assert_eq!(mem.calls("dfs_move"), 0);
+    }
+
     /// A call that finds its cached parent outdated does not take the same
     /// old directory from a slower thread.
     #[test]
@@ -4063,6 +4320,8 @@ mod link_tests {
     /// The link changes in every attempt.
     #[test]
     fn a_move_gives_up_when_the_link_never_stays() {
+        // As documented.
+        const ATTEMPTS: usize = 4;
         let options = ConnectOptions::new("p", "c").consistency(Consistency::Balanced);
         let (mem, ours, other) = clients(&options);
         two_versions(&other);
@@ -4074,14 +4333,13 @@ mod link_tests {
         let error = std::thread::scope(|s| {
             let moved = s.spawn(|| ours.rename("/current/x", "/current/y"));
             // Two walks in each attempt; the link changes before the second.
-            for attempt in 0..remove::MAX_ATTEMPTS {
+            for attempt in 0..ATTEMPTS {
                 assert!(walk.wait_entered(LIMIT));
                 walk = mem.pause_next("dfs_lookup");
                 assert!(walk.wait_entered(LIMIT));
                 other.remove_file("/current").unwrap();
-                let value = ["v2", "v1"][attempt as usize % 2];
-                mem.symlink(&other, "/current", value);
-                if attempt + 1 < remove::MAX_ATTEMPTS {
+                mem.symlink(&other, "/current", ["v2", "v1"][attempt % 2]);
+                if attempt + 1 < ATTEMPTS {
                     walk = mem.pause_next("dfs_lookup");
                 }
             }
@@ -4118,7 +4376,7 @@ mod link_tests {
         ];
         for (name, call, first, second) in calls {
             each_mount(|mem, ours, other, what| {
-                if name == "remove_all" && in_one_request(ours) {
+                if name == "remove_all" && is_without_a_look(ours) {
                     return;
                 }
                 other.create_dir("/v1").unwrap();
@@ -4198,6 +4456,11 @@ mod link_tests {
         assert_eq!(cost("/current/tree/a/b"), 2);
         assert_eq!(mem.open_objects(), open);
 
+        // A missing directory is not looked for twice.
+        let before = lookups();
+        assert!(ours.metadata("/v1/tree/none/x").unwrap_err().is_not_found());
+        assert_eq!(lookups(), before + 3);
+
         // What does not lead to a directory fails as `dfs_lookup` does.
         for (path, errno) in [("/none/x", libc::ENOENT), ("/v1/x/y", libc::ENOTDIR)] {
             match ours.metadata(path) {
@@ -4210,6 +4473,22 @@ mod link_tests {
             }
         }
         assert_eq!(mem.open_objects(), open);
+
+        // A handle on the way that cannot be released is reported, and the
+        // others are.
+        mem.fail_next("dfs_release", libc::EIO);
+        let error = ours.metadata("/v2/tree/a/b").unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::Dfs {
+                    op: "dfs_release",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(mem.open_objects() <= open + 1);
 
         // Without the function that shows links no other directory than the
         // root is added to the cache.

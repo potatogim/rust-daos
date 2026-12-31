@@ -571,7 +571,7 @@ mod tests {
     /// A listing of `/ec` with metadata, below the check of the class.
     fn plus(dfs: &Dfs) -> ReadDirPlus {
         let op = dfs.mount.enter().unwrap();
-        let (dir, _) = dfs.mount.dir_handle_checked(&op, "/ec", true).unwrap();
+        let dir = dfs.mount.dir_handle_checked(&op, "/ec").unwrap();
         ReadDirPlus::new(dfs.mount.clone(), dir, "/ec".to_string())
     }
 

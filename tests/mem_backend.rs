@@ -315,9 +315,9 @@ fn create_dir_all_tolerates_a_racing_creator() {
     let looks = (m.calls("dfs_lookup"), m.calls("dfs_lookup_rel"));
     dfs.create_dir_all("/race/a/b/c").unwrap();
     assert_eq!(m.calls("dfs_mkdir") - calls, 2);
-    // The parents of c, b and a on the way up, the one of a again to see what
-    // it is, and those of b and c. Two looks at a, and one at b and at c.
-    assert_eq!(m.calls("dfs_lookup") - looks.0, 6);
+    // The parents of c, b and a on the way up, and those of b and c on the
+    // way down. Two looks at a in the same parent, and one at b and at c.
+    assert_eq!(m.calls("dfs_lookup") - looks.0, 5);
     assert_eq!(m.calls("dfs_lookup_rel") - looks.1, 4);
     assert!(dfs.metadata("/race/a/b/c").unwrap().is_dir());
     // Second step races: /race/x is created by us (step 1), the mkdir of
@@ -453,8 +453,8 @@ fn create_parents_costs_nothing_when_the_parent_exists() {
     let before = lookups(&m);
     dfs.write("/p/b", b"2").unwrap();
     assert_eq!(m.calls("dfs_mkdir"), mkdirs);
-    // The one for the file itself.
-    assert_eq!(lookups(&m), before + 1);
+    // One for the directory and one for the file itself.
+    assert_eq!(lookups(&m), before + 2);
 }
 
 #[test]

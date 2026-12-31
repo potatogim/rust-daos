@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::remove::entry_exists;
-use super::{space, MountRef, ObjPtr, Slot, SlotUse};
+use super::{parent_ptr, space, MountRef, ObjPtr, Slot, SlotUse};
 use crate::dfs::metadata::Metadata;
 use crate::error::{Error, Result};
 use crate::path;
@@ -225,42 +225,47 @@ impl File {
             }
             Ok(ObjPtr(obj))
         };
-        let open_once = || {
-            mount.with_parent(&op, &p, creating, |parent, name| {
-                // With `O_CREAT` libdfs puts a new file in place of an entry
-                // it does not see, see `entry_exists`. So the flag is
-                // used only once the name was found to be free. A read-only
-                // mount is left to libdfs, which refuses the flag.
-                if creating && !mount.read_only {
-                    if options.create_new || options.truncate {
-                        if !entry_exists(mount, &op, parent, name, &p)? {
-                            return open_as(parent, name, flags);
-                        }
-                        // The content is at risk: this call empties the file,
-                        // or the caller removes it because of `EEXIST`. Not
-                        // without space to go on.
-                        space::for_entry(mount, &op, parent, name, "dfs_open", &p)?;
-                        if options.create_new {
-                            return Err(Error::dfs("dfs_open", libc::EEXIST, p.as_str()));
-                        }
+        let open_in = |parent, name: &CStr| {
+            // With `O_CREAT` libdfs puts a new file in place of an entry
+            // it does not see, see `entry_exists`. So the flag is
+            // used only once the name was found to be free. A read-only
+            // mount is left to libdfs, which refuses the flag.
+            if creating && !mount.read_only {
+                if options.create_new || options.truncate {
+                    if !entry_exists(mount, &op, parent, name, &p)? {
+                        return open_as(parent, name, flags);
                     }
-                    match open_as(parent, name, flags & !libc::O_CREAT) {
-                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
-                        r => return r,
-                    }
-                } else if options.truncate && !mount.read_only {
-                    if let Err(e) = space::for_entry(mount, &op, parent, name, "dfs_open", &p) {
-                        // Not opened in either case: another client may have
-                        // created the file since.
-                        return Err(if entry_exists(mount, &op, parent, name, &p)? {
-                            e
-                        } else {
-                            Error::dfs("dfs_open", libc::ENOENT, p.as_str())
-                        });
+                    // The content is at risk: this call empties the file,
+                    // or the caller removes it because of `EEXIST`. Not
+                    // without space to go on.
+                    space::for_entry(mount, &op, parent, name, "dfs_open", &p)?;
+                    if options.create_new {
+                        return Err(Error::dfs("dfs_open", libc::EEXIST, p.as_str()));
                     }
                 }
-                open_as(parent, name, flags)
-            })
+                match open_as(parent, name, flags & !libc::O_CREAT) {
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+                    r => return r,
+                }
+            } else if options.truncate && !mount.read_only {
+                if let Err(e) = space::for_entry(mount, &op, parent, name, "dfs_open", &p) {
+                    // Not opened in either case: another client may have
+                    // created the file since.
+                    return Err(if entry_exists(mount, &op, parent, name, &p)? {
+                        e
+                    } else {
+                        Error::dfs("dfs_open", libc::ENOENT, p.as_str())
+                    });
+                }
+            }
+            open_as(parent, name, flags)
+        };
+        let open_once = || {
+            if !options.write {
+                return mount.with_parent(&op, &p, open_in);
+            }
+            let (dir, name) = mount.parent_now(&op, &p)?;
+            open_in(parent_ptr(dir.as_ref()), &name)
         };
         let obj = match open_once() {
             // Parents are created only when the first attempt shows that one

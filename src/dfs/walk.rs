@@ -10,7 +10,7 @@
 //! released when the [`Walk`] is finished or dropped, under the operation
 //! pass of the caller.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 
 use super::{Mount, ObjPtr, Op};
@@ -49,9 +49,15 @@ pub(crate) struct Walk<'a> {
     stack: Vec<Dir>,
     last: Last,
     name: CString,
-    /// The directory reached after 0, 1, ... components of the path as it
-    /// was given, up to the parent of the last one.
-    reached: Vec<ObjectId>,
+    seen: Vec<Seen>,
+}
+
+/// What a walk has found under a name, links included.
+struct Seen {
+    dir: ObjectId,
+    name: CString,
+    /// The object and the type; `None` when there was no entry.
+    found: Option<(ObjectId, u32)>,
 }
 
 /// The object id of an open handle (`dfs_obj2id`).
@@ -119,7 +125,7 @@ impl<'a> Walk<'a> {
             stack: Vec::new(),
             last: Last::Parent,
             name: CString::default(),
-            reached: Vec::new(),
+            seen: Vec::new(),
         };
         let mut root: *mut dfs_obj_t = std::ptr::null_mut();
         // SAFETY: valid dfs_t under the gate; NUL-terminated path;
@@ -147,14 +153,7 @@ impl<'a> Walk<'a> {
 
         let mut pending: VecDeque<Vec<u8>> = components(path.as_bytes()).collect();
         let mut links = 0;
-        let given = pending.len();
-        while !pending.is_empty() {
-            // Nothing is left of a link value in front of the next component
-            // of the path.
-            if pending.len() + walk.reached.len() == given {
-                walk.reached.push(walk.parent().id);
-            }
-            let name = pending.pop_front().expect("not empty");
+        while let Some(name) = pending.pop_front() {
             if name == b"." {
                 continue;
             }
@@ -171,7 +170,8 @@ impl<'a> Walk<'a> {
             }
             let name_len = name.len() + 1;
             let cname = CString::new(name).map_err(|_| own(libc::EINVAL))?;
-            let parent = walk.stack.last().expect("the root is never popped").obj;
+            let dir = walk.parent().id;
+            let parent = walk.parent().obj;
             let mut obj: *mut dfs_obj_t = std::ptr::null_mut();
             let mut mode: sys::mode_t = 0;
             // SAFETY: a live directory handle under the gate; NUL-terminated
@@ -190,6 +190,11 @@ impl<'a> Walk<'a> {
             }?;
             let is_last = pending.is_empty();
             if rc == libc::ENOENT && is_last {
+                walk.seen.push(Seen {
+                    dir,
+                    name: cname.clone(),
+                    found: None,
+                });
                 walk.last = Last::Absent;
                 walk.name = cname;
                 return Ok(walk);
@@ -199,6 +204,18 @@ impl<'a> Walk<'a> {
             }
             let obj = ObjPtr(obj);
             let kind = mode & sys::S_IFMT;
+            let id = match object_id(op, obj, path) {
+                Ok(id) => id,
+                Err(e) => {
+                    let _ = walk.release(obj);
+                    return Err(e);
+                }
+            };
+            walk.seen.push(Seen {
+                dir,
+                name: cname.clone(),
+                found: Some((id, kind)),
+            });
             if kind == sys::S_IFLNK && (!is_last || follow_last) {
                 links += 1;
                 let value = if links > MAX_LINKS {
@@ -237,14 +254,11 @@ impl<'a> Walk<'a> {
                 walk.release(obj)?;
                 return Err(own(libc::ENOTDIR));
             }
-            // Owned by the walk before its id is read.
             walk.stack.push(Dir {
                 obj,
-                id: ObjectId::default(),
+                id,
                 len: name_len,
             });
-            let id = object_id(op, obj, path)?;
-            walk.stack.last_mut().expect("just pushed").id = id;
         }
         Ok(walk)
     }
@@ -254,48 +268,17 @@ impl<'a> Walk<'a> {
         self.stack.last().expect("the root is never popped")
     }
 
-    /// Whether the components that the paths of both walks begin with led
-    /// both to the same directories. They do not when another client replaced
-    /// a link or a directory on the way between the walks.
-    pub(crate) fn agrees_with(
-        &self,
-        other: &Walk<'_>,
-        path: &str,
-        other_path: &str,
-    ) -> Result<bool> {
-        let same = components(path.as_bytes())
-            .zip(components(other_path.as_bytes()))
-            .take_while(|(a, b)| a == b)
-            .count();
-        // One directory more than components, the root.
-        let mut both = self.reached.iter().zip(&other.reached).take(same + 1);
-        if both.any(|(a, b)| a != b) {
-            return Ok(false);
-        }
-        // The last component of one path in the middle of the other.
-        Ok(
-            self.last_is(other.reached.get(self.reached.len()), same, path)?
-                && other.last_is(self.reached.get(other.reached.len()), same, other_path)?,
-        )
-    }
-
-    /// Whether the last component of `path` is the directory `dir`, which
-    /// another walk reached by it. `true` when `path` has more than the `same`
-    /// components that both have, or `dir` is `None`: the other walk did not
-    /// pass there. A link is not followed here, and is `true` as well.
-    fn last_is(&self, dir: Option<&ObjectId>, same: usize, path: &str) -> Result<bool> {
-        let Some(dir) = dir.filter(|_| self.reached.len() == same) else {
-            return Ok(true);
-        };
-        match &self.last {
-            Last::Entry { obj, mode } => match mode & sys::S_IFMT {
-                sys::S_IFDIR => Ok(object_id(self.op, *obj, path)? == *dir),
-                sys::S_IFLNK => Ok(true),
-                _ => Ok(false),
-            },
-            Last::Absent => Ok(false),
-            Last::Parent => Ok(true),
-        }
+    /// Whether both walks found the same thing wherever they looked for the
+    /// same name in the same directory, and each of them every time. If not,
+    /// another client has replaced a link, a directory or another entry
+    /// meanwhile, and the two paths belong to different states of the
+    /// container. This includes a link that the paths reach in different ways.
+    pub(crate) fn agrees_with(&self, other: &Walk<'_>) -> bool {
+        let mut first = HashMap::new();
+        self.seen
+            .iter()
+            .chain(&other.seen)
+            .all(|s| *first.entry((s.dir, &s.name)).or_insert(s.found) == s.found)
     }
 
     /// The object ids of the directories from the root to the parent of the

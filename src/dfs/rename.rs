@@ -40,11 +40,14 @@ impl Dfs {
     /// file under neither name that can be opened; it can also fail, for
     /// example with `ENOENT`. This happens with and without DTX.
     ///
-    /// The two paths are resolved one after the other. When another client
-    /// replaces a symbolic link or a directory in between that both paths go
-    /// through, they are resolved again, so that the file does not go from
-    /// the directory behind the old link to the one behind the new. After
-    /// four attempts the call fails with `EAGAIN` and has changed nothing.
+    /// The two paths are resolved one after the other. When both have been
+    /// resolved and a symbolic link, a directory or another entry that they
+    /// share was not the same each time, another client has replaced it, and
+    /// both are resolved again. So the file does not go from the directory
+    /// behind an old link to the one behind the new. After four attempts the
+    /// call fails with `EAGAIN` and has changed nothing. A change after the
+    /// paths were resolved is not noticed, and one that leaves a path without
+    /// a directory ends the call with `ENOENT`.
     ///
     /// Atomic replacement is promised only on a mount whose
     /// [`effective_consistency`](Dfs::effective_consistency) is
@@ -107,8 +110,8 @@ impl Dfs {
     /// or on a mount without DTX `dfs_osetattr`.
     ///
     /// The handles opened for the checks are released after the move. When
-    /// that fails, the error has `op` `"dfs_release"` although the entry has
-    /// moved: look at both names before you repeat the call or recover.
+    /// that fails, the error has `op` `"dfs_release"` although the entry may
+    /// have moved: look at both names before you repeat the call or recover.
     ///
     /// Symbolic links in the directories of both paths are followed by this
     /// crate, one component at a time, so links with absolute values work
@@ -280,8 +283,8 @@ impl Dfs {
     /// `op` `"dfs_lookup_rel"`.
     ///
     /// The handles opened for the checks are released after the move. When
-    /// that fails, the error has `op` `"dfs_release"` although the entry has
-    /// moved: look at both names before you repeat the call or recover.
+    /// that fails, the error has `op` `"dfs_release"` although the entry may
+    /// have moved: look at both names before you repeat the call or recover.
     pub fn rename_dir(&self, from: &str, to: &str) -> Result<()> {
         move_entry(self, from, to, Moved::Dir)
     }
@@ -310,16 +313,12 @@ fn move_entry(dfs: &Dfs, from: &str, to: &str, moved: Moved) -> Result<()> {
         let op = mount.enter()?;
         let a = Walk::resolve(mount, &op, &src, false, "rename")?;
         let b = Walk::resolve(mount, &op, &dst, false, "rename")?;
-        let result = match a.agrees_with(&b, &src, &dst) {
-            Ok(true) => {
-                errno = libc::ENOENT;
-                check_and_move(dfs, &op, &a, &src, &b, &dst, moved)
-            }
-            Ok(false) => {
-                errno = libc::EAGAIN;
-                Ok(false)
-            }
-            Err(e) => Err(e),
+        let result = if a.agrees_with(&b) {
+            errno = libc::ENOENT;
+            check_and_move(dfs, &op, &a, &src, &b, &dst, moved)
+        } else {
+            errno = libc::EAGAIN;
+            Ok(false)
         };
         // Both are released whatever happened; a failed release is reported
         // only when nothing failed before it.

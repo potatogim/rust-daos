@@ -1598,6 +1598,7 @@ fn file_resize_and_punch() {
 /// closes afterwards.
 fn links_to_the_parent_leave_no_handle_open() {
     use std::os::unix::fs::symlink;
+    needs_copy();
     let (e, dfs, base) = setup();
     let local = LocalDir::new("up");
     let local = &local.0;
@@ -1668,16 +1669,23 @@ fn copy_link_tree(e: &Env, base: &str) -> String {
     copy
 }
 
-/// A directory for local files, removed at the end of the case, also of one
-/// that fails.
+/// A directory for local files that this case has made, removed at its end,
+/// also when it fails.
 struct LocalDir(std::path::PathBuf);
 
 impl LocalDir {
     fn new(name: &str) -> LocalDir {
-        let name = format!("rust-daos-{name}-{}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
-        let _ = std::fs::remove_dir_all(&dir);
-        LocalDir(dir)
+        let pid = std::process::id();
+        for n in 0.. {
+            let dir = std::env::temp_dir().join(format!("rust-daos-{name}-{pid}-{n}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return LocalDir(dir),
+                // Left by an earlier run, or of somebody else.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("{}: {e}", dir.display()),
+            }
+        }
+        unreachable!()
     }
 }
 
@@ -1687,16 +1695,22 @@ impl Drop for LocalDir {
     }
 }
 
+/// Skip the case where [`copy_into`] cannot work, before it makes anything.
+/// `daos filesystem copy` has no option for another DAOS system in every
+/// release, and does not use it in the others.
+fn needs_copy() {
+    if let Some(sys) = env().sys.filter(|s| s != "daos_server") {
+        skip(&format!("the copy tool does not reach the system {sys}"));
+    }
+    daos_tool(&["version"]);
+}
+
 /// Copy the local directory `src` into the directory `dir` of the test
 /// container, below its own name. What is there already stays.
 fn copy_into(e: &Env, src: &std::path::Path, dir: &str) {
     let src = src.display().to_string();
     let dst = format!("daos://{}/{}{dir}", e.pool, e.cont);
-    let mut args = vec!["filesystem", "copy", "--src", &src, "--dst", &dst];
-    if let Some(sys) = &e.sys {
-        args.extend(["--sys-name", sys]);
-    }
-    let out = daos_tool(&args);
+    let out = daos_tool(&["filesystem", "copy", "--src", &src, "--dst", &dst]);
     assert!(
         out.status.success(),
         "daos filesystem copy: {:?}\n{}{}",
@@ -1709,6 +1723,7 @@ fn copy_into(e: &Env, src: &std::path::Path, dir: &str) {
 /// Another process replaces a link while this one uses a path through it.
 fn a_replaced_link_leads_to_the_new_directory() {
     use std::os::unix::fs::symlink;
+    needs_copy();
     let (e, dfs, base) = setup();
     let local = LocalDir::new("relink");
     let local = &local.0;
@@ -1762,8 +1777,59 @@ fn a_replaced_link_leads_to_the_new_directory() {
     finish(dfs, &base);
 }
 
+/// Another process moves a directory away and puts another one in its place,
+/// while this one has handles of the old directories in its cache.
+fn a_moved_directory_is_left_alone() {
+    let (e, dfs, base) = setup();
+    let at = |rest: &str| format!("{base}/{rest}");
+    for v in ["v1", "v2"] {
+        for name in ["removed", "written", "sub/removed", "tree/a/b"] {
+            dfs.write(&at(&format!("{v}/p/{name}")), v.as_bytes())
+                .unwrap();
+        }
+    }
+    let list = |dfs: &Dfs, dir: &str| {
+        let list = dfs.read_dir(&at(dir)).unwrap();
+        let mut names: Vec<String> = list
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    for name in ["removed", "sub/removed", "tree/a/b"] {
+        assert_eq!(dfs.read(&at(&format!("v1/p/{name}"))).unwrap(), b"v1");
+    }
+    for (from, to) in [("v1", "old"), ("v2", "v1")] {
+        assert!(run_helper(
+            "move_dir",
+            &[
+                ("RUST_DAOS_HELPER_PATH", &at(from)),
+                ("RUST_DAOS_HELPER_TO", &at(to)),
+            ],
+        ));
+    }
+    dfs.remove_file(&at("v1/p/removed")).unwrap();
+    dfs.remove_all(&at("v1/p/sub/removed")).unwrap();
+    dfs.remove_dir_all(&at("v1/p/tree")).unwrap();
+    dfs.write(&at("v1/p/written"), b"new").unwrap();
+    dfs.create_dir(&at("v1/p/made")).unwrap();
+
+    // A mount of its own, without anything in its cache.
+    let other = connect_mode(&e, Consistency::Balanced);
+    assert_eq!(list(&other, "old/p"), ["removed", "sub", "tree", "written"]);
+    assert_eq!(list(&other, "old/p/sub"), ["removed"]);
+    assert_eq!(other.read(&at("old/p/tree/a/b")).unwrap(), b"v1");
+    assert_eq!(other.read(&at("old/p/written")).unwrap(), b"v1");
+    assert_eq!(list(&other, "v1/p"), ["made", "sub", "written"]);
+    assert_eq!(list(&other, "v1/p/sub"), Vec::<String>::new());
+    assert_eq!(other.read(&at("v1/p/written")).unwrap(), b"new");
+    other.close(T).unwrap();
+    finish(dfs, &base);
+}
+
 /// Entry types of a tree with symbolic links, by path and from a listing.
 fn links_types_and_layout() {
+    needs_copy();
     let (e, dfs, base) = setup();
     let tree = copy_link_tree(&e, &base);
     let at = |rest: &str| format!("{tree}/{rest}");
@@ -1984,6 +2050,16 @@ fn helper_create() {
     let dfs = connect(&e, false);
     let p = std::env::var("RUST_DAOS_HELPER_PATH").unwrap();
     dfs.write(&p, b"new").unwrap();
+    dfs.close(T).unwrap();
+}
+
+fn helper_move_dir() {
+    let e = env();
+    unsafe { daos::init(&InitOptions::default()) }.unwrap();
+    let dfs = connect_mode(&e, Consistency::Balanced);
+    let path = |name: &str| std::env::var(name).unwrap();
+    dfs.rename_dir(&path("RUST_DAOS_HELPER_PATH"), &path("RUST_DAOS_HELPER_TO"))
+        .unwrap();
     dfs.close(T).unwrap();
 }
 
@@ -3252,10 +3328,16 @@ fn main() {
             run: a_replaced_link_leads_to_the_new_directory,
             env: &[("DFS_USE_DTX", None)],
         },
+        Case {
+            name: "a_moved_directory_is_left_alone",
+            run: a_moved_directory_is_left_alone,
+            env: &[("DFS_USE_DTX", None)],
+        },
         case("helper_mount_mode", helper_mount_mode),
         case("helper_remove_recreate", helper_remove_recreate),
         case("helper_remove_and_create", helper_remove_and_create),
         case("helper_exists", helper_exists),
+        case("helper_move_dir", helper_move_dir),
         case("helper_create", helper_create),
         case("helper_exit_while_reading", helper_exit_while_reading),
         case("eq_cases_are_built", eq_cases_are_built),

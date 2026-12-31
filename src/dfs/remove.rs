@@ -362,6 +362,11 @@ impl Dfs {
     /// group; or remove it through a mount with DTX, which does without the
     /// request.
     ///
+    /// Do not move the file either while it is removed without DTX. libdfs
+    /// empties the file first and removes the name after that: a file that
+    /// another client moves in between is empty under its new name, and the
+    /// removal returns `ENOENT`.
+    ///
     /// When another client removes the file during the call and creates it
     /// anew, a call without DTX removes the new one. When that has happened to
     /// four files in a row, it returns `ENOENT`, although there can be a fifth
@@ -386,8 +391,9 @@ impl Dfs {
     }
 
     /// Remove an empty directory. `ENOTDIR` for a file, `ENOTEMPTY` when not
-    /// empty. [`Error::Unsupported`] on a mount without DTX when a replacing
-    /// [`rename_dir`](Dfs::rename_dir) left the name, see
+    /// empty. An entry that another client creates in it during the call can
+    /// be lost, see [`Dfs`]. [`Error::Unsupported`] on a mount without DTX
+    /// when a replacing [`rename_dir`](Dfs::rename_dir) left the name, see
     /// [`remove_file`](Dfs::remove_file).
     pub fn remove_dir(&self, path: &str) -> Result<()> {
         self.remove_impl(path, Expect::Dir, false)
@@ -454,26 +460,25 @@ impl Dfs {
             } if expect == Expect::Any => Error::dfs("dfs_remove", libc::ENOENT, p.as_str()),
             e => e,
         };
+        // The parent stays the same to the end: a moment later the path can
+        // lead to another directory, with another entry of this name.
+        let (dir, name) = mount.parent_now(&op, &p)?;
+        let parent = parent_ptr(dir.as_ref());
+        // Handles of what goes away, before the removal and after it: another
+        // thread of this mount may cache one meanwhile, and a removal that
+        // fails may have removed directories below `p`.
+        let evict = || {
+            if !mount.read_only {
+                mount.evict(&p);
+            }
+        };
         if simple && expect == Expect::Any {
-            mount.evict(&p);
-            let r = mount.with_parent(&op, &p, false, |parent, name| {
-                remove_entry(&op, parent, name, force, &p)
-            });
-            mount.evict(&p);
+            evict();
+            let r = remove_entry(&op, parent, &name, force, &p);
+            evict();
             return r.map_err(missing);
         }
-        // Only this look can start again with another parent, when a cached
-        // one is outdated.
-        let look = |dir: Option<&Arc<DirHandle>>, name: &CStr| {
-            let kind = entry_kind(mount, &op, parent_ptr(dir), name, &p)?;
-            Ok((dir.cloned(), name.to_owned(), kind))
-        };
-        let (dir, name, kind) = mount
-            .with_parent_dir(&op, &p, false, look)
-            .map_err(missing)?;
-        // The parent stays the same from here on: a moment later the path can
-        // lead to another directory, with another entry of this name.
-        let parent = parent_ptr(dir.as_ref());
+        let kind = entry_kind(mount, &op, parent, &name, &p).map_err(missing)?;
         let is_dir = kind == FileType::Dir;
         match expect {
             Expect::File if is_dir => return Err(Error::dfs("dfs_remove", libc::EISDIR, p)),
@@ -493,7 +498,7 @@ impl Dfs {
                 return Err(e);
             }
         }
-        mount.evict(&p);
+        evict();
         let r = if one_by_one || checked {
             self.remove_known(op, dir, name, is_dir, one_by_one, &p)
         } else {
@@ -502,16 +507,13 @@ impl Dfs {
             // file.
             remove_entry(&op, parent, &name, force && simple, &p)
         };
-        // Another thread of this mount may have cached a handle below `p`
-        // between the first eviction and the removal. A removal that failed
-        // may have removed directories below it.
-        mount.evict(&p);
+        evict();
         r.map_err(missing)
     }
 
-    /// Open the entry `name` of `dir` (`None`: the root), whose type was
-    /// `is_dir`, and remove it by its handle; with `one_by_one` a directory
-    /// with everything below it.
+    /// Open and check the entry `name` of `dir` (`None`: the root), whose type
+    /// was `is_dir`, and remove it by its name in the same directory; with
+    /// `one_by_one` a directory with everything below it.
     fn remove_known(
         &self,
         op: Op<'_>,
@@ -527,7 +529,7 @@ impl Dfs {
         // Another client may have just put something else there.
         let now_dir = mode & sys::S_IFMT == sys::S_IFDIR;
         if now_dir != is_dir {
-            release(&op, obj, p)?;
+            let _ = release(&op, obj, p);
             let errno = if now_dir { libc::EISDIR } else { libc::ENOTDIR };
             return Err(Error::dfs("dfs_remove", errno, p));
         }
