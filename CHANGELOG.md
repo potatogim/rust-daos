@@ -14,6 +14,17 @@ Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
 
 ### Fixed
 
+- A path could lead to the wrong directory when several symbolic links lead up one
+  after the other, also when no other client changed anything. An example: `/a/b/p`
+  leads to `../q`, `/a/q` to `r`, and `/a/r` to `../z`, so `/a/b/p/f` is `/z/f`.
+  `read`, `write`, `remove_file` and the other calls took `/a/z/f` when `/a` had a
+  directory `z`. `dfs_lookup` of DAOS 2.6.0 to 2.8.1 does this, and all versions
+  since 0.1.0 left the links to it, except in `rename`, `rename_dir`, `layout`,
+  `read_dir_plus` and `set_dir_defaults`. The crate now follows the links itself in
+  every call. No setting of an older version avoids this.
+- Links in the directories of a path now work in every call when they have an
+  absolute value in a subdirectory, which was `EINVAL`, or end with `..`, which was
+  `ENOTSUP`.
 - A call through a symbolic link could go to the directory that the link led to
   before, on every supported release of DAOS and since 0.1.0. An example: a
   mount had read `/current/x` while `/current` led to `/v1`, and kept the handle
@@ -137,9 +148,9 @@ See `Dfs` for the rules for other clients, and `rename` for the steps to recover
   found when it cached the directory, after another process had changed them with
   `set_dir_defaults`.
 - A directory stays in the cache only when its lookup met no symbolic link. With a
-  cache a path through a link can take two walks on every call, the second one by
-  libdfs, which follows the links. Paths without links are cached for calls that
-  only read, as before.
+  cache a path through a link can take two walks on every call, the second one to
+  follow the links. Paths without links are cached for calls that only read, as
+  before.
 
 ## [0.2.2] - 2026-12-31
 

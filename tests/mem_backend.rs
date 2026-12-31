@@ -300,7 +300,7 @@ fn iteration_error_is_reported_once() {
 
 #[test]
 fn create_dir_all_tolerates_a_racing_creator() {
-    // Without a cache every directory is looked up in one call.
+    // Without a cache every directory is looked up from the root.
     let m = Arc::new(MemDfs::new());
     let options = ConnectOptions::new("p", "c").dir_cache_capacity(0);
     let dfs = Dfs::connect_mock_with(m.clone(), &options).unwrap();
@@ -316,9 +316,10 @@ fn create_dir_all_tolerates_a_racing_creator() {
     dfs.create_dir_all("/race/a/b/c").unwrap();
     assert_eq!(m.calls("dfs_mkdir") - calls, 2);
     // The parents of c, b and a on the way up, and those of b and c on the
-    // way down. Two looks at a in the same parent, and one at b and at c.
+    // way down, with the root in one call and each directory below it in one.
     assert_eq!(m.calls("dfs_lookup") - looks.0, 5);
-    assert_eq!(m.calls("dfs_lookup_rel") - looks.1, 4);
+    // Two looks at a in the same parent, and one at b and at c.
+    assert_eq!(m.calls("dfs_lookup_rel") - looks.1, 1 + 2 + 3 + 4);
     assert!(dfs.metadata("/race/a/b/c").unwrap().is_dir());
     // Second step races: /race/x is created by us (step 1), the mkdir of
     // /race/x/y (step 2) reports EEXIST. The crate looks up the entry;
@@ -332,7 +333,8 @@ fn create_dir_all_tolerates_a_racing_creator() {
     // the look for the entry and before the mkdir: success.
     dfs.create_dir("/race/x/y").unwrap();
     let calls = m.calls("dfs_mkdir");
-    m.fail_next("dfs_lookup_rel", libc::ENOENT);
+    // After /race and /race/x.
+    m.fail_nth("dfs_lookup_rel", 2, libc::ENOENT, 1);
     dfs.create_dir_all("/race/x/y").unwrap();
     assert_eq!(m.calls("dfs_mkdir") - calls, 1);
     // An existing non-directory in the path is EEXIST.

@@ -467,9 +467,9 @@ DFS:
   refuses a non-empty range that starts there: libdaos before 2.8.1 truncates
   wrongly at such a size, and the crate cannot tell which library has the
   correction.
-- Symbolic links are neither created nor moved. libdfs follows a link with an
-  absolute value only in the root directory, and never one whose value ends
-  with a `..` component (see [paths][path]).
+- Symbolic links are neither created nor moved. The crate follows them in the
+  directories of a path. A program that leaves this to libdfs can come to
+  another file by the same path (see [paths][path]).
 - On DAOS 2.6 and 2.8, an entry that `rename` or `rename_dir` has put in place
   of an existing one can for some time be removed and moved only through a
   mount with DTX. On a mount without it these calls can return

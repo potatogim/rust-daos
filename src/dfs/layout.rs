@@ -568,22 +568,18 @@ mod tests {
         // Every handle of the walks was released.
         assert_eq!(mem.open_objects(), open);
 
-        // The calls that leave the path to libdfs see the link itself in
-        // the last component, and fail on an absolute link in the middle
-        // of a path below the root directory.
+        // Other calls see the link itself in the last component, and go
+        // through one in the middle in the same way.
         assert_eq!(
             dfs.metadata("/sub/abs").unwrap().file_type(),
             FileType::Symlink
         );
-        assert_eq!(
-            dfs.metadata("/sub/absdir/f").unwrap_err().raw_os_error(),
-            Some(libc::EINVAL)
-        );
-        assert_eq!(
-            dfs.read_dir("/sub/absdir").unwrap_err().raw_os_error(),
-            Some(libc::EINVAL)
-        );
-        assert_eq!(dfs.read("/sub/reldir/f").unwrap(), b"payload");
+        for through in ["/sub/absdir", "/sub/reldir", "/sub/up/data"] {
+            let path = format!("{through}/f");
+            assert_eq!(dfs.metadata(&path).unwrap().len(), 7, "{path}");
+            assert_eq!(dfs.read(&path).unwrap(), b"payload", "{path}");
+            assert_eq!(dfs.read_dir(through).unwrap().count(), 1, "{through}");
+        }
         // A handle keeps reporting the layout of its object.
         let f = dfs.open("/data/f").unwrap();
         let ids = mem.calls("dfs_obj2id");

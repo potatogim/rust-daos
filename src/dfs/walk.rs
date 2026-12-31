@@ -1,10 +1,10 @@
 // Copyright (c) 2026 Jihyeon Gim
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Resolution of a path one component at a time, for the calls that must
-//! see every directory on the way themselves: a move needs the object ids of
-//! both parents and of every ancestor of the destination, and the layout of
-//! a path follows links that `dfs_lookup` refuses.
+//! Resolution of a path one component at a time. Every path with a link goes
+//! through here, because `dfs_lookup` refuses some links and can go on in a
+//! wrong directory after others. A move also needs the object ids of both
+//! parents and of every ancestor of the destination.
 //!
 //! The walk never uses the directory handle cache. Every handle it opens is
 //! released when the [`Walk`] is finished or dropped, under the operation

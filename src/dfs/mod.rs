@@ -1047,46 +1047,30 @@ impl Mount {
         }
     }
 
-    /// Look up a directory with `dfs_lookup`, which follows links and does
-    /// not tell whether it did (no cache).
+    /// Look up a directory and follow the links on the way (no cache).
+    ///
+    /// The links are followed here and not by `dfs_lookup`. After a `..` in
+    /// the value of a link it does not know the directory above the one it has
+    /// come to. When the next name there is a link that leads up as well, it
+    /// goes on in a wrong directory (seen on DAOS 2.6.0 to 2.8.1).
     fn lookup_dir(&self, op: &Op<'_>, dir: &str) -> Result<Arc<DirHandle>> {
-        let c = cstring(dir)?;
-        let mut obj: *mut dfs_obj_t = std::ptr::null_mut();
-        let mut mode: sys::mode_t = 0;
-        // SAFETY: valid dfs_t under the gate, NUL-terminated absolute path,
-        // out-pointers to locals; stbuf may be NULL.
-        let rc = unsafe {
-            op.backend().dfs_lookup(
-                op.dfs(),
-                c.as_ptr(),
-                self.lookup_flags(),
-                &mut obj,
-                &mut mode,
-                std::ptr::null_mut(),
-            )
-        };
-        if rc != 0 {
-            return Err(Error::dfs("dfs_lookup", rc, dir));
-        }
-        let (slot, _) = self.track(ObjPtr(obj));
-        let handle = Arc::new(DirHandle {
-            mount: self.view.clone(),
-            obj: ObjPtr(obj),
-            slot,
-            stamp: self.stamp,
-        });
-        if mode & sys::S_IFMT != sys::S_IFDIR {
-            drop(handle);
-            return Err(Error::dfs("dfs_lookup", libc::ENOTDIR, dir));
-        }
+        const WHAT: &str = "dfs_lookup";
+        let mut walk = walk::Walk::resolve(self, op, dir, true, WHAT).map_err(|e| {
+            match e.raw_os_error() {
+                // The answer of `dfs_lookup` also for a file in the middle.
+                Some(libc::ENOENT | libc::ENOTDIR) => Error::dfs(WHAT, libc::ENOENT, dir),
+                _ => e,
+            }
+        })?;
+        let handle = self.adopt_dir(walk.take_dir(WHAT, dir)?);
+        walk.finish()?;
         Ok(handle)
     }
 
     /// Look up a directory other than the root one component at a time and
-    /// follow no link. It asks the servers for as many entries as
-    /// `dfs_lookup`, with a call of libdfs for each. `None` when there is a
-    /// link on the path or a lookup fails for another reason than a missing
-    /// entry: [`Mount::lookup_dir`] has the answer then.
+    /// follow no link. `None` when there is a link on the path or a lookup
+    /// fails for another reason than a missing entry: [`Mount::lookup_dir`] has
+    /// the answer then.
     ///
     /// `way` gets each part of the path that was looked up, by its length, with
     /// the object id of the directory there; `None` for the part that is not
@@ -2450,9 +2434,6 @@ impl Dfs {
         if let Some(e) = op.backend().lacks("dfs_readdirplus") {
             return Err(e);
         }
-        // The path is resolved here, one component at a time, and not by
-        // `dfs_lookup`: for a link that ends in `..` that call fails with
-        // `ENOTSUP` and does not close the directory object it had opened.
         let mut walk = walk::Walk::resolve(&self.mount, &op, &p, true, "read_dir_plus")?;
         let h = self.mount.adopt_dir(walk.take_dir("read_dir_plus", &p)?);
         walk.finish()?;
@@ -3847,10 +3828,13 @@ mod link_tests {
 
     /// Links to `/v1` that are replaced by ones to `/v2`: the path to use, the
     /// link that is replaced, and its two values.
-    const LINKS: [(&str, &str, [&str; 2]); 4] = [
+    const LINKS: [(&str, &str, [&str; 2]); 6] = [
         ("/current", "/current", ["v1", "v2"]),
         ("/current", "/current", ["/v1", "/v2"]),
         ("/links/current", "/links/current", ["../v1", "../v2"]),
+        // `dfs_lookup` refuses these two.
+        ("/links/current", "/links/current", ["/v1", "/v2"]),
+        ("/links/up", "/links/up", ["../v1/sub/..", "../v2/sub/.."]),
         // One link behind another.
         ("/outer", "/inner", ["v1", "v2"]),
     ];
@@ -3954,6 +3938,61 @@ mod link_tests {
                     assert_eq!(state(&other, "/v2"), expected, "{what}");
                 }
             }
+        }
+    }
+
+    /// `/a/b/p` leads up to `/a/q`, on to `/a/r` and up again to `/v2`.
+    /// `dfs_lookup` ends in `/a/v2`.
+    #[test]
+    fn links_that_lead_up_twice() {
+        for &cached in some(&[1024, 0], 1) {
+            for (name, change) in CHANGES {
+                let what = format!("{name}, room for {cached}");
+                let options = ConnectOptions::new("p", "c").dir_cache_capacity(cached);
+                let (mem, ours, other) = clients(&options);
+                two_versions(&other);
+                other.create_dir_all("/a/b").unwrap();
+                elsewhere(&mem).rename_dir("/v1", "/a/v2").unwrap();
+                mem.symlink(&other, "/a/b/p", "../q");
+                mem.symlink(&other, "/a/q", "r");
+                mem.symlink(&other, "/a/r", "../v2");
+                let id = |path: &str| other.layout(path).unwrap().object_id;
+                assert_eq!(native_id(&mem, &ours, "/a/b/p"), id("/a/v2"));
+
+                assert_eq!(id("/a/b/p"), id("/v2"));
+                assert_eq!(ours.read("/a/b/p/x").unwrap(), b"/v2/x");
+                assert!(ours.exists("/a/b/p/only-v2").unwrap());
+                assert!(!ours.exists("/a/b/p/only-v1").unwrap());
+                assert!(ours.metadata("/a/b/p/only-v2").unwrap().is_file());
+                let names = |dir: &str| -> Vec<_> {
+                    let list = ours.read_dir(dir).unwrap();
+                    list.map(|e| e.unwrap().file_name().to_owned()).collect()
+                };
+                assert_eq!(names("/a/b/p"), names("/v2"));
+                let wrong = state(&other, "/a/v2");
+                change(&ours, "/a/b/p").unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(state(&other, "/a/v2"), wrong, "{what}");
+                let expected = changed(&options, change);
+                assert_eq!(state(&other, "/v2"), expected, "{what}");
+            }
+        }
+    }
+
+    /// The object that `dfs_lookup` finds under `path`.
+    fn native_id(mem: &MemDfs, dfs: &Dfs, path: &str) -> ObjectId {
+        use crate::sys::api::Raw as _;
+        let op = dfs.mount.enter().unwrap();
+        let path = cstring(path).unwrap();
+        let mut obj: *mut dfs_obj_t = std::ptr::null_mut();
+        let null = std::ptr::null_mut();
+        // SAFETY: a live mount under the gate; NUL-terminated path; out-pointer
+        // to a local. The handle is released once.
+        unsafe {
+            let rc = mem.dfs_lookup(op.dfs(), path.as_ptr(), 0, &mut obj, null, null.cast());
+            assert_eq!(rc, 0);
+            let id = walk::object_id(&op, ObjPtr(obj), "").unwrap();
+            assert_eq!(mem.dfs_release(obj), 0);
+            id
         }
     }
 
@@ -5001,8 +5040,14 @@ mod link_tests {
                 std::thread::scope(|s| {
                     let removal = s.spawn(|| call(ours, "/current/x"));
                     assert!(parent.wait_entered(LIMIT), "{name}, {what}");
-                    let entry = mem.pause_next("dfs_lookup_rel");
+                    // The link and `v1` are looked up before the entry.
+                    let on_the_way = [
+                        mem.pause_next("dfs_lookup_rel"),
+                        mem.pause_also("dfs_lookup_rel"),
+                    ];
+                    let entry = mem.pause_also("dfs_lookup_rel");
                     drop(parent);
+                    drop(on_the_way);
                     assert!(entry.wait_entered(LIMIT), "{name}, {what}");
                     other.remove_file("/current").unwrap();
                     mem.symlink(other, "/current", "v2");
@@ -5037,7 +5082,7 @@ mod link_tests {
     }
 
     /// A file on the path ends the lookup of the parent, with the same answer
-    /// as from `dfs_lookup` and without asking it.
+    /// as from `dfs_lookup`.
     #[test]
     fn a_file_on_the_path_is_no_directory() {
         for cached in [0, 1024] {
@@ -5046,14 +5091,12 @@ mod link_tests {
             ours.write("/d/f", b"file").unwrap();
             let open = mem.open_objects();
             for (path, errno) in [("/d/f/x", libc::ENOTDIR), ("/d/f/g/x", libc::ENOENT)] {
-                let native = mem.calls("dfs_lookup");
                 match ours.remove_file(path).unwrap_err() {
                     Error::Dfs { op, errno: e, .. } => {
                         assert_eq!((op, e), ("dfs_lookup", errno), "{path}, room for {cached}")
                     }
                     e => panic!("{path}: {e}"),
                 }
-                assert_eq!(mem.calls("dfs_lookup") == native, cached > 0, "{path}");
                 let error = ours.write(path, b"below").unwrap_err();
                 assert_eq!(error.raw_os_error(), Some(libc::ENOTDIR), "{path}: {error}");
             }
@@ -5117,8 +5160,8 @@ mod link_tests {
             ours.write("/l/x", b"new").unwrap();
             assert_eq!(ours.read("/p/x").unwrap(), b"new");
             // The directory was there at the first look and not at the second.
-            let on_the_way = if cached == 0 { 0 } else { 1 };
-            mem.fail_nth("dfs_lookup_rel", on_the_way + 1, libc::ENOENT, 1);
+            // `/p` is looked up before them.
+            mem.fail_nth("dfs_lookup_rel", 2, libc::ENOENT, 1);
             let error = ours.create_dir_all("/p/d").unwrap_err();
             assert!(error.is_not_found(), "{error}");
             assert_eq!(mem.calls("dfs_mkdir"), made);
@@ -5171,11 +5214,12 @@ mod link_tests {
         // One request for each directory of the path, and none from then on.
         assert_eq!(cost("/v1/tree/a/b"), 3);
         assert_eq!(cost("/v1/tree/a/b"), 0);
-        // One finds the link, and libdfs resolves the path, every time.
-        assert_eq!(cost("/current/tree/a/b"), 2);
-        assert_eq!(cost("/current/tree/a/b"), 2);
+        // One finds the link. Then the path is resolved from the root, with the
+        // link and three directories, every time.
+        assert_eq!(cost("/current/tree/a/b"), 6);
+        assert_eq!(cost("/current/tree/a/b"), 6);
         let open = mem.open_objects();
-        assert_eq!(cost("/current/tree/a/b"), 2);
+        assert_eq!(cost("/current/tree/a/b"), 6);
         assert_eq!(mem.open_objects(), open);
 
         // A missing directory is not looked for twice.
@@ -5212,12 +5256,11 @@ mod link_tests {
         );
         assert!(mem.open_objects() <= open + 1);
 
-        // Without the function that shows links no other directory than the
-        // root is added to the cache.
+        // Without the function that shows links the path is not left to libdfs.
         mem.set_absent("dfs_lookup_rel", true);
-        ours.metadata("/v2/tree/a/b").unwrap();
-        let before = mem.calls("dfs_lookup");
-        ours.metadata("/v2/tree/a/b").unwrap();
-        assert_eq!(mem.calls("dfs_lookup"), before + 1);
+        match ours.metadata("/v2/tree/a/b") {
+            Err(Error::MissingSymbol { name, .. }) => assert_eq!(name, "dfs_lookup_rel"),
+            other => panic!("{other:?}"),
+        }
     }
 }

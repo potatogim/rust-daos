@@ -879,9 +879,8 @@ mod tests {
                 .map(|e| e.unwrap().0.file_name().to_string_lossy().into_owned())
                 .collect()
         };
-        // A link to the directory above, which the native lookup cannot
-        // end on, an absolute link below the root directory, and a
-        // relative one.
+        // A link to the directory above, an absolute link below the root
+        // directory, and a relative one.
         assert_eq!(names("/a/b/up"), ["b", "one"]);
         assert_eq!(names("/a/b/abs"), ["b", "one"]);
         assert_eq!(names("/a/b/rel"), ["abs", "rel", "two", "up"]);
@@ -897,11 +896,11 @@ mod tests {
         assert_eq!(errno("/a/missing"), libc::ENOENT);
         assert_eq!(errno("/a/one"), libc::ENOTDIR);
         assert_eq!(errno("/a/b/up/one"), libc::ENOTDIR);
-        // The native lookup refuses the same path.
-        assert_eq!(
-            dfs.read_dir("/a/b/up").unwrap_err().raw_os_error(),
-            Some(libc::ENOTSUP)
-        );
+        for path in ["/a/b/up", "/a/b/abs"] {
+            let listed = dfs.read_dir(path).unwrap().map(|e| e.unwrap());
+            let listed: Vec<_> = listed.map(|e| e.file_name().to_owned()).collect();
+            assert_eq!(listed, ["b", "one"]);
+        }
         // Nothing stays open: the mount and its container close.
         dfs.close(Duration::from_secs(1)).unwrap();
         assert_eq!(mem.open_objects(), 0);

@@ -1612,9 +1612,7 @@ fn file_resize_and_punch() {
     finish(dfs, &base);
 }
 
-/// A link to the directory above. The native lookup cannot end on it; the
-/// calls that resolve their path in the crate follow it. The mount and the
-/// container can be closed afterwards.
+/// A link to the directory above, which `dfs_lookup` refuses.
 fn links_to_the_parent_are_followed() {
     use std::os::unix::fs::symlink;
     needs_copy();
@@ -1645,15 +1643,11 @@ fn links_to_the_parent_are_followed() {
         assert_eq!(a.chunk_size, 256 << 10);
     }
     assert_eq!(dfs.layout(&link).unwrap(), a);
-    // libdfs does not close the object of the parent then. It is lost with this
-    // process.
-    let native = dfs.read_dir(&link).map(|_| ()).unwrap_err();
-    println!("the native lookup on the same path: {native}");
-    assert_eq!(native.raw_os_error(), Some(libc::ENOTSUP));
-    let container = dfs.container_handle().unwrap();
-    dfs.remove_all(&base).unwrap();
-    dfs.close(T).unwrap();
-    container.close(T).unwrap();
+    assert_eq!(sorted_names(&dfs, &link), ["b", "one"]);
+    assert_eq!(dfs.read(&format!("{link}/one")).unwrap(), b"1");
+    dfs.remove_file(&format!("{link}/one")).unwrap();
+    assert_eq!(sorted_names(&dfs, &format!("{base}/up/a")), ["b"]);
+    finish(dfs, &base);
 }
 
 /// Build a small local tree with symbolic links and copy it to
@@ -1799,6 +1793,52 @@ fn a_replaced_link_leads_to_the_new_directory() {
     assert_eq!(names("current"), names("v2"));
     assert_eq!(names("v2/sub"), Vec::<String>::new());
     assert_eq!(dfs.read(&at("v2/written")).unwrap(), b"new");
+    finish(dfs, &base);
+}
+
+/// Links that lead up, on to another link of the same directory and up again.
+/// libdfs takes the second `..` from the wrong directory:
+///
+/// ```text
+/// t/a/b/p    ->    ../q        that is t/a/q
+/// t/a/q      ->    r           that is t/a/r
+/// t/a/r      ->    ../z        that is t/z, and not t/a/z
+/// ```
+fn links_that_lead_up_twice() {
+    use std::os::unix::fs::symlink;
+    needs_copy();
+    let (e, dfs, base) = setup();
+    let local = LocalDir::new("up-twice");
+    let tree = local.0.join("t");
+    std::fs::create_dir_all(tree.join("a/b")).unwrap();
+    for (dir, content) in [("z", "right"), ("a/z", "wrong")] {
+        std::fs::create_dir_all(tree.join(dir)).unwrap();
+        for name in ["read", "removed", "written"] {
+            std::fs::write(tree.join(dir).join(name), content).unwrap();
+        }
+        std::fs::write(tree.join(dir).join(content), content).unwrap();
+    }
+    symlink("../q", tree.join("a/b/p")).unwrap();
+    symlink("r", tree.join("a/q")).unwrap();
+    symlink("../z", tree.join("a/r")).unwrap();
+    copy_into(&e, &tree, &base);
+    let at = |rest: &str| format!("{base}/t/{rest}");
+    let names = |dir: &str| sorted_names(&dfs, &at(dir));
+    let through = "a/b/p";
+    let wrong = names("a/z");
+    let listed = names(through);
+    let read = dfs.read(&at("a/b/p/read")).unwrap();
+    dfs.write(&at("a/b/p/written"), b"new").unwrap();
+    dfs.write(&at("a/b/p/created"), b"new").unwrap();
+    dfs.remove_file(&at("a/b/p/removed")).unwrap();
+    assert_eq!(names("a/z"), wrong);
+    assert_eq!(listed, ["read", "removed", "right", "written"]);
+    assert_eq!(read, b"right");
+    assert_eq!(names("z"), ["created", "read", "right", "written"]);
+    assert_eq!(dfs.read(&at("z/written")).unwrap(), b"new");
+    assert_eq!(dfs.read(&at("a/z/written")).unwrap(), b"wrong");
+    let id = |path: &str| dfs.layout(&at(path)).unwrap().object_id;
+    assert_eq!(id(through), id("z"));
     finish(dfs, &base);
 }
 
@@ -2018,16 +2058,10 @@ fn links_types_and_layout() {
         dfs.metadata(&at("sub/dangling")).unwrap().file_type(),
         FileType::Symlink
     );
-    // The native lookup follows a relative link in a subdirectory and
-    // refuses an absolute one there.
-    assert_eq!(dfs.read(&at("sub/reldir/f")).unwrap(), b"payload");
-    let through_abs = dfs.metadata(&at("sub/absdir/f")).unwrap_err();
-    println!("metadata below an absolute link in a subdirectory: {through_abs}");
-    assert_eq!(through_abs.raw_os_error(), Some(libc::EINVAL));
-    let listing = dfs.read_dir(&at("sub/absdir")).map(|_| ()).unwrap_err();
-    println!("listing of an absolute link in a subdirectory: {listing}");
-    assert_eq!(listing.raw_os_error(), Some(libc::EINVAL));
-    assert_eq!(sorted_names(&dfs, &at("sub/reldir")), ["f"]);
+    for dir in ["sub/reldir", "sub/absdir"] {
+        assert_eq!(dfs.read(&at(&format!("{dir}/f"))).unwrap(), b"payload");
+        assert_eq!(sorted_names(&dfs, &at(dir)), ["f"]);
+    }
     finish(dfs, &base);
 }
 
@@ -2064,6 +2098,7 @@ fn helper_remove_and_create() {
     let (removed, gone, again) = remove_and_create(&dfs, &p);
     dfs.close(T).unwrap();
     println!("counts {removed} {gone} {again}");
+    assert!(removed + gone + again > 0);
 }
 
 fn helper_remove_recreate() {
@@ -3385,6 +3420,11 @@ fn main() {
         Case {
             name: "a_replaced_link_leads_to_the_new_directory",
             run: a_replaced_link_leads_to_the_new_directory,
+            env: &[("DFS_USE_DTX", None)],
+        },
+        Case {
+            name: "links_that_lead_up_twice",
+            run: links_that_lead_up_twice,
             env: &[("DFS_USE_DTX", None)],
         },
         Case {

@@ -152,13 +152,14 @@ impl Dfs {
     ///    - [`file_type`](Dfs::file_type) is a file for both. `layout` follows a
     ///      symbolic link, so it does not tell a link from a second name.
     ///    - [`layout`](Dfs::layout) has the same `object_id` for both.
-    ///    - When the last components are the same, `layout` has different
-    ///      `object_id`s for the two parent directories. Otherwise both paths lead
-    ///      to one name, and removing it empties the file under the second one.
+    ///    - When the last components are the same, the `object_id`s of the two
+    ///      parent directories differ. If those are the same too, both paths lead
+    ///      to one name.
     /// 2. Copy the content to a new file under a third name, close it, and
     ///    compare the copy with what you expect.
-    /// 3. Give the new file the extended attributes of `from`, if they matter.
-    ///    They belong to the name, and `to` may not have all of them.
+    /// 3. If extended attributes matter, look at both names and give the new file
+    ///    the ones you need. They belong to the name, and the one that the move
+    ///    has made may not have all of them. Stop if you cannot tell which to keep.
     /// 4. Remove both old names, and only now: this empties their object.
     /// 5. Move the new file to `to`.
     ///
@@ -882,6 +883,7 @@ mod tests {
             assert_eq!(id("/a") != id("/pub"), two_names, "{target}");
         }
         // What the check prevents: this empties the file of the other name.
+        assert_eq!(n.read("/b/f").unwrap(), b"data");
         n.remove_file("/a/f").unwrap();
         assert!(n.remove_file("/pub/f").unwrap_err().is_not_found());
         assert_eq!(n.read("/b/f").unwrap(), b"");
