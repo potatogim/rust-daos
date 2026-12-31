@@ -169,10 +169,7 @@ impl Dfs {
     /// class and chunk size, and for a directory the classes new entries in
     /// it get by default.
     ///
-    /// Symbolic links are followed, also in the last component, and with
-    /// absolute values in any directory: the crate resolves the path one
-    /// component at a time (other calls leave that to `dfs_lookup`, which
-    /// refuses an absolute link outside the root directory). A link whose
+    /// Symbolic links are followed, also in the last component. A link whose
     /// target is missing is `ENOENT`.
     ///
     /// Errors the crate decides itself are [`Error::Dfs`] with `op`
@@ -578,7 +575,9 @@ mod tests {
             let path = format!("{through}/f");
             assert_eq!(dfs.metadata(&path).unwrap().len(), 7, "{path}");
             assert_eq!(dfs.read(&path).unwrap(), b"payload", "{path}");
-            assert_eq!(dfs.read_dir(through).unwrap().count(), 1, "{through}");
+            let listed = dfs.read_dir(through).unwrap().map(|e| e.unwrap());
+            let listed: Vec<_> = listed.map(|e| e.file_name().to_owned()).collect();
+            assert_eq!(listed, ["f"], "{through}");
         }
         // A handle keeps reporting the layout of its object.
         let f = dfs.open("/data/f").unwrap();

@@ -27,9 +27,6 @@ const MAX_LINKS: u32 = 40;
 pub(crate) struct Dir {
     pub(crate) obj: ObjPtr,
     pub(crate) id: ObjectId,
-    /// Bytes this directory adds to the resolved path: its name and one
-    /// separator (0 for the root).
-    len: usize,
 }
 
 /// What the last component of a walked path is.
@@ -218,7 +215,6 @@ impl<'a> Walk<'a> {
         walk.stack.push(Dir {
             obj: ObjPtr(root),
             id: ObjectId::default(),
-            len: 0,
         });
         walk.stack[0].id = object_id(op, ObjPtr(root), path)?;
 
@@ -239,7 +235,6 @@ impl<'a> Walk<'a> {
             if name.len() > sys::DFS_MAX_NAME {
                 return Err(own(libc::ENAMETOOLONG));
             }
-            let name_len = name.len() + 1;
             let cname = CString::new(name).map_err(|_| own(libc::EINVAL))?;
             let dir = walk.parent().id;
             let parent = walk.parent().obj;
@@ -310,13 +305,6 @@ impl<'a> Walk<'a> {
                     pending.push_front(part);
                 }
                 walk.seen.last_mut().expect("pushed above").value = Some(value);
-                // The path as it stands now: the directories walked so far
-                // and what is still to resolve.
-                let above: usize = walk.stack.iter().map(|d| d.len).sum();
-                let left: usize = pending.iter().map(|p| p.len() + 1).sum();
-                if above + left >= sys::DFS_MAX_PATH {
-                    return Err(own(libc::ENAMETOOLONG));
-                }
                 continue;
             }
             if is_last {
@@ -328,11 +316,7 @@ impl<'a> Walk<'a> {
                 let _ = walk.release(obj);
                 return Err(own(libc::ENOTDIR));
             }
-            walk.stack.push(Dir {
-                obj,
-                id,
-                len: name_len,
-            });
+            walk.stack.push(Dir { obj, id });
         }
         Ok(walk)
     }

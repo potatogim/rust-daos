@@ -25,6 +25,9 @@ Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
 - Links in the directories of a path now work in every call when they have an
   absolute value in a subdirectory, which was `EINVAL`, or end with `..`, which was
   `ENOTSUP`.
+- `rename`, `rename_dir`, `layout`, `read_dir_plus` and `set_dir_defaults` no longer
+  return `ENAMETOOLONG` for a path that has more than 4095 bytes only when its links
+  are followed.
 - A call through a symbolic link could go to the directory that the link led to
   before, on every supported release of DAOS and since 0.1.0. An example: a
   mount had read `/current/x` while `/current` led to `/v1`, and kept the handle

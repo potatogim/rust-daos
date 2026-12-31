@@ -145,8 +145,8 @@ impl Dfs {
     ///
     /// To recover, first finish all writes to the file, also those through handles
     /// that are open. From before step 1 until the end of step 5, other clients
-    /// must leave the file, the three names, and the directories and links of their
-    /// paths alone.
+    /// must leave the file, the three names and the directories of their paths
+    /// alone. Use paths without symbolic links.
     ///
     /// 1. Check that these are two names of one object, and stop if not:
     ///    - [`file_type`](Dfs::file_type) is a file for both. `layout` follows a
@@ -157,9 +157,10 @@ impl Dfs {
     ///      to one name.
     /// 2. Copy the content to a new file under a third name, close it, and
     ///    compare the copy with what you expect.
-    /// 3. If extended attributes matter, look at both names and give the new file
-    ///    the ones you need. They belong to the name, and the one that the move
-    ///    has made may not have all of them. Stop if you cannot tell which to keep.
+    /// 3. If extended attributes matter, look at both names. They belong to the
+    ///    name, and the one that the move has made may not have all of them. Copy
+    ///    the ones you need, and check them on the new file. Stop if you cannot
+    ///    tell which to keep.
     /// 4. Remove both old names, and only now: this empties their object.
     /// 5. Move the new file to `to`.
     ///
@@ -740,48 +741,26 @@ mod tests {
         check("absent function");
     }
 
+    /// Only the path that is given and the value of each link have a longest
+    /// length, not the path that they make together.
     #[test]
-    fn link_expansion_counts_the_directories_above() {
+    fn a_path_can_get_long_through_links() {
         let m = mounts();
         let d = &m.dtx;
-        // 2,814 bytes of directories, and a relative link below them whose
-        // value alone would fit.
-        let deep: String = (0..14).map(|_| format!("/{}", "x".repeat(200))).collect();
-        d.create_dir_all(&deep).unwrap();
-        let value = vec!["y".repeat(200); 7].join("/");
-        m.mem.symlink(d, &format!("{deep}/long"), &value);
-        m.mem.symlink(d, &format!("{deep}/short"), "y");
-        d.write("/f", b"ff").unwrap();
-        let lookups = m.mem.calls("dfs_lookup_rel");
-        // Expanded, the path has 4,096 bytes or more: refused at the link.
-        assert_eq!(
-            errno(d.rename(&format!("{deep}/long/f"), "/n"), "rename"),
-            libc::ENAMETOOLONG
-        );
-        // The root of the walk, the 14 directories and the link.
-        assert_eq!(m.mem.calls("dfs_lookup_rel"), lookups + 15);
-        assert_eq!(
-            errno(d.rename("/f", &format!("{deep}/long/n")), "rename"),
-            libc::ENAMETOOLONG
-        );
-        // A short value at the same depth is followed.
-        assert_eq!(
-            errno(d.rename(&format!("{deep}/short/f"), "/n"), "dfs_lookup_rel"),
-            libc::ENOENT
-        );
-        // The same long value near the root fits.
-        m.mem.symlink(d, "/long", &value);
-        assert_eq!(
-            errno(d.rename("/long/f", "/n"), "dfs_lookup_rel"),
-            libc::ENOENT
-        );
-        // An absolute value starts again at the root.
-        m.mem
-            .symlink(d, &format!("{deep}/abs"), &format!("/{value}"));
-        assert_eq!(
-            errno(d.rename(&format!("{deep}/abs/f"), "/n"), "dfs_lookup_rel"),
-            libc::ENOENT
-        );
+        let part = |c: &str| vec![c.repeat(200); 14].join("/");
+        let (above, below) = (part("x"), part("y"));
+        d.create_dir_all(&format!("/{above}")).unwrap();
+        m.mem.symlink(d, "/above", &above);
+        d.create_dir_all(&format!("/above/{below}")).unwrap();
+        m.mem.symlink(d, &format!("/{above}/below"), &below);
+        // 5,629 bytes with the links followed.
+        d.create_dir("/above/below/d").unwrap();
+        d.write("/above/below/d/f", b"ff").unwrap();
+        d.rename("/above/below/d/f", "/above/below/d/g").unwrap();
+        assert_eq!(d.read("/above/below/d/g").unwrap(), b"ff");
+        assert_eq!(d.read_dir("/above/below/d").unwrap().count(), 1);
+        let (dir, file) = (d.layout("/above/below/d"), d.layout("/above/below/d/g"));
+        assert_ne!(dir.unwrap().object_id, file.unwrap().object_id);
     }
 
     #[test]

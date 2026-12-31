@@ -511,8 +511,9 @@ impl State {
     /// with `follow_last`; an absolute path is accepted from the root directory
     /// only, which also makes an absolute link value outside the root
     /// directory `EINVAL`; `..` climbs one level and must be followed by a
-    /// name. After it the directory counts as its own parent, so a link that
-    /// is found there and climbs again stays in it.
+    /// name. After it the directory counts as its own parent. A link that comes
+    /// next is refused when its value begins with `..`, but one that leads to
+    /// another such link is not, and the second `..` stays in the directory.
     fn walk(
         &self,
         start: Found,
@@ -527,15 +528,20 @@ impl State {
             return Err(libc::EINVAL);
         }
         let mut cur = start;
+        let mut climbed = false;
         let mut tokens = path
             .split(|b| *b == b'/')
             .filter(|c| !c.is_empty())
             .peekable();
         while let Some(token) = tokens.next() {
+            let after_climb = std::mem::take(&mut climbed);
             let node = self.nodes.get(&cur.oid).ok_or(libc::ENOENT)?;
-            if node.mode & sys::S_IFMT != sys::S_IFDIR {
+            match node.mode & sys::S_IFMT {
+                sys::S_IFDIR => {}
+                // Another link led to it, which was not followed further.
+                sys::S_IFLNK => return Err(libc::EINVAL),
                 // As libdfs, which does not answer `ENOTDIR` here.
-                return Err(libc::ENOENT);
+                _ => return Err(libc::ENOENT),
             }
             if token == b".." {
                 if cur.oid == ROOT {
@@ -549,13 +555,21 @@ impl State {
                     parent: cur.parent,
                     name: Vec::new(),
                 };
+                climbed = true;
                 continue;
             }
             let child = *node.children.get(token).ok_or(libc::ENOENT)?;
             let entry = self.nodes.get(&child).ok_or(libc::ENOENT)?;
             let last = tokens.peek().is_none();
-            if entry.mode & sys::S_IFMT == sys::S_IFLNK && (!last || follow_last) {
-                cur = self.walk(cur, &entry.link, true, depth + 1)?;
+            let is_link = entry.mode & sys::S_IFMT == sys::S_IFLNK;
+            if is_link && entry.link.is_empty() {
+                return Err(libc::EIO);
+            }
+            if is_link && (!last || follow_last) {
+                if after_climb && entry.link.starts_with(b"..") {
+                    return Err(libc::ENOTSUP);
+                }
+                cur = self.walk(cur, &entry.link, follow_last, depth + 1)?;
             } else {
                 cur = Found {
                     oid: child,
@@ -4347,7 +4361,11 @@ unsafe impl Raw for MemDfs {
                 name: name.to_vec(),
             };
             let mut e = st.nodes.get(&child).expect("an entry names an object");
-            if e.mode & sys::S_IFMT == sys::S_IFLNK && flags & libc::O_NOFOLLOW == 0 {
+            let is_link = e.mode & sys::S_IFMT == sys::S_IFLNK;
+            if is_link && e.link.is_empty() {
+                return libc::EIO;
+            }
+            if is_link && flags & libc::O_NOFOLLOW == 0 {
                 let start = unsafe { Self::found_of(parent) };
                 found = tri!(st.walk(start, &e.link, true, 0));
                 e = match st.nodes.get(&found.oid) {

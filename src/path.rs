@@ -15,15 +15,16 @@
 //! The crate creates no symbolic links, but a container may hold some.
 //!
 //! A link in the directories of a path is followed. Its value can be relative or
-//! absolute and can lead up with `..`, but not above the root of the container
-//! (`ENOENT`). After 40 links the call fails with `ELOOP`.
+//! absolute. One that leads above the root of the container is like a link whose
+//! target is missing: its lookup returns `ENOENT`. The 41st link of a path is
+//! `ELOOP`.
 //!
-//! A link in the last component is seen as a link by `metadata`, `file_type`,
-//! `open`, the remove calls, [`rename`](crate::Dfs::rename) and
-//! [`rename_dir`](crate::Dfs::rename_dir). So `metadata(link)` is
-//! [`FileType::Symlink`](crate::FileType::Symlink), also for a dangling one.
-//! The calls that need a directory, such as [`read_dir`](crate::Dfs::read_dir),
-//! and [`layout`](crate::Dfs::layout) follow it.
+//! In the last component [`read_dir`](crate::Dfs::read_dir),
+//! [`read_dir_plus`](crate::Dfs::read_dir_plus), [`layout`](crate::Dfs::layout)
+//! and [`set_dir_defaults`](crate::Dfs::set_dir_defaults) follow a link too. All
+//! other calls see the link itself: `file_type` is
+//! [`FileType::Symlink`](crate::FileType::Symlink), also when the target is
+//! missing.
 //!
 //! The crate follows the links itself, one component at a time. The lookup of
 //! libdfs refuses some of them, and it can go on in a wrong directory when several

@@ -309,8 +309,9 @@ fn create_dir_all_tolerates_a_racing_creator() {
     // because it is a directory.
     dfs.create_dir("/race").unwrap();
     dfs.create_dir("/race/a").unwrap(); // the racing creator
-                                        // Our view before the race: lookups of /race/a/b and /race/a miss.
-    m.fail_nth("dfs_lookup", 0, libc::ENOENT, 2);
+                                        // Our view before the race: lookups of /race/a/b and /race/a miss a.
+    m.fail_nth("dfs_lookup_rel", 1, libc::ENOENT, 1);
+    m.fail_nth("dfs_lookup_rel", 1, libc::ENOENT, 1);
     let calls = m.calls("dfs_mkdir");
     let looks = (m.calls("dfs_lookup"), m.calls("dfs_lookup_rel"));
     dfs.create_dir_all("/race/a/b/c").unwrap();
@@ -319,7 +320,7 @@ fn create_dir_all_tolerates_a_racing_creator() {
     // way down, with the root in one call and each directory below it in one.
     assert_eq!(m.calls("dfs_lookup") - looks.0, 5);
     // Two looks at a in the same parent, and one at b and at c.
-    assert_eq!(m.calls("dfs_lookup_rel") - looks.1, 1 + 2 + 3 + 4);
+    assert_eq!(m.calls("dfs_lookup_rel") - looks.1, 2 + 2 + 1 + 2 + 3 + 4);
     assert!(dfs.metadata("/race/a/b/c").unwrap().is_dir());
     // Second step races: /race/x is created by us (step 1), the mkdir of
     // /race/x/y (step 2) reports EEXIST. The crate looks up the entry;
