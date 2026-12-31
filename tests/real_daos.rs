@@ -19,6 +19,7 @@
 
 mod common;
 
+use std::ffi::OsStr;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -110,6 +111,8 @@ fn setup() -> (Env, Dfs, String) {
         .as_nanos();
     let case = std::env::var("RUST_DAOS_CASE").unwrap();
     let base = format!("{ROOT}/{case}-{}-{nanos}", std::process::id());
+    // A case that fails leaves it there. The case `cleanup_root` removes it.
+    println!("directory of this case: {base}");
     dfs.create_dir_all(ROOT).unwrap();
     // The case removes it at its end, so it must not be there already.
     dfs.create_dir(&base).unwrap();
@@ -1628,6 +1631,8 @@ fn links_to_the_parent_are_followed() {
         assert_eq!(a.chunk_size, 256 << 10);
     }
     assert_eq!(dfs.layout(&link).unwrap(), a);
+    // libdfs does not close the object of the parent then. It is lost with this
+    // process.
     let native = dfs.read_dir(&link).map(|_| ()).unwrap_err();
     println!("the native lookup on the same path: {native}");
     assert_eq!(native.raw_os_error(), Some(libc::ENOTSUP));
@@ -1700,7 +1705,10 @@ impl Drop for LocalDir {
 /// Later releases have one, but do not use it.
 fn needs_copy() {
     if let Some(sys) = env().sys.filter(|s| s != "daos_server") {
-        skip(&format!("the copy tool does not reach the system {sys}"));
+        skip(&format!(
+            "the copy tool uses the system of `daos_agent`, which may not be {sys} \
+             (leave DAOS_SYS unset when it is)"
+        ));
     }
     daos_tool(&["version"]);
 }
@@ -1708,11 +1716,11 @@ fn needs_copy() {
 /// Copy the local directory `src` into the directory `dir` of the test
 /// container, below its own name. Entries with other names stay there.
 fn copy_into(e: &Env, src: &std::path::Path, dir: &str) {
-    let src = src.display().to_string();
     let dst = format!("daos://{}/{}{dir}", e.pool, e.cont);
+    let args = ["filesystem", "copy", "--dst", &dst, "--src"].map(OsStr::new);
     // Not a reason to skip the case, which has made its directory by now.
-    let out = start_daos_tool(&["filesystem", "copy", "--src", &src, "--dst", &dst])
-        .expect("starting the daos tool");
+    let out =
+        start_daos_tool(&[&args[..], &[src.as_os_str()]].concat()).expect("starting the daos tool");
     assert!(
         out.status.success(),
         "daos filesystem copy: {:?}\n{}{}",

@@ -30,63 +30,17 @@ enum Moved {
 impl Dfs {
     /// Move the regular file `from` to `to`, inside this mount.
     ///
-    /// The checks and the move are separate requests to the servers: the
-    /// caller must keep other writers from changing the two entries and the
-    /// directories of both paths (creating the destination, moving a
-    /// directory on either path) until the call returns. This includes the
-    /// directory that will hold `to` and every directory above it: if
-    /// another client removes or replaces one of them after this call
-    /// resolved the path, libdfs still moves the entry into the directory
-    /// object it was given. The call can then return `Ok` and leave the
-    /// file under neither name that can be opened; it can also fail, for
-    /// example with `ENOENT`. This happens with and without DTX.
-    ///
-    /// The two paths are resolved one after the other. When both have been
-    /// resolved and a link, a directory or another entry that they share was
-    /// not the same each time, another client has replaced it, and both are
-    /// resolved again. So the file does not go from the directory behind an
-    /// old link to the one behind the new. A path that leads to no directory
-    /// at that moment ends the call at once, with `ENOENT` or `ENOTDIR`.
-    ///
-    /// There are four attempts, also when another client replaces `from`
-    /// itself and the mount has no DTX. If the last one ends like this the
-    /// call has changed nothing. It fails with `EAGAIN` when the paths did not
-    /// agree, and with `ENOENT` when `from` was replaced.
-    ///
-    /// After that libdfs reads both names once more, in the directories that
-    /// were found, and does not compare them with what was checked. What
-    /// another client has put there by then is moved or replaced. If `from`
-    /// has become a symbolic link, the call can return `Ok` and nothing has
-    /// moved.
-    ///
-    /// Atomic replacement is promised only on a mount whose
-    /// [`effective_consistency`](Dfs::effective_consistency) is
-    /// [`EffectiveConsistency::Dtx`], and under that condition.
+    /// Other clients must leave both entries and the directories of both paths
+    /// alone until the call has returned, with and without DTX. "Moves and
+    /// other clients" below tells what can be lost otherwise. Under this
+    /// condition:
     ///
     /// - `to` absent: the file gets the new name, on any mount. Without DTX
-    ///   libdfs inserts the new name and then removes the old one. A
-    ///   failure between the two leaves both names, sharing one object:
-    ///   reads and writes work through either, and
-    ///   [`remove_file`](Dfs::remove_file) on one of them empties the
-    ///   object, so the other name then reads as an empty file. To recover,
-    ///   read the content through either name, write it to a third name,
-    ///   then remove both old names. Extended attributes belong to the
-    ///   entry and are copied after the insert; when they matter, take them
-    ///   from the original name, which always has them. A later `rename`
-    ///   between those two names is refused with [`Error::Unsupported`] on
-    ///   every mount. A caller that needs the move to be atomic checks
-    ///   `effective_consistency() == Dtx` first; asking for
-    ///   [`Consistency::Balanced`](crate::Consistency::Balanced) is not
-    ///   enough, because `DFS_USE_DTX=0` overrides it on a container created
-    ///   relaxed.
-    ///
-    ///   A file that another client creates under `to` during the call can be
-    ///   lost, also without DTX: libdfs removes what it finds there by then,
-    ///   and the call returns `Ok`. A name that appears later still makes the
-    ///   move fail without DTX, with `EEXIST` and `op` `"dfs_move"`, and `from`
-    ///   stays as it was.
-    /// - `to` a regular file: it is replaced. This needs DTX; on any other
-    ///   mount the call returns [`Error::Unsupported`] before it changes
+    ///   libdfs enters the new name, copies the extended attributes and then
+    ///   removes the old name. A failure in between leaves both names, see "Two
+    ///   names for one file" below.
+    /// - `to` a regular file: it is replaced in one step. This needs DTX; on any
+    ///   other mount the call returns [`Error::Unsupported`] before it changes
     ///   anything. The object of the old destination is emptied: a
     ///   [`File`](crate::File) opened on `to` before the call keeps its
     ///   handle to that object, reads no data afterwards and never sees the
@@ -96,6 +50,17 @@ impl Dfs {
     /// - `from` and `to` name the same entry (the same name in the same
     ///   directory, also when the two paths reach it through different links):
     ///   `Ok`, without a `dfs_move`.
+    ///
+    /// A mount has DTX when its
+    /// [`effective_consistency`](Dfs::effective_consistency) is
+    /// [`EffectiveConsistency::Dtx`]. A caller that needs the move to be atomic
+    /// checks this first. Asking for
+    /// [`Consistency::Balanced`](crate::Consistency::Balanced) is not enough,
+    /// because `DFS_USE_DTX=0` overrides it on a container created relaxed.
+    ///
+    /// Nothing reads the content of the file. A file that has lost data
+    /// together with a target of the pool can be moved too, and can replace a
+    /// good one.
     ///
     /// A [`File`](crate::File) opened on `from` before the move keeps its
     /// object: `read_at`, `read_exact_at`, `write_all_at` and `size` work as
@@ -108,24 +73,93 @@ impl Dfs {
     ///
     /// Errors, as [`Error::Dfs`] with `op` `"rename"` unless noted: a
     /// read-only mount (`EPERM`); the root as either path (`EBUSY`); `from`
-    /// missing (`ENOENT`); `to` a directory (`EISDIR`); more than 40 symbolic
-    /// links on a path (`ELOOP`). [`Error::InvalidArgument`] when `from` is a
-    /// directory (use [`rename_dir`](Dfs::rename_dir)). [`Error::Unsupported`]
-    /// when `from` is a symbolic link or a special entry (libdfs does not
-    /// complete its transaction for a link), when `to` is one, or when both
-    /// are names of one object. A missing directory on a path is `ENOENT` with
-    /// `op` `"dfs_lookup_rel"`, and a failure of the move itself has `op`
-    /// `"dfs_move"`. [`Error::MissingSymbol`] when the library lacks
-    /// `dfs_lookup_rel`, `dfs_obj2id`, `dfs_get_symlink_value` or `dfs_move`,
-    /// or on a mount without DTX `dfs_osetattr`.
+    /// missing (`ENOENT`); `to` a directory (`EISDIR`); a directory of a path
+    /// that is none (`ENOTDIR`); more than 40 symbolic links on a path
+    /// (`ELOOP`). [`Error::InvalidArgument`] when `from` is a directory (use
+    /// [`rename_dir`](Dfs::rename_dir)). [`Error::Unsupported`] when `from` or
+    /// `to` is a symbolic link (libdfs does not complete its transaction for
+    /// one), or when both are names of one object. An entry of another type,
+    /// which libdfs does not create, is `EINVAL` with `op` `"dfs_lookup_rel"`. A
+    /// missing directory on a path is `ENOENT` with this `op`, and a failure of
+    /// the move itself has `op` `"dfs_move"`. [`Error::MissingSymbol`] when the
+    /// library lacks `dfs_lookup_rel`, `dfs_obj2id`, `dfs_get_symlink_value` or
+    /// `dfs_move`, or on a mount without DTX `dfs_osetattr`.
     ///
-    /// The handles opened for the checks are released after the move. When
-    /// that fails, the error has `op` `"dfs_release"` although the entry may
-    /// have moved: look at both names before you repeat the call or recover.
+    /// An error can also follow a move that is complete: with `op`
+    /// `"dfs_release"` when a handle of the checks cannot be released, and with
+    /// `"dfs_move"` when libdfs cannot close its transaction. Look at each of the
+    /// two names before you repeat the call or recover.
     ///
     /// Symbolic links in the directories of both paths are followed by this
     /// crate, one component at a time, so links with absolute values work
     /// in any directory.
+    ///
+    /// # Moves and other clients
+    ///
+    /// The call resolves both paths, checks the two entries and has libdfs move
+    /// them by their names. Each path is resolved twice. When the second round
+    /// finds something else than the first, another client has changed the
+    /// paths, and both are resolved again. So the call does not take one path
+    /// from before a change and the other from after it. A directory that is
+    /// missing at that moment ends the call at once.
+    ///
+    /// There are up to four attempts. One also ends without a move when the
+    /// mount has no DTX and `from` turns out to have been replaced by another
+    /// entry. When the last attempt ends like this, nothing has moved, and the
+    /// call fails: with `EAGAIN` when the paths have changed, and with `ENOENT`
+    /// when `from` has.
+    ///
+    /// libdfs reads both names once more and does not compare them with what was
+    /// checked. When another client changes something after the checks, one of
+    /// the following can happen, and the call can still return `Ok`:
+    ///
+    /// - A directory of `to` was moved, removed or replaced. The file goes into
+    ///   the old one. If that was removed or replaced, no path leads to the file
+    ///   any more.
+    /// - Another file came under `to`. It is replaced and its content lost. When
+    ///   it comes after libdfs has looked, a move without DTX fails with `EEXIST`
+    ///   and `op` `"dfs_move"`, and `from` keeps its name and its content. A name
+    ///   that a replace has left does not stop it, see below. A symbolic link
+    ///   under `to` can be replaced as well.
+    /// - `from` is another file by then: that one is moved. A directory is moved
+    ///   too, even below itself: no path leads to it then, nor to anything in it.
+    /// - `from` is a symbolic link by then. With DTX nothing moves. Without DTX
+    ///   the link is moved without its extended attributes, or lost when the
+    ///   move fails, and on DAOS 2.6.0 it gets the new name in the directory of
+    ///   `from`.
+    /// - Without DTX, something else got the name `from` while libdfs moved the
+    ///   file. It loses this name, and no path leads to it any more. A file that
+    ///   had the name `to` and was moved away meanwhile can be emptied under its
+    ///   new name.
+    /// - Two clients moved the same file, one of them without DTX. The file can
+    ///   lose its content.
+    ///
+    /// # Two names for one file
+    ///
+    /// After a failed move without DTX both names can lead to one object. Reads
+    /// and writes work through either, and [`remove_file`](Dfs::remove_file) on
+    /// one of them empties the object, so the other name then reads as an empty
+    /// file. A `rename` that finds both names is refused with
+    /// [`Error::Unsupported`] on every mount.
+    ///
+    /// The two are names of one object when [`file_type`](Dfs::file_type) is a
+    /// file for both and [`layout`](Dfs::layout) has the same `object_id`.
+    /// `layout` follows a symbolic link, so it does not tell a link from a second
+    /// name. To recover, while no other client uses the names or their
+    /// directories:
+    ///
+    /// 1. Copy the content to a new file under a third name, close it, and
+    ///    compare the copy with what you expect.
+    /// 2. Give the new file the extended attributes of `from`, if they matter.
+    ///    They belong to the name, and `to` may not have all of them.
+    /// 3. Remove both old names, and only now: this empties their object.
+    /// 4. Move the new file to `to`.
+    ///
+    /// Do this on a mount with a
+    /// [`dir_cache_capacity`](crate::ConnectOptions::dir_cache_capacity) of 0
+    /// when other processes have replaced directories of the paths. `layout` and
+    /// the removal resolve the path every time, but a read could still use the
+    /// old directory.
     ///
     /// # Names that a replace leaves
     ///
@@ -146,7 +180,8 @@ impl Dfs {
     ///   [`create`](crate::OpenOptions::create) opens the existing file (and
     ///   empties it only with `truncate`, as [`Dfs::create`] and
     ///   [`Dfs::write`] do), and [`create_new`](crate::OpenOptions::create_new) and
-    ///   [`create_dir`](Dfs::create_dir) return `EEXIST`.
+    ///   [`create_dir`](Dfs::create_dir) return `EEXIST`, or `ENOSPC` in a pool
+    ///   without free space for metadata.
     /// - Removing or moving the entry on a mount without DTX: libdfs would
     ///   answer `ENOENT`, with the file already emptied or with a second
     ///   name entered. The crate returns [`Error::Unsupported`], and a file
@@ -168,15 +203,14 @@ impl Dfs {
     ///   `op` `"dfs_osetattr"`, and nothing has moved.
     ///
     ///   A name that another client removes and enters again during the call
-    ///   is not refused: the call goes on with the new entry. When that has
-    ///   happened to four entries in a row, the call returns `ENOENT`,
-    ///   although there can be a fifth by then.
+    ///   is not refused: the call goes on with the new entry, up to four times.
+    ///   After that it returns `ENOENT`, although something can have the name.
     ///
     /// [`set_dir_defaults`](Dfs::set_dir_defaults), which needs DAOS 2.6.4 or
-    /// later, returns the `ENOENT` of libdfs for a directory that has replaced
-    /// another one, on every mount, also with DTX, and changes nothing. In a
-    /// pool without free space for metadata it is `ENOSPC`, as for every
-    /// directory. Set the defaults before the move.
+    /// later and a writable mount, returns the `ENOENT` of libdfs when it has a
+    /// value to set for a directory that has replaced another one, also with
+    /// DTX, and changes nothing. In a pool without free space for metadata it is
+    /// `ENOSPC`, as for every directory. Set the defaults before the move.
     ///
     /// The check and the request are two steps: a replace by another client
     /// between them has the effect described for libdfs. Programs that do
@@ -187,9 +221,15 @@ impl Dfs {
     /// # Publishing a file
     ///
     /// To put a file under its final name in one step, write it under a
-    /// staging name in the same container that no other writer uses, close
-    /// it, and move it over the final name on a mount that runs with DTX.
-    /// Lookups of the final name then see the old file or the new one.
+    /// staging name, close it, and move it over the final name on a mount that
+    /// runs with DTX. Lookups of the final name then see the old file or the new
+    /// one.
+    ///
+    /// The staging name is a new one that no other client uses, in the same
+    /// container and best in the directory of the final name.
+    /// [`create_new`](crate::OpenOptions::create_new) makes sure that it is new:
+    /// a name that a failed move has left can be a second name of the final
+    /// file, and writing to it would change that file.
     ///
     /// ```no_run
     /// use daos::{ConnectOptions, Consistency, Dfs, EffectiveConsistency, Error, OpenOptions};
@@ -216,17 +256,21 @@ impl Dfs {
     /// [`Error::ShortRead`]. [`Dfs::read`] can return an empty `Vec` when the
     /// move falls between its open and its size query. A reader that can take
     /// the new content drops what it has read, opens the name again and reads
-    /// from the start; it should be able to tell from the content that a file
-    /// is complete. Readers that must finish with the old content need an
+    /// from the start. It should be able to tell from the content that a file
+    /// is complete, for example by a checksum: a read during the move can return
+    /// the full length with zeros in place of some of the data. Readers that must
+    /// finish with the old content need an
     /// agreement with the writer, or files under names of their own that stay
     /// until those readers are done.
     ///
     /// # Replacing a file without DTX
     ///
-    /// Write the new content under a staging name and close it, remove the old
-    /// file, and move the new one to the name. In between readers find no file.
-    /// From the removal on, the file under the staging name can be the only one
-    /// with content, so keep it until the move has returned `Ok`:
+    /// Write the new content under a new staging name as above, note the
+    /// `object_id` of its [`layout`](crate::File::layout), close it, remove the
+    /// old file, and move the new one to the name. In between readers find no
+    /// file. From the removal on, the staging file can be the only one with
+    /// content: read it back before you remove the old one if the pool may have
+    /// lost a target, and keep it until the move has returned `Ok`.
     ///
     /// - When [`remove_file`](Dfs::remove_file) returns [`Error::Unsupported`],
     ///   a replace had put the old file there, and its name stays. In a full
@@ -234,12 +278,13 @@ impl Dfs {
     ///   content.
     /// - When the move fails with `ENOSPC` and `op` `"dfs_osetattr"`, nothing has
     ///   moved. It can be repeated when the pool has space again.
-    /// - After any other error of the move, compare `object_id` of
-    ///   [`layout`](Dfs::layout) for the two names before you remove one of them
-    ///   or repeat the steps. If it is the same, both are names of one object,
-    ///   and removing either empties the other: recover as described above for an
-    ///   absent `to`. [`Error::Unsupported`] does not tell this case from a file
-    ///   that another client has put under the name.
+    /// - After any other error of the move, look at each name on its own, with
+    ///   [`try_file_type`](Dfs::try_file_type) and [`layout`](Dfs::layout), and
+    ///   compare its object with the one you noted. Only the final name has it:
+    ///   the move is complete. Only the staging name: nothing has moved, and what
+    ///   has the final name, if anything, is from another client. Both: see "Two
+    ///   names for one file". Neither, or a look that fails: remove nothing until
+    ///   you know why.
     pub fn rename(&self, from: &str, to: &str) -> Result<()> {
         move_entry(self, from, to, Moved::File)
     }
@@ -249,39 +294,39 @@ impl Dfs {
     /// name of a replaced directory can be removed only through a mount with
     /// DTX, see "Names that a replace leaves" at [`rename`](Dfs::rename).
     ///
-    /// The checks and the move are separate requests to the servers: the
-    /// caller must keep other writers from changing the two entries and the
-    /// directories of both paths until the call returns. This includes the
-    /// directory that will hold `to` and every directory above it: if
-    /// another client removes or replaces one of them after this call
-    /// resolved the path, the call can return `Ok` and leave the moved
-    /// directory, with everything below it, unreachable; it can also fail,
-    /// for example with `ENOENT`. The DTX this call needs does not prevent
-    /// this. Atomic replacement is promised only under that condition. A
-    /// link or a directory that is replaced while the two paths are resolved
-    /// is treated as in [`rename`](Dfs::rename).
-    ///
     /// Every move between two different entries needs a mount whose
     /// [`effective_consistency`](Dfs::effective_consistency) is
     /// [`EffectiveConsistency::Dtx`], also when `to` does not exist;
     /// otherwise the call returns [`Error::Unsupported`] before it changes
     /// anything. Without DTX libdfs inserts the new name before it removes
     /// the old one, and a failure in between would leave one directory
-    /// under two names, which a later move could put below itself.
+    /// under two names, which a later move could put below itself. When both
+    /// paths name the same directory the call returns `Ok` on any mount, also
+    /// when it has entries.
     ///
-    /// libdfs lets a directory replace a file and lets a directory be moved
-    /// below itself; this call refuses both. The second check compares the
-    /// object id of `from` with every directory on the resolved path of
-    /// `to`, after symbolic links. Both checks come before the move and hold
-    /// only when no other client changes the paths. The directory replaces a
-    /// file that one creates under `to` after the check. And when one moves the
-    /// directory of `to` below `from` after the check, no path leads to either
-    /// of them any more, nor to what is in them.
+    /// Other clients must leave both entries and the directories of both paths
+    /// alone until the call has returned; DTX does not do this for them. Before
+    /// a directory is replaced, calls of other clients that create something in
+    /// it must have ended as well: one that has found the old directory goes on
+    /// in it, and no path leads to the new entry then.
     ///
-    /// After the call (also a failed one that reached libdfs) every mount
-    /// of this process drops its cached directory handles, so paths below
-    /// the old name stop resolving at once. Mounts in other processes keep
-    /// theirs (see
+    /// The paths are resolved as in [`rename`](Dfs::rename), and libdfs then
+    /// moves by the names. libdfs lets a directory replace a file and lets a
+    /// directory be moved below itself; this call refuses both. The second check
+    /// compares the object id of `from` with every directory on the resolved
+    /// path of `to`, after symbolic links. What another client changes after the
+    /// checks is not noticed, and the call can still return `Ok`:
+    ///
+    /// - A directory of `to` was removed or replaced. No path leads to the moved
+    ///   directory any more, nor to anything in it. The same happens when the
+    ///   directory of `to` was moved below `from`.
+    /// - A file or a symbolic link came under `to`. It is replaced.
+    /// - `from` is a file by then: it is moved, and replaces an empty directory.
+    ///   `from` is a symbolic link: nothing moves.
+    ///
+    /// A call that reached libdfs, also a failed one, makes every mount of this
+    /// process drop its cached directory handles the next time it looks for one.
+    /// Mounts in other processes keep theirs (see
     /// [`ConnectOptions::dir_cache_capacity`](crate::ConnectOptions::dir_cache_capacity)),
     /// and handles a caller holds ([`File`](crate::File),
     /// [`ReadDir`](crate::ReadDir)) follow their object as before.
@@ -291,14 +336,12 @@ impl Dfs {
     /// missing (`ENOENT`); `to` not a directory (`ENOTDIR`); `to` inside
     /// `from` (`EINVAL`); more than 40 symbolic links on a path (`ELOOP`).
     /// `to` not empty is `ENOTEMPTY` from libdfs, with `op` `"dfs_move"`.
+    /// Without DTX [`Error::Unsupported`] comes before `EINVAL` and `ENOTEMPTY`.
     /// [`Error::InvalidArgument`] when `from` is a regular file (use
     /// [`rename`](Dfs::rename)); [`Error::Unsupported`] when it is a symbolic
-    /// link or a special entry. A missing directory on a path is `ENOENT` with
-    /// `op` `"dfs_lookup_rel"`.
-    ///
-    /// The handles opened for the checks are released after the move. When
-    /// that fails, the error has `op` `"dfs_release"` although the entry may
-    /// have moved: look at both names before you repeat the call or recover.
+    /// link. A missing directory on a path is `ENOENT` with `op`
+    /// `"dfs_lookup_rel"`. An error can also follow a move that is complete, as
+    /// for `rename`.
     pub fn rename_dir(&self, from: &str, to: &str) -> Result<()> {
         move_entry(self, from, to, Moved::Dir)
     }

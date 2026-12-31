@@ -307,12 +307,17 @@ fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
   on a container created relaxed. Without DTX a failed file move can leave two
   names for one object, and removing one of them empties the file. Replacing a
   file and moving a directory are refused there.
-- While `rename` or `rename_dir` runs, no other client may change the two
-  entries, or remove or replace a directory of the two paths: the call can
-  return `Ok` and leave the entry unreachable. Replacing a file empties the
-  old one, also for readers that have it open: they get no more data, and
-  `Dfs::read` can return an empty file. [`Dfs::rename`][rename] has the rules,
-  the recovery and an example that publishes a file in one step.
+- While a call creates, writes, removes or moves something, no other client may
+  move, remove or replace the entry or the directories and links of its paths,
+  use the name again, or change anything below a directory that is removed or
+  moved. A call sends several requests, and DTX does not hold them together: it
+  can return `Ok` for a new file that no path leads to, or remove or replace what
+  has just got the name. [`Dfs`][dfs] has the rule, and [`Dfs::rename`][rename]
+  tells what a move can do then.
+- Replacing a file empties the old one, also for readers that have it open: they
+  get no more data, and `Dfs::read` can return an empty file.
+  [`Dfs::rename`][rename] has an example that publishes a file in one step, and
+  says how to recover from a failed move.
 - Do not read a file while another client removes, replaces or truncates it.
   The servers read each chunk on its own, on every mount, so a read can succeed
   with its full length and zeros in the place of what is gone already. The name
@@ -498,12 +503,6 @@ DFS:
   [`dir_cache_capacity`][dircache] to 0 when other processes do this to
   directories that this one reads. It is set when the mount is made: a connect
   that shares a live mount gets the cache of that one.
-- A call finds the directory of its path first and then works in it. When
-  another client removes or moves this directory in between, a call that creates
-  a file can return `Ok` for a file that no path leads to, also with DTX. Do not
-  remove or move a directory while others create entries in it.
-  [`Dfs`][dfs] tells what else can happen when several clients change the same
-  names.
 - The defaults of the container root cannot be changed after the container was
   created.
 

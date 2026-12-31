@@ -139,8 +139,11 @@ pub struct ConnectOptions {
     /// does a call through it that gets `ENOENT` or `ESTALE`. This compares the
     /// last directory of the path with the entry in the one above, but looks
     /// no further up. An outdated handle is dropped and the directory looked
-    /// up again. A directory move through any mount of this process
-    /// ([`Dfs::rename_dir`]) empties the caches of all of them.
+    /// up again. When the lookup of a path finds something else than the cache
+    /// has for a part of it, what is below that part leaves the cache too. After
+    /// a directory move through any mount of this process ([`Dfs::rename_dir`])
+    /// each of them drops its cached handles the next time it looks for one. A
+    /// listing that is open keeps its directory.
     ///
     /// A directory is kept only when its lookup met no symbolic link, because
     /// another client can replace a link by one that leads elsewhere.
@@ -1831,23 +1834,42 @@ fn new_mount(
 ///
 /// # Changes by other clients during a call
 ///
-/// A call acts on what its path names at some moment while it runs. When
-/// another client replaces an entry, a directory or a link during the call,
-/// this can be the old one or the new one: a removal can remove a file that
-/// has just been created under the name, and a write can replace its content.
+/// A call sends several requests to the servers. It finds the directory of its
+/// path, often looks at the entry, and then changes the entry by its name in this
+/// directory. DTX holds the steps of one request together, not those of a call.
+/// When another client changes the same names in between, the call can act on
+/// what was there before or on what has come there since, and still return `Ok`.
 ///
-/// A call finds the directory of its path first and then works in it. These
-/// are separate requests, with and without DTX. When another client removes
-/// or moves the directory in between, the call goes on in the directory that
-/// it has found. It can then return `Ok` for a new file or directory that no
-/// path leads to. The same happens to an entry that one client creates in a
-/// directory while another one removes this directory because it was empty. A
-/// call that creates the missing directories of a path resolves the path
-/// again for each of them.
+/// So while a call creates, writes, removes or moves something, other clients
+/// must not
 ///
-/// Programs that work on the same directories have to agree on who changes
-/// what, and when. The calls that remove and move entries name the cases in
-/// which more can be lost.
+/// - move, remove or replace the directories and the links of its paths,
+/// - move, remove or replace the entry itself, or use its name again,
+/// - change anything below a directory that is removed or moved.
+///
+/// This holds for a call of another client that began earlier as well: once it
+/// has found a directory it goes on there, also when the directory has been
+/// removed or replaced since.
+///
+/// Otherwise data can be lost without an error:
+///
+/// - A new file or directory goes into a directory that was removed or replaced.
+///   No path leads to it.
+/// - What is written goes to a file that was removed or replaced.
+/// - A removal or a move takes away what has the name by then. This can be a
+///   directory with everything in it.
+/// - A file that is moved while another client removes it without DTX is empty
+///   under its new name.
+///
+/// The crate notices some of these changes, and the call then begins again or
+/// fails. It cannot notice all of them. [`rename`](Dfs::rename),
+/// [`remove_file`](Dfs::remove_file) and
+/// [`remove_dir_all`](Dfs::remove_dir_all) say more about their cases, and
+/// [`File::read_at`] about reading a file that changes.
+///
+/// An error can also come after the change is complete, for example when a handle
+/// cannot be released. Look at what the names lead to before you repeat a call
+/// that changes something.
 ///
 /// ```no_run
 /// # fn main() -> Result<(), daos::Error> {
@@ -2220,8 +2242,8 @@ impl Dfs {
     /// Create a directory (mode 0755). The parent must exist; an existing
     /// entry is `EEXIST`, or `ENOSPC` in a pool without free space for
     /// metadata (see [`OpenOptions::create_new`]). The crate looks for the entry before it calls
-    /// `dfs_mkdir`, which does not see every existing name (see
-    /// [`rename`](Dfs::rename)).
+    /// `dfs_mkdir`, which does not see every existing name (see "Names that a
+    /// replace leaves" at [`rename`](Dfs::rename)).
     pub fn create_dir(&self, path: &str) -> Result<()> {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;
@@ -2282,8 +2304,10 @@ impl Dfs {
 
     /// Create a directory and all missing parents. An existing directory is
     /// success; an existing non-directory is an error as in
-    /// [`create_dir`](Dfs::create_dir). Tolerates concurrent creators. On a
-    /// read-only mount it fails with `EPERM`, also for an existing directory.
+    /// [`create_dir`](Dfs::create_dir). Tolerates concurrent creators, also when
+    /// they use up the space of the pool. The path is resolved again for each
+    /// directory that is missing. On a read-only mount it fails with `EPERM`, also
+    /// for an existing directory other than the root.
     pub fn create_dir_all(&self, path: &str) -> Result<()> {
         self.mount.stamp.check()?;
         let p = path::normalize(path)?;
@@ -4711,6 +4735,40 @@ mod link_tests {
         assert_eq!(both(), before);
     }
 
+    /// The directory and the one above it go away between the look at the entry
+    /// and the opening of the tree. A link has the name of the upper one then.
+    #[test]
+    fn a_tree_that_went_away_is_not_looked_for_behind_a_link() {
+        for call in [Dfs::remove_dir_all, Dfs::remove_all] {
+            for (line, consistency) in [
+                (sys::Line::V26, Consistency::Balanced),
+                (sys::Line::V28, Consistency::Relaxed),
+            ] {
+                let options = ConnectOptions::new("p", "c").consistency(consistency);
+                let (mem, ours, other) = clients_on(line, &options);
+                other.create_dir_all("/p/x").unwrap();
+                other.write("/safe/x/keep", b"kept").unwrap();
+                // For `/p`, for the look at `x` and to open it.
+                let mut lookup = mem.pause_next("dfs_lookup_rel");
+                let error = std::thread::scope(|s| {
+                    let removal = s.spawn(|| call(&ours, "/p/x"));
+                    for _ in 0..2 {
+                        assert!(lookup.wait_entered(LIMIT));
+                        lookup = mem.pause_next("dfs_lookup_rel");
+                    }
+                    assert!(lookup.wait_entered(LIMIT));
+                    other.remove_dir("/p/x").unwrap();
+                    other.remove_dir("/p").unwrap();
+                    mem.symlink(&other, "/p", "safe");
+                    drop(lookup);
+                    removal.join().unwrap().unwrap_err()
+                });
+                assert_eq!(error.raw_os_error(), Some(libc::ENOENT), "{error}");
+                assert_eq!(other.read("/safe/x/keep").unwrap(), b"kept");
+            }
+        }
+    }
+
     /// The link changes after the look at the entry has begun. What has the
     /// name in the new directory stays, whether it is of the same kind or not.
     #[test]
@@ -4844,8 +4902,10 @@ mod link_tests {
             ours.create_dir_all("/p/d").unwrap();
             let made = mem.calls("dfs_mkdir");
             // The file of the name was removed while libdfs opened it.
+            // Its parent is a link, in whose place no directory can be made.
+            mem.symlink(&ours, "/l", "p");
             mem.fail_next("dfs_open", libc::ENOENT);
-            ours.write("/p/x", b"new").unwrap();
+            ours.write("/l/x", b"new").unwrap();
             assert_eq!(ours.read("/p/x").unwrap(), b"new");
             // The directory was there at the first look and not at the second.
             let on_the_way = if cached == 0 { 0 } else { 1 };

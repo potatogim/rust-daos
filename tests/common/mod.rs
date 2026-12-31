@@ -14,6 +14,7 @@
 #![allow(clippy::unnecessary_cast)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -122,7 +123,7 @@ pub fn skip(reason: &str) -> ! {
 /// Run the `daos` tool (`RUST_DAOS_TOOL`, default `daos`). A case that needs
 /// it is skipped where the tool cannot be started, and fails there with
 /// `RUST_DAOS_REQUIRE_REAL=1`.
-pub fn daos_tool(args: &[&str]) -> std::process::Output {
+pub fn daos_tool(args: &[impl AsRef<OsStr>]) -> std::process::Output {
     match start_daos_tool(args) {
         Ok(out) => out,
         Err(e) => {
@@ -135,7 +136,7 @@ pub fn daos_tool(args: &[&str]) -> std::process::Output {
 }
 
 /// As [`daos_tool`], with the error when the tool cannot be started.
-pub fn start_daos_tool(args: &[&str]) -> std::io::Result<std::process::Output> {
+pub fn start_daos_tool(args: &[impl AsRef<OsStr>]) -> std::io::Result<std::process::Output> {
     let tool = std::env::var("RUST_DAOS_TOOL").unwrap_or_else(|_| "daos".into());
     Command::new(&tool)
         .args(args)

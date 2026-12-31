@@ -403,8 +403,8 @@ impl Dfs {
     /// [`effective_consistency`](Dfs::effective_consistency) is
     /// [`EffectiveConsistency::Dtx`]. The refusal ends some time after the
     /// replace, see "Names that a replace leaves" at `rename`. When another
-    /// client replaces the file between the two requests, its content can be
-    /// lost.
+    /// client replaces the file between the two requests, the call can return
+    /// the same error with the content lost.
     ///
     /// The request sets the group that the file had a moment before, and it
     /// goes by the name. So it can undo a change of the group that another
@@ -430,9 +430,8 @@ impl Dfs {
     /// the place of the file at that moment is removed.
     ///
     /// When another client removes the file during the call and creates it
-    /// anew, a call without DTX removes the new one. When that has happened to
-    /// four files in a row, it returns `ENOENT`, although there can be a fifth
-    /// by then.
+    /// anew, a call without DTX removes the new one. It tries this up to four
+    /// times and then returns `ENOENT`, although there can be a file.
     ///
     /// The request writes to the metadata of the pool. In a pool without free
     /// space for it the file is removed without the check, because a removal is
@@ -441,13 +440,16 @@ impl Dfs {
     /// the same. The error does not tell whether the file still has its
     /// content: read it before you rely on either.
     ///
-    /// [`Error::MissingSymbol`] when the library lacks `dfs_osetattr`,
-    /// `dfs_lookup_rel` or `dfs_obj2id`, which every release of DAOS 2.6 and
-    /// 2.8 has.
+    /// [`Error::MissingSymbol`] on a writable mount without DTX when the library
+    /// lacks `dfs_osetattr`, `dfs_lookup_rel` or `dfs_obj2id`, which every release
+    /// of DAOS 2.6 and 2.8 has.
     ///
     /// A file that has lost a part of its data together with a target of the
-    /// pool can be removed too, although [`metadata`](Dfs::metadata) fails for
-    /// it.
+    /// pool can in general be removed, although [`metadata`](Dfs::metadata) fails
+    /// for it.
+    ///
+    /// See [`Dfs`] for what other clients must not do during the call, and for
+    /// errors after a removal that is complete.
     pub fn remove_file(&self, path: &str) -> Result<()> {
         self.remove_impl(path, Expect::File, false)
     }
@@ -456,7 +458,9 @@ impl Dfs {
     /// empty. An entry that another client creates in it during the call can
     /// be lost, see [`Dfs`]. So can a file that takes the place of the
     /// directory just before the removal: libdfs looks the name up once more
-    /// and removes a file as well. [`Error::Unsupported`] on a mount without
+    /// and removes a file as well. Without DTX it can even be a directory with
+    /// entries that loses its name, as at
+    /// [`remove_file`](Dfs::remove_file). [`Error::Unsupported`] on a mount without
     /// DTX when a replacing [`rename_dir`](Dfs::rename_dir) left the name, see
     /// [`remove_file`](Dfs::remove_file).
     pub fn remove_dir(&self, path: &str) -> Result<()> {
@@ -475,30 +479,34 @@ impl Dfs {
     ///
     /// An error ends the call. What was removed until then stays removed. An
     /// error can also follow a removal that is complete, when libdfs cannot
-    /// close its transaction or a handle. Look at what has the name before you
-    /// repeat the call: it can be something new. [`Error::Unsupported`] when an
+    /// close its transaction or a handle, as for every removal. Look at what has
+    /// the name before you repeat the call: it can be something new.
+    /// [`Error::Unsupported`] when an
     /// entry can only be removed through a mount with DTX: a file keeps its
     /// content, unless the pool is full (see
     /// [`remove_file`](Dfs::remove_file)), but a directory has lost its entries
     /// by then. [`Error::Closed`] when the mount is closed meanwhile.
     ///
-    /// Other clients should leave the tree alone during the call. Where it
-    /// removes the entries one by one, it looks before the removal of a
-    /// directory whether the name still leads to the one it has emptied. If
-    /// not, it fails with `ENOTDIR` or `ENOENT` at `path`, and lists the
-    /// directory above once more further down. A tree that another client
-    /// moves away during the call has lost entries under its new name as well.
-    /// What another client puts into the tree, or in place of an entry between
-    /// the look and the removal, can be removed too. With DTX on DAOS 2.8 this
-    /// is also true for `path` itself: a file or a whole tree that takes its
+    /// Other clients must leave the tree alone during the call. When one moves
+    /// it, or a directory in it, to another place, entries are missing there
+    /// too. What another client puts into the tree, or in place of an entry
+    /// between the look and the removal, can be removed. With DTX on DAOS 2.8
+    /// this is also true for `path` itself: a file or a whole tree that takes its
     /// place just before the removal is removed.
+    ///
+    /// Where the entries are removed one by one, the call looks whether the name
+    /// still leads to the directory it has emptied, before it removes this
+    /// directory and before it lists it again because of new entries. If not, it
+    /// fails with `ENOTDIR` or `ENOENT` at `path`. Further down it goes on with
+    /// the directory above, and lists that again when it is not empty at the end.
     pub fn remove_dir_all(&self, path: &str) -> Result<()> {
         self.remove_impl(path, Expect::Dir, true)
     }
 
     /// Remove a file as [`remove_file`](Dfs::remove_file), or a directory
     /// with everything below it as [`remove_dir_all`](Dfs::remove_dir_all).
-    /// Refuses the container root with `EBUSY`.
+    /// Refuses the container root with `EBUSY`. A `/` at the end of `path` makes
+    /// no difference: it does not keep a file from being removed.
     pub fn remove_all(&self, path: &str) -> Result<()> {
         self.remove_impl(path, Expect::Any, true)
     }

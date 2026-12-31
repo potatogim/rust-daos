@@ -9,8 +9,8 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 
-Fixes only; the public API is unchanged from 0.2.0. Some calls take longer than
-before, see the end of this section.
+Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
+"Changed" below.
 
 ### Fixed
 
@@ -31,15 +31,19 @@ before, see the end of this section.
   change further up the path: `write("/a/b/f")` replaced the old file when `/a`
   had been moved. All versions since 0.1.0 have this. A call that creates or
   removes an entry or opens a file for writing now looks up every directory of
-  its path each time. Calls that only read still use the cache, see
+  its path each time. Read-only calls still use the cache. See
   `dir_cache_capacity`.
 - `write`, `create`, `create_dir` and other calls that create an entry could do
-  so in a directory that another client had removed, and return `Ok`. The new
-  entry could not be found anywhere. It took two threads of this process: one had
-  looked the directory up before, and put it back into the cache after the other
-  had found it outdated and dropped it. In the same way `read_dir` could return an
-  empty list, and other calls `ENOENT`, for a directory that had been made again.
-  All versions since 0.1.0 have this.
+  so in a directory that another client had removed before the call began, and
+  return `Ok`. The new entry could not be found anywhere. It took two threads of
+  this process: one had looked the directory up before, and put it back into the
+  cache after the other had found it outdated and dropped it. In the same way
+  `read_dir` could return an empty list, and other calls `ENOENT`, for a directory
+  that had been made again. All versions since 0.1.0 have this.
+- Calls that only read could go on with an old directory although this mount had
+  already found that the path leads elsewhere. What a lookup finds changed now
+  leaves the cache, with everything below it, and an earlier lookup that ends
+  later does not put it back.
 - A removal could delete a different entry from the one it had checked.
   `remove_file`, `remove_dir` and `remove_dir_all` looked for the directory of
   the entry once to check the entry and once more to remove it, and so did
@@ -50,36 +54,63 @@ before, see the end of this section.
   up to 0.2.1, and with DTX in 0.2.2. A recursive removal in 0.2.2 could also
   empty the first directory and then fail with `ENOENT`. The check and the
   removal now use the same directory.
-- `remove_all` could begin again in another directory, in 0.1.0 to 0.2.1 on
-  every mount and in 0.2.2 with DTX on DAOS 2.8. It took a directory from the
-  cache, and when another client removed the entry and put a link in place of
-  this directory during the call, it removed what had the name behind the link,
-  with everything below it.
-- `rename` and `rename_dir` could mix two directories when a link or directory
-  that both paths go through was replaced during the call. The entry went from
-  the directory behind the old link into the one behind the new, and replaced a
-  file there. `rename_dir("/p", "/p/new")` could move a new `/p` into itself,
-  where no path leads to it. Versions 0.2.0 to 0.2.2 have this: without DTX for a
-  file that gets a new name, with DTX for every move. The paths are now resolved
-  again. After four attempts the call fails with `EAGAIN`.
+- `remove_all`, and in 0.2.2 also `remove_dir_all`, could begin again in another
+  directory. The call took a directory from the cache, and when another client
+  removed the entry and put a link in place of this directory during the call, it
+  removed what had the name behind the link, with everything below it. Versions
+  0.1.0 to 0.2.1 have this on every writable mount. Version 0.2.2 has it with DTX
+  on DAOS 2.8 for `remove_all`, and on the other writable mounts when the entry
+  is a directory.
+- `remove_dir_all` and `remove_all` in 0.2.2 could remove new files from a
+  directory that was no longer part of the tree, without DTX and on DAOS 2.6. When
+  another client moved a directory away that the call had just emptied, and put
+  one with entries in its place, the call listed the moved directory once more and
+  removed what it had got since.
+- `rename` and `rename_dir` could take the two paths from different states of the
+  container when another client replaced a link or moved a directory during the
+  call. The entry went from the directory behind the old link into the one behind
+  the new, and replaced a file there. `rename_dir("/p", "/p/new")` could move a
+  new `/p` into itself, where no path leads to it. Versions 0.2.0 to 0.2.2 have
+  this: without DTX for a file that gets a new name, with DTX for every move.
+  Both paths are now resolved twice, and again when the results differ. When they
+  still differ at the fourth attempt, the call fails with `EAGAIN`.
+- `set_dir_defaults` could set the defaults of a directory that its path never led
+  to, when the path goes through one link twice and another client replaced the
+  link during the call. It resolves its path twice as well.
+- `create_dir_all` failed with `ENOSPC` when another client had made the
+  directory with the last space of the pool. All versions since 0.1.0 have this.
+- Without DTX `remove_file` and `rename` in 0.2.2 could return
+  `Error::Unsupported` for a file that another client had moved away and back
+  during the call.
+- Some calls returned the error of a handle that could not be released in place
+  of the one that had made them fail.
 
-With an older version, a `dir_cache_capacity` of 0 avoids the first three of
-these and the one of `remove_all`. It is set when the mount is made: a connect
-that shares a live mount gets the cache of that one. For the others, do not
-replace a link or directory while another client removes or moves entries through
-it. If that has happened during a removal that failed, look at both directories
-before you repeat it.
+With an older version, setting `dir_cache_capacity` to 0 when the mount is made
+prevents the first three of these, the fourth and the one in which a removal
+begins again. A connection that shares an existing mount also shares its cache.
+For the others, do not replace a link or directory while another client removes or
+moves entries through it. If that has happened during a removal that failed, look
+at both directories before you repeat it.
+
+This version cannot notice every change either. When another client removes or
+replaces a directory between the lookup of a call and its next request, a new file
+can still end up where no path leads to it. When the entry itself is replaced
+then, the new one can be removed or replaced, a file by `remove_dir` for example.
+DTX does not prevent this. The documentation of `Dfs` now says what other clients
+must not do during a call, and `rename` how to recover.
 
 ### Changed
 
 - A call that creates or removes an entry or opens a file for writing looks up
-  each directory of its path, with one call to libdfs for each. Before, it used
-  the directory in the cache, and made one call to check it when it created an
-  entry.
-- A path through a symbolic link is resolved on every call, also by calls that
-  only read. With a cache this can take two walks along the path, the second one
-  by libdfs, which follows the links. Paths without links are cached for calls
-  that only read, as before.
+  each directory of its path. Before, it used the directory in the cache, and made
+  one call to check it when it created an entry. With a cache this takes one call
+  to libdfs for each directory. With a `dir_cache_capacity` of 0 it is one call
+  for the whole path, as before.
+- `rename`, `rename_dir` and `set_dir_defaults` resolve their paths twice.
+- A directory stays in the cache only when its lookup met no symbolic link. With a
+  cache a path through a link can take two walks on every call, the second one by
+  libdfs, which follows the links. Paths without links are cached for calls that
+  only read, as before.
 
 ## [0.2.2] - 2026-12-31
 

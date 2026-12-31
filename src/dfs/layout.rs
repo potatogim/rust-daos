@@ -347,12 +347,14 @@ impl Dfs {
     /// `path` is a directory.
     ///
     /// Symbolic links in `path` are followed by the crate, also in the last
-    /// component and with absolute values in any directory.
+    /// component and with absolute values in any directory. The path is resolved
+    /// twice, and again when another client has changed it in between. After four
+    /// attempts the call fails with `EAGAIN` and has changed nothing.
     ///
     /// Do not let another client replace the directory during the call: libdfs
     /// writes both values by the name, to whatever has it by then. A file gets
-    /// the chunk size recorded as its own and cannot be read correctly any
-    /// more.
+    /// the chunk size recorded as its own. When that is not the one it was
+    /// written with, its data cannot be read correctly any more.
     ///
     /// The defaults of the container root cannot be changed:
     /// [`Error::Unsupported`], also through a symbolic link that leads to
@@ -368,10 +370,10 @@ impl Dfs {
     /// as well. On 2.8 it is accepted; new files get it and new
     /// sub-directories the directory class of the container.
     ///
-    /// Afterwards every mount of this process drops its cached directory
-    /// handles, so the next create below `path` sees the new defaults.
-    /// Mounts in other processes keep using the old ones until they look
-    /// the directory up again.
+    /// Calls that create an entry look its directory up every time, so the next
+    /// one sees the new defaults, also in another process. Up to version 0.2.2 of
+    /// this crate a mount in another process can keep using the old ones, and
+    /// other programs can do so as long as they have the directory open.
     ///
     /// Other errors: a read-only mount (`EPERM`); the last component of
     /// `path` missing (`ENOENT`) or `path` not a directory (`ENOTDIR`),
