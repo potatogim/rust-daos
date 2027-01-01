@@ -31,12 +31,12 @@
 //! Any other call is an operation of its own, and an abort does not undo it.
 //! DFS calls and the operations of an event queue cannot join a transaction.
 //!
-//! An update or a punch with a condition ([`Cond`](crate::obj::Cond)) and
-//! [`Kv::put_if_absent`](crate::Kv::put_if_absent) make a transaction for
-//! themselves when they are given none.
-//! The crate makes none for
-//! [`Container::array_create`](crate::Container::array_create), and that call
-//! cannot join the one of the caller.
+//! Without a transaction of the caller an update or a punch with a condition makes
+//! one for itself. An update that inserts a key first looks whether it can do without
+//! ([`Cond`](crate::obj::Cond) tells when), and
+//! [`Kv::put_if_absent`](crate::Kv::put_if_absent) makes one only for an object of an
+//! erasure-code class. [`Container::array_create`](crate::Container::array_create)
+//! makes none, and cannot join that of the caller.
 //!
 //! # What a transaction reads
 //!
@@ -52,6 +52,63 @@
 //! leave cells of that write behind the new end, or put a zero over the new
 //! last cell. Set the size first and write after it, or commit the writes
 //! before.
+//!
+//! # Transactions that make an object
+//!
+//! The first write to an object makes it, and does so in each of its shards: the
+//! first write that goes there. Transactions of several callers must not do this at
+//! the same time: an engine of DAOS 2.8.1 can end. Threads of one process count as
+//! callers.
+//!
+//! In tests with metadata on a block device and four threads, transactions that
+//! inserted a key ended the engine after 94 seconds when each round had a new
+//! object, and not in 15,620 rounds with an object that existed. A trace of the
+//! engine showed a commit that used the record of an object from a transaction
+//! that the servers had refused.
+//!
+//! So let one caller make the object before others write to it in transactions. A
+//! write in a transaction counts only after a successful commit. What is enough
+//! depends on the class:
+//!
+//! - one group of shards without erasure code, like `S1` or `RP_2G1`: one write, with
+//!   any key;
+//! - several groups, like `SX`: one write to each group. The dkey decides to which
+//!   group a write goes, and the crate does not tell which one it is;
+//! - erasure code: one write to each shard. A small value goes to one data shard of
+//!   its group and to the parity shards, and not to the other data shards. So a dkey
+//!   can exist while shards of its group do not.
+//!
+//! After a punch of the whole object make it again in the same way, because the
+//! servers remove what is left of it some time later.
+//!
+//! As long as a transaction can be the first write to a shard, let no other one that
+//! writes to the object run at the same time. When you cannot tell, this is so for
+//! all transactions of that object. A punch is a write here, also one of a key that
+//! does not exist.
+//!
+//! The rule is for your transactions, also when you give them to a call of this
+//! crate, and for the ones that these calls make:
+//!
+//! - every update and every punch with a condition on an object of an erasure-code
+//!   class, also when the key exists, and
+//!   [`Kv::put_if_absent`](crate::Kv::put_if_absent) on such an object;
+//! - an update with [`Cond::DKEY_INSERT`](crate::obj::Cond::DKEY_INSERT),
+//!   `AKEY_INSERT` or these two, and no other condition, on an object of a type that
+//!   [`ObjectType`](crate::obj::ObjectType) does not name. On any other object
+//!   without erasure code, updates and punches with a condition write in a
+//!   transaction of their own only after they have found the dkey;
+//! - by the source of DAOS, [`Dfs::rename`](crate::Dfs::rename) and
+//!   [`Dfs::rename_dir`](crate::Dfs::rename_dir) with DTX. They write to the
+//!   directories of both paths. In one of a class like `S1` only the first entry makes
+//!   a shard. In one of an erasure-code class, or with several groups, it can be any
+//!   entry.
+//!
+//! All this holds while the shards of an object stay where they are. While the
+//! servers rebuild, or targets are drained, reintegrated or added, shards come to new
+//! places, and the next write there is the first one again. libdaos can then also make
+//! a transaction of a single update or punch that is given `None`. The crate sees
+//! neither. Let only one caller at a time write to an object during this time, with or
+//! without a transaction.
 //!
 //! # Threads
 //!
@@ -144,7 +201,7 @@ pub(crate) enum TxState {
 /// An open transaction on a container. See the [module docs](self).
 ///
 /// A call belongs to it only when it is given the transaction (see the
-/// [module docs](self)); `None` is `DAOS_TX_NONE` (an independent operation).
+/// [module docs](self)); with `None` it is an operation of its own.
 /// Dropping an open transaction that was not committed aborts it.
 ///
 /// [`Tx::commit`] and [`Tx::abort`] leave the handle open: close or drop the
@@ -614,15 +671,19 @@ fn run<T>(
 /// Run `f`, which reads and then writes, in `tx`, or in a transaction of its
 /// own that is committed when `f` succeeds.
 ///
-/// This is how the crate makes the conditions of object updates and punches and
-/// [`Kv::put_if_absent`](crate::Kv::put_if_absent). The conditional writes of
-/// DAOS 2.6.0 to 2.8.1 are not used for them: they take a key for absent that was
-/// removed and written again in one transaction (DAOS-20232), before 2.8.1 they
-/// ignore conditions on akeys in some requests (DAOS-19258), and they can end the
-/// client (DAOS-19937) or an engine (DAOS-20014) when they are part of a
-/// transaction. The servers put the transactions of all clients in an order in
-/// which what each one read holds until its writes, and refuse a commit with
-/// `DER_TX_RESTART` when there is no place for it.
+/// This is how the crate makes the conditions of object updates and punches. The
+/// conditional writes of DAOS 2.6.0 to 2.8.1 are not used for them: they take a
+/// key for absent that was removed and written again in one transaction
+/// (DAOS-20232), before 2.8.1 they ignore conditions on akeys in some requests
+/// (DAOS-19258), and they can end the client (DAOS-19937) or an engine
+/// (DAOS-20014) when they are part of a transaction. The servers put the
+/// transactions of all clients in an order in which what each one read holds
+/// until its writes, and refuse a commit with `DER_TX_RESTART` when there is no
+/// place for it.
+///
+/// Not for a write that can make the object: see "Transactions that make an
+/// object" above. Where DAOS can judge it, such a write is a request with a condition
+/// on the dkey, without a transaction ([`insert_flags`](crate::obj::insert_flags)).
 ///
 /// A failed close of the own transaction is not an error of the call: the
 /// answer of `f` is committed by then. The connection keeps the failure, and the

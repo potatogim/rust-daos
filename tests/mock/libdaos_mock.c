@@ -1984,6 +1984,27 @@ r_committed(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, con
 	return 0;
 }
 
+/* Whether a dkey of an object with one value for a dkey holds records where a
+ * single value comes, or the reverse. Transaction tx can have punched them. */
+static int
+other_kind(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, int single, uint64_t tx)
+{
+	for (int i = 0; otype(hi) >= 8 && i < MAX_RECS; i++) {
+		const struct rec *r       = &recs[i];
+		int               punched = 0;
+
+		if (!r_match(r, cont, lo, hi, d, dl, NULL, 0) || r->tx || r->single == single)
+			continue;
+		for (int j = 0; tx && j < MAX_RECS && !punched; j++)
+			punched = r_match(&recs[j], cont, lo, hi, d, dl, r->akey, r->alen) &&
+				  recs[j].tx == tx && recs[j].dead &&
+				  recs[j].single == r->single && recs[j].idx == r->idx;
+		if (!punched)
+			return 1;
+	}
+	return 0;
+}
+
 /* Check a data call: object handle, transaction, write permission. */
 static int
 data_check(daos_handle_t oh, daos_handle_t th, int write, struct objh **o)
@@ -2916,9 +2937,13 @@ kv_put_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *ke
 		return rc;
 	if (!key || !key[0] || strlen(key) > MAX_KEY)
 		return -DER_INVAL;
+	/* The servers look at the kind of the value under the key first, whatever
+	 * akey it has, and refuse to replace records: here, or at the commit. */
+	if (!th.cookie &&
+	    other_kind(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key), 1, 0))
+		return -DER_NO_PERM;
 	if ((flags & COND_DKEY_INS) &&
-	    r_find(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key), (const uint8_t *)"0", 1,
-		   1, 0))
+	    r_committed(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key), NULL, 0))
 		return -DER_EXIST;
 	return r_put(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key), (const uint8_t *)"0", 1,
 		     1, 0, 0, buf, size, th.cookie, 0);
@@ -3730,6 +3755,15 @@ tx_end_locked(daos_handle_t th, int op)
 		return -DER_NO_PERM;
 	if (op == 2 && t->status != TXS_FAILED)
 		return -DER_NO_PERM;
+	/* One value that the servers refuse, and nothing of the transaction is stored. */
+	for (int i = 0; op == 0 && i < MAX_RECS; i++) {
+		const struct rec *r = &recs[i];
+		if (!r->used || r->tx != th.cookie || r->dead ||
+		    !other_kind(r->cont, r->lo, r->hi, r->dkey, r->dlen, r->single, th.cookie))
+			continue;
+		tx_fail_locked(t, th, -DER_NO_PERM);
+		return -DER_NO_PERM;
+	}
 	for (int i = 0; i < MAX_RECS; i++) {
 		struct rec *r = &recs[i];
 		if (!r->used || r->tx != th.cookie)

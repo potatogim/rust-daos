@@ -44,8 +44,8 @@
 //! event queues stored meanwhile, or none of them when one is refused. Of the
 //! conflicts that make DAOS ask for a restart it finds one: the transaction
 //! wrote something, and a key that a conditional fetch of it looked for is there
-//! at the commit and was not before, or the reverse. The conditions of updates
-//! and punches and [`Kv::put_if_absent`](crate::Kv::put_if_absent) rely on that.
+//! at the commit and was not before, or the reverse. The conditions that are
+//! looked at in a transaction rely on that.
 //!
 //! A punched key is gone at once. The servers keep its history for some time,
 //! and can refuse the other kind of value or records of another size under the

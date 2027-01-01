@@ -51,7 +51,9 @@ use crate::conn::{require, Native};
 use crate::cont::Container;
 use crate::error::{Error, Result};
 use crate::handles::Kind;
-use crate::obj::{Cursor, KeyBatch, ListKind, ObjInner, ObjectId, ObjectType, OpenMode};
+use crate::obj::{
+    insert_flags, Cursor, KeyBatch, ListKind, ObjInner, ObjectId, ObjectType, OpenMode,
+};
 use crate::sys::api::Group;
 use crate::sys::{self, daos_handle_t};
 use crate::tx::{self, Tx};
@@ -179,6 +181,11 @@ impl Kv {
 
     /// Store `value` under `key` (`daos_kv_put`).
     pub fn put(&self, tx: Option<&Tx<'_>>, key: &str, value: &[u8]) -> Result<()> {
+        self.raw_put(tx, key, value, 0)
+    }
+
+    /// One `daos_kv_put` with `flags`.
+    fn raw_put(&self, tx: Option<&Tx<'_>>, key: &str, value: &[u8], flags: u64) -> Result<()> {
         let k = ckey(key)?;
         check_value(value.len())?;
         let inner = &self.inner;
@@ -189,7 +196,7 @@ impl Kv {
             inner.cont.backend.daos_kv_put(
                 inner.oh,
                 th,
-                0,
+                flags,
                 k.as_ptr(),
                 value.len() as u64,
                 value.as_ptr().cast(),
@@ -201,27 +208,56 @@ impl Kv {
 
     /// Store `value` only when `key` does not exist; `false` when it exists.
     ///
-    /// The key is looked for, and the value stored, in one transaction: `tx`, or
-    /// one that the call makes for itself and commits. In `tx` a key that the
-    /// same transaction wrote is not found. The conditional insert of DAOS is
-    /// not used; [`Cond`](crate::obj::Cond) tells why, and what the transaction
-    /// means for the errors.
+    /// The call looks for the key, and returns `false` when it finds it. Otherwise,
+    /// without `tx`, it asks DAOS to store the value only if there is no such key,
+    /// so that one of several callers stores it. With `tx` the look and the value
+    /// belong to that transaction, and the look does not see what the same
+    /// transaction wrote. For an object of an erasure-code class the call makes a
+    /// transaction when it is given none. [`Cond`](crate::obj::Cond) tells why, and
+    /// what DAOS can miss without a transaction, and [`daos::tx`](crate::tx) what
+    /// several callers must not do in transactions while an object is new.
     ///
-    /// A key under which the object API stored records and not a single value is
-    /// not found either. The servers refuse to replace them (`DER_NO_PERM`): the
-    /// call fails, or the commit of `tx`.
+    /// Records that the object API stored under the key are not replaced. In a pool with
+    /// the format of DAOS 2.6 or later the look does not find them, and the servers
+    /// refuse the value (`DER_NO_PERM`): the call fails, or the commit of `tx`. When the
+    /// key was first made before the pool had this format, the call returns `false`, also
+    /// for newer records.
+    ///
+    /// # When `false` is wrong
+    ///
+    /// In rare cases, when the answer of the servers was lost, the call finds the value
+    /// that it has stored itself, and returns `false`. This can happen
+    ///
+    /// - in a transaction that runs again after its commit, your own or the one that the
+    ///   call makes for an object of an erasure-code class
+    ///   ([`Container::transaction`](crate::Container::transaction));
+    /// - without a transaction, with a value of 19,432 bytes or more. libdaos sends
+    ///   it again as another request, which the servers do not know as the same one. While
+    ///   the servers move shards of the object, this can happen with any value.
+    ///
+    /// So when it matters which caller has stored the value, put something into it that
+    /// no other caller does, such as an id, and read it after `false`. This tells it only
+    /// as long as nobody replaces or removes the value.
     pub fn put_if_absent(&self, tx: Option<&Tx<'_>>, key: &str, value: &[u8]) -> Result<bool> {
         ckey(key)?;
         check_value(value.len())?;
-        tx::within(tx, &self.inner.cont, |tx| {
+        let store = |tx: Option<&Tx<'_>>, flags: u64| {
             // `DAOS_COND_KEY_GET`: also an empty value counts.
-            let flags = sys::DAOS_COND_DKEY_FETCH;
-            match self.raw_get(Some(tx), key, None, flags)?.0 {
-                0 => Ok(false),
-                DER_NONEXIST => self.put(Some(tx), key, value).map(|()| true),
-                rc => Err(self.inner.cont.noted(Error::daos("daos_kv_get", rc))),
+            match self.raw_get(tx, key, None, sys::DAOS_COND_DKEY_FETCH)?.0 {
+                0 => return Ok(false),
+                DER_NONEXIST => {}
+                rc => return Err(self.inner.cont.noted(Error::daos("daos_kv_get", rc))),
             }
-        })
+            match self.raw_put(tx, key, value, flags) {
+                Ok(()) => Ok(true),
+                Err(e) if flags != 0 && e.is_already_exists() => Ok(false),
+                Err(e) => Err(e),
+            }
+        };
+        match insert_flags(self.inner.oid) {
+            Some(flags) if tx.is_none() => store(None, flags),
+            _ => tx::within(tx, &self.inner.cont, |tx| store(Some(tx), 0)),
+        }
     }
 
     /// One `daos_kv_get`: `buf` NULL for a size probe. Returns (rc, size).

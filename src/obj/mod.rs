@@ -110,6 +110,7 @@ pub use oid::{
     ClassHints, ClassRedundancy, Geometry, ObjectClass, ObjectId, ObjectType, Redundancy, Sharding,
 };
 
+pub(crate) use exists::insert_flags;
 pub(crate) use handle::ObjInner;
 #[cfg(feature = "eq")]
 pub(crate) use io::{check_single_value, single_result, update_result};
@@ -602,7 +603,7 @@ impl Object {
         }
         drop(pass);
         tx::within(tx, &self.inner.cont, |tx| {
-            if !self.has_dkey(tx, &key)? {
+            if !self.has_dkey(Some(tx), &key)? {
                 return ok(&self.inner.cont, "daos_obj_punch_dkeys", DER_NONEXIST);
             }
             let (th, _pass) = self.begin(Some(tx), true)?;

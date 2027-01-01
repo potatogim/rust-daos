@@ -667,7 +667,15 @@ impl Container {
     /// error the array can exist: [`Container::array_open`] tells.
     ///
     /// The crate makes no transaction for this call, and it cannot join that of
-    /// the caller. It looks for stored sizes first and then makes the array.
+    /// the caller. It looks for stored sizes first and then makes the array. For an
+    /// object of an erasure-code class libdaos can make a transaction as long as a parity
+    /// shard is missing. Several callers can then succeed, with the sizes of only one of
+    /// them stored. So let only one at a time create an array with this id then.
+    ///
+    /// The servers can keep the cell size of an object also when its array has been
+    /// destroyed. In an array that is made again with this id and another cell size a write
+    /// can then fail with `DER_INVAL`, in a transaction at the commit. So use a new id for
+    /// another cell size.
     ///
     /// Do not remove the sizes and write them again through the object API while
     /// an array is created. The call can miss them and replace them

@@ -694,10 +694,11 @@ only. The runs had `RUST_DAOS_TEST_NODES=3`, `RUST_DAOS_REQUIRE_EC_LISTING=1`,
 property `rd_fac:0`: the cases that name a class without redundancy need
 containers whose default redundancy factor is 0.
 
-0.2.3 changes the calls of the file system and `Container::array_create`. All
-cases of `real_daos` and `real_daos_obj` that run without `--ignored` passed on DAOS
-2.6.0, 2.6.4, 2.6.5 and 2.8.0 with one engine each. Those of `real_daos` also passed
-on DAOS 2.8.1 with three engines.
+0.2.3 changes the calls of the file system, `Container::array_create`, updates
+with an insert condition and `Kv::put_if_absent`. All cases of `real_daos` and
+`real_daos_obj` that run without `--ignored` passed on DAOS 2.6.0, 2.6.4, 2.6.5 and
+2.8.0 with one engine each. Those of `real_daos` also passed on DAOS 2.8.1 with three
+engines.
 
 ## Manual cases
 

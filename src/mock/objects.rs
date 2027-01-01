@@ -598,7 +598,12 @@ impl DaosInner {
         let exists_d = self
             .read_view(th, cont, oid)
             .is_some_and(|o| o.dkeys.contains_key(&d));
-        if flags & sys::DAOS_COND_DKEY_INSERT != 0 && exists_d {
+        // A dkey with one value: the servers look at its kind first, and refuse the
+        // other kind (below).
+        // SAFETY: at least one iod from the caller.
+        let single = unsafe { (*iods).iod_type } == sys::DAOS_IOD_SINGLE;
+        let other = one_value(oid) && self.other_kind(th, cont, oid, &d, single);
+        if flags & sys::DAOS_COND_DKEY_INSERT != 0 && exists_d && !other {
             return -DER_EXIST;
         }
         if flags & sys::DAOS_COND_DKEY_UPDATE != 0 && !exists_d {
@@ -618,7 +623,7 @@ impl DaosInner {
                 .read_view(th, cont, oid)
                 .and_then(|o| o.dkeys.get(&d))
                 .is_some_and(|m| m.contains_key(&a));
-            if flags & sys::DAOS_COND_AKEY_INSERT != 0 && exists_a {
+            if flags & sys::DAOS_COND_AKEY_INSERT != 0 && exists_a && !other {
                 return -DER_EXIST;
             }
             if flags & sys::DAOS_COND_AKEY_UPDATE != 0 && !exists_a {
@@ -1206,7 +1211,9 @@ impl DaosInner {
         let exists = self
             .read_view(th, cont, oid)
             .is_some_and(|o| o.dkeys.contains_key(&k));
-        if flags & sys::DAOS_COND_KEY_INSERT != 0 && exists {
+        // As for an update.
+        let other = self.other_kind(th, cont, oid, &k, true);
+        if flags & sys::DAOS_COND_KEY_INSERT != 0 && exists && !other {
             return -DER_EXIST;
         }
         self.objs
@@ -1221,6 +1228,21 @@ impl DaosInner {
             akeys.insert(b"0".to_vec(), Value::Single(v.clone()));
             0
         })
+    }
+
+    /// Whether `dkey` holds a value that is not of the kind `single`.
+    fn other_kind(
+        &self,
+        th: daos_handle_t,
+        cont: [u8; 16],
+        oid: (u64, u64),
+        dkey: &[u8],
+        single: bool,
+    ) -> bool {
+        let other = |v: &Value| matches!(v, Value::Single(_)) != single;
+        self.read_view(th, cont, oid)
+            .and_then(|o| o.dkeys.get(dkey))
+            .is_some_and(|akeys| akeys.values().any(other))
     }
 
     pub(super) unsafe fn kv_get(

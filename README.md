@@ -358,11 +358,22 @@ fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
   undo it.
 - The conditional inserts of DAOS 2.6 and 2.8 can overwrite a value that exists:
   a key counts as absent for them after one transaction has removed it and
-  written it again. `Kv::put_if_absent` and the conditions of updates and punches
-  in this crate do not depend on them from 0.2.2 on ([`Cond`][cond]), and
-  `Container::array_create` looks for the array before it makes such a request.
-  Other programs that write to the same objects can depend on them, and so do
-  earlier versions of this crate.
+  written it again. So the crate looks for the key itself, from 0.2.2 on. 0.2.3 uses
+  such a request only after a look that did not find the key: in
+  `Container::array_create` for every array, and in inserts that are given no
+  transaction, except into objects of an erasure-code class and with
+  `Object::update` into objects of a type that `ObjectType` does not name. It can
+  still overwrite a value when, after the look, another client commits a transaction
+  that removes the key, or tries to when there is none, and then writes it
+  ([`Cond`][cond]). Versions before 0.2.2, and other programs that write to the same
+  objects, can depend on these requests in every case.
+- Transactions of several callers must not make the first write to an object, or to
+  one of its shards, at the same time: an engine of DAOS 2.8.1 can end. Besides your
+  own transactions this is about those that calls make for themselves: updates and
+  punches with a condition on objects of an erasure-code class, inserts with
+  `Object::update` into objects of a type that `ObjectType` does not name, moves with
+  DTX, and in 0.2.2 every other insert too. [`daos::tx`][tx] tells how to keep them
+  apart.
 - `Container::transaction` runs its closure again when the transaction has to
   restart. Keep out of it what must not happen twice. An error with `op`
   `"daos_tx_close"` comes after a successful commit: the changes are stored.

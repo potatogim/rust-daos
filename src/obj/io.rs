@@ -31,7 +31,7 @@ use super::key::Key;
 use super::{Object, ObjectType};
 use crate::array::noted;
 use crate::conn::Native;
-use crate::error::{Error, Result};
+use crate::error::{DerCode, Error, Result};
 use crate::sys::{self, d_iov_t, d_sg_list_t, daos_iod_t, daos_recx_t};
 use crate::tx::{self, Tx};
 
@@ -81,15 +81,55 @@ const _: () = {
 /// and those before 2.8.1 ignore the conditions on the akeys in some requests
 /// (DAOS-19258). They overwrite values that `INSERT` protects.
 ///
-/// - A condition on a key costs one or two requests more, for the dkey and for
-///   each akey. Without a transaction there is a commit as well.
+/// An update with `DKEY_INSERT`, `AKEY_INSERT` or these two, and no other condition,
+/// begins in another way when it is given no transaction. It can be the first write
+/// to the object, and transactions that make one object at the same time can end an
+/// engine (see [`tx`](crate::tx#transactions-that-make-an-object)). So the call
+/// looks for the dkey first. When the dkey is not there, the call sends the update
+/// without a transaction, and asks DAOS to store it only if there is no such dkey.
+/// It goes on in a transaction as above
+///
+/// - when the dkey is there;
+/// - when another client has made the dkey after the look, and only `AKEY_INSERT` is
+///   asked for, or the object has one value for a dkey and this one is of the other
+///   kind.
+///
+/// An object of an erasure-code class, or of a type that
+/// [`ObjectType`](crate::obj::ObjectType) does not name, has the transaction from
+/// the start. Not every shard of an erasure-code object knows every dkey, and for the
+/// other types the crate does not know whether a dkey has akeys, so DAOS cannot
+/// always judge the request.
+///
+/// The request without a transaction can overwrite a value in one case (DAOS-20232):
+/// after the look, another client commits a transaction that removes the dkey and then
+/// writes it. This is so also when there was no dkey to remove. So let no transaction
+/// do this with a key while others insert it.
+///
+/// The request can also miss a dkey, and then overwrites nothing, in an object of a
+/// key-value or array type, when the pool does not have the format of DAOS 2.6 or
+/// later, or did not have it when the dkey was first made: when another client makes the
+/// dkey after the look with an akey of another name, while the servers move shards of the
+/// object. Use one name for the akeys of such an object.
+///
+/// - In a transaction a condition on a key costs one or two requests, for the dkey
+///   and for each akey, and a transaction that the call makes adds a commit. The
+///   look before it costs one or two requests more.
 /// - As every read in a transaction, a condition sees what was committed
 ///   before, and not what the same transaction wrote.
-/// - Without a transaction the call starts again when DAOS asks for a restart,
-///   as [`Container::transaction`](crate::Container::transaction) does. The
-///   `op` of its errors can be that of a call for the transaction. When only
-///   the close of that transaction fails, the change is stored and the call
-///   succeeds; [`Container::close`](crate::Container::close) returns the error.
+/// - A transaction that the call makes starts again when DAOS asks for a restart,
+///   as that of [`Container::transaction`](crate::Container::transaction) does. The
+///   `op` of an error can be that of a call for the transaction. When only the
+///   close of that transaction fails, the change is stored and the call succeeds. The
+///   connection then stays open, and [`Container::close`](crate::Container::close) returns
+///   an error: that one, or another as described there.
+/// - The answer of such a commit can be lost, which is rare. When DAOS then asks for a
+///   restart, the transaction runs again and can find its own change: `INSERT` fails
+///   with `DER_EXIST`, and a punch with `DER_NONEXIST`, although the call has made the
+///   change. The call can also return another error of the commit, for example a timeout,
+///   and the change is stored all the same ([`Tx::commit`]).
+/// - An `INSERT` without a transaction can find its own change too, because libdaos can
+///   send it again as another request: when its data and 24 bytes for each akey are
+///   19,456 bytes or more, and with any size while the servers move shards of the object.
 /// - An update is stored when all of its conditions hold, and otherwise
 ///   nothing of it is. `DKEY_INSERT` together with `DKEY_UPDATE` never holds,
 ///   nor does `AKEY_INSERT` together with `AKEY_UPDATE`.
@@ -201,7 +241,8 @@ enum UpdateItem<'a> {
     Records(&'a [u8], u64, &'a [Recx], &'a [u8]),
 }
 
-/// Builder of one `daos_obj_update`. See the [module docs](crate::obj).
+/// Builder of one update. See the [module docs](crate::obj), and [`Cond`] for the
+/// requests of an update with a condition.
 ///
 /// ```no_run
 /// # fn f(obj: &daos::obj::Object) -> daos::Result<()> {
@@ -352,6 +393,22 @@ impl<'a> Update<'a> {
         if !self.cond.only(Cond::ON_UPDATE) || self.cond == Cond::NONE {
             return store(self.tx, self.cond.bits());
         }
+        if self.tx.is_none() && self.cond.only(Cond::DKEY_INSERT | Cond::AKEY_INSERT) {
+            if let Some(flags) = self.obj.insert_flags() {
+                if !self.obj.has_dkey(None, &dkey)? {
+                    match store(None, flags) {
+                        // Another one has made the dkey. The akeys decide.
+                        Err(e) if e.is_already_exists() && !self.cond.has(Cond::DKEY_INSERT) => {}
+                        // With one value for a dkey, the servers refuse the other kind
+                        // of value before they look at the condition.
+                        Err(e)
+                            if e.der() == Some(DerCode::NO_PERM)
+                                && self.obj.has_dkey(None, &dkey)? => {}
+                        r => return r,
+                    }
+                }
+            }
+        }
         tx::within(self.tx, &obj.cont, |tx| {
             self.look(tx, &dkey, &akeys)?;
             store(Some(tx), Cond::NONE.bits())
@@ -370,7 +427,7 @@ impl<'a> Update<'a> {
             update_result(&self.obj.inner.cont.native, rc)
         };
         check(Cond::DKEY_INSERT, Cond::DKEY_UPDATE, &|| {
-            self.obj.has_dkey(tx, dkey)
+            self.obj.has_dkey(Some(tx), dkey)
         })?;
         for (akey, it) in akeys.iter().zip(&self.items) {
             let kind = match it {

@@ -1457,8 +1457,8 @@ fn one_value_for_a_dkey() {
     c.close(T).unwrap();
 }
 
-/// Of several threads that insert a key in transactions of their own one stores
-/// it, and none loses what it put under another key.
+/// Of several threads that insert a key one stores it, and none loses what it put
+/// under another key.
 fn concurrent_inserts() {
     const KEYS: usize = 40;
     const THREADS: u8 = 6;

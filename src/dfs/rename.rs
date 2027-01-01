@@ -244,6 +244,14 @@ impl Dfs {
     /// new: one that a failed move has left can be a second name of the final
     /// file, and writing to it would change that file.
     ///
+    /// With the staging name there, a directory of a class like `S1` has an entry
+    /// before the move. In an empty directory let only one client at a time move
+    /// something: these moves are [transactions that make an
+    /// object](crate::tx#transactions-that-make-an-object). In a directory of an
+    /// erasure-code class, or of a class with several groups of shards like `SX`, the
+    /// staging name is not enough, because any entry can be the first one of its shard.
+    /// When you move between two directories, this is so for both.
+    ///
     /// Each call resolves its paths on its own. So other clients must leave both
     /// names and the directories and links of their paths alone from the creation
     /// of the staging file until the move has returned, or until a recovery is

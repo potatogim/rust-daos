@@ -2372,8 +2372,36 @@ fn committed_reads_through_the_library() {
     transactions_of_destroy_and_record_akeys(&c);
     an_array_created_by_two_threads(&c);
     an_array_in_a_container_open_for_reading(&c);
+    records_under_a_key(&c);
     drop((o, kv, a));
     c.close(T).unwrap();
+}
+
+/// A key-value object has one value for a key. Records there, under any akey, are
+/// not replaced, and an insert that loses against another one stores nothing.
+fn records_under_a_key(c: &Container) {
+    let id = new_oid(c, ObjectType::KvHashed);
+    let o = c.object(id, OpenMode::ReadWrite).unwrap();
+    let kv = c.kv(id, OpenMode::ReadWrite).unwrap();
+    o.write_records(None, b"k", b"other", 1, 0, b"old").unwrap();
+    let e = kv.put_if_absent(None, "k", b"new").unwrap_err();
+    assert_eq!(e.der().unwrap().name(), "DER_NO_PERM");
+    // In a transaction the commit is refused, and stores nothing of it.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    kv.put(Some(&tx), "also", b"new").unwrap();
+    assert!(kv.put_if_absent(Some(&tx), "k", b"new").unwrap());
+    let e = tx.commit().unwrap_err();
+    assert_eq!(e.der().unwrap().name(), "DER_NO_PERM");
+    tx.close().unwrap();
+    for key in ["k", "also"] {
+        assert_eq!(kv.size(None, key).unwrap(), None, "{key}");
+    }
+    let mut b = *b"---";
+    o.read_records(None, b"k", b"other", 1, 0, &mut b).unwrap();
+    assert_eq!(&b, b"old");
+    assert!(kv.put_if_absent(None, "free", b"first").unwrap());
+    assert!(!kv.put_if_absent(None, "free", b"again").unwrap());
+    assert_eq!(kv.get(None, "free").unwrap().unwrap(), b"first");
 }
 
 /// Refused, and no array is there afterwards.

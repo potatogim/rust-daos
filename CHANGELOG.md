@@ -41,7 +41,23 @@ Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
   transaction for this call any more. It looks for the sizes of an array first, and
   when it finds none, it asks DAOS to store the new ones on the condition that there
   are none. Until you update, let only one caller at a time create an array with a
-  given object id. Threads of one process count as callers too.
+  given object id. Threads of one process count as callers too. By the source of DAOS
+  this is still necessary for an object of an erasure-code class while a parity shard is
+  missing, because libdaos can then make a transaction itself.
+- Updates with `Cond::DKEY_INSERT` or `AKEY_INSERT` could end the engine when several
+  callers made the first write to an object at the same time. In a test on DAOS 2.8.1
+  with metadata on a block device and four threads this took 94 seconds.
+  `Kv::put_if_absent` worked in the same way, and did not end it in 450 seconds. A
+  commit could use the record of an object from a transaction that the servers had
+  refused. Of the released versions only 0.2.2 has this, because it makes a
+  transaction for each of these calls. 0.2.1 and earlier versions left the conditions
+  to DAOS. Now a call that is given no transaction and does not find the dkey sends
+  its update without one. These still make a transaction: inserts into objects of an
+  erasure-code class, and those with `Object::update` into objects of a type that
+  `ObjectType` does not name. For them, and for your own transactions in every version,
+  let only one write at a time go to shards that have none yet; `daos::tx` tells how.
+  With 0.2.2 this is necessary for every insert, also when you give it no transaction.
+  Threads of one process count as callers too.
 - Links in the directories of a path now work in every call when they have an
   absolute value in a subdirectory, which was `EINVAL`, or end with `..`, which was
   `ENOTSUP`.
@@ -167,6 +183,16 @@ See `Dfs` for the rules for other clients, and `rename` for the steps to recover
 
 ### Changed
 
+- `Kv::put_if_absent`, and an update with `DKEY_INSERT`, `AKEY_INSERT` or these two and
+  no other condition, look for the dkey first when they are given no transaction.
+  When it is not there, they send the value without a transaction, and ask DAOS to
+  store it only if there is no such dkey. This can overwrite a dkey that another
+  program makes after the look, and removes and writes again in one transaction
+  (DAOS-20232). An update goes on in a transaction, as before, when the dkey is
+  there, and in some cases when another client makes it after the look; see `Cond`.
+  The look takes one or two requests, and there can be a second look after DAOS has
+  refused the value. Nothing changes for objects of an erasure-code class and of a type
+  that `ObjectType` does not name.
 - A call that creates or removes an entry or opens a file for writing looks up
   each directory of its path. Before, it used the directory in the cache, and
   checked it when it created an entry. `rename`, `rename_dir` and
