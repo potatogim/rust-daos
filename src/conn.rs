@@ -1411,6 +1411,40 @@ impl ContConn {
         Ok(self.usable()? && !self.native.excluded())
     }
 
+    /// The pool handle as bytes, with the pool map that this process has
+    /// (`daos_pool_local2global`, which does not ask the servers). The version of the
+    /// map is in them and only grows. So when two results are equal, the map has not
+    /// changed from the first call to the second. They can differ for other reasons.
+    /// `None` when libdaos does not give them.
+    ///
+    /// The caller is in the gate.
+    pub(crate) fn pool_map(&self) -> Option<Vec<u64>> {
+        // libdaos writes a structure with 64-bit fields.
+        let mut buf = Vec::<u64>::new();
+        // The first call gives the length. The map can grow before the next one.
+        for _ in 0..4 {
+            let mut glob = sys::d_iov_t {
+                iov_buf: match buf.is_empty() {
+                    true => std::ptr::null_mut(),
+                    false => buf.as_mut_ptr().cast(),
+                },
+                iov_buf_len: buf.len() * 8,
+                iov_len: 0,
+            };
+            // SAFETY: live pool handle (the lease is held while the container is
+            // open); `glob` is a local that describes `buf` or asks for the length.
+            let rc = unsafe { self.backend.daos_pool_local2global(self.poh, &mut glob) };
+            if rc == 0 && !buf.is_empty() {
+                return Some(buf);
+            }
+            if rc != 0 && rc != -crate::DerCode::TRUNC.value() {
+                return None;
+            }
+            buf = vec![0; glob.iov_buf_len.div_ceil(8)];
+        }
+        None
+    }
+
     /// `e`, unchanged; a `-DER_NO_HDL` marks this connection suspect.
     pub(crate) fn noted(&self, e: Error) -> Error {
         if e.is_no_handle() {

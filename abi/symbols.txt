@@ -79,6 +79,7 @@ daos_tx_abort
 daos_tx_close
 daos_tx_restart
 daos_tx_hdl2epoch
+daos_pool_local2global
 daos_eq_create
 daos_eq_destroy
 daos_eq_poll

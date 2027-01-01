@@ -42,6 +42,7 @@ use crate::error::{DerCode, Error, Result};
 use crate::gate::Pass;
 use crate::handles::Kind;
 use crate::obj::{u64_key, ObjInner, ObjectId, ObjectType, OpenMode};
+use crate::slots::Write;
 use crate::sys::api::Group;
 use crate::sys::{self, d_iov_t, d_sg_list_t, daos_array_iod_t, daos_handle_t, daos_range_t};
 use crate::tx::{self, Tx};
@@ -313,13 +314,26 @@ impl Array {
     fn call(
         &self,
         tx: Option<&Tx<'_>>,
-        write: bool,
+        write: Option<Write>,
         f: impl FnOnce(daos_handle_t) -> i32,
     ) -> Result<i32> {
-        let (th, _pass) = self.begin(tx, write)?;
-        let rc = f(th);
-        tx::note(tx, rc);
-        Ok(rc)
+        let (th, _pass) = self.begin(tx, write.is_some())?;
+        tx::call(tx, &self.inner, write, || f(th))
+    }
+
+    /// The cells that a request writes, or punches when there is no `data`, for its
+    /// transaction.
+    fn write_of(&self, iod: &daos_array_iod_t, data: bool) -> Write {
+        // SAFETY: the list of `arr_nr` ranges that the caller made the request from,
+        // which lives as long as the request.
+        let ranges = unsafe { std::slice::from_raw_parts(iod.arr_rgs, iod.arr_nr as usize) };
+        Write::cells(
+            self.inner.oid,
+            self.cell_size,
+            self.chunk_size,
+            ranges,
+            data,
+        )
     }
 
     fn cells_of(&self, len: usize) -> Result<u64> {
@@ -389,13 +403,14 @@ impl Array {
             sg_iovs: &mut iov,
         };
         let inner = &self.inner;
+        let write = tx.map(|_| self.write_of(&iod, true));
         // SAFETY: live handle (gate held by `_pass`); iod, iov and sgl are
         // locals describing the caller's buffer, alive for the blocking
         // call; the range list is a local or the caller's own list, which
         // has the layout of `daos_range_t`, is only read by libdaos and is
         // borrowed until the call returned; arr_nr > 0; libdaos only reads
         // the buffer; ev NULL.
-        let rc = unsafe {
+        let rc = tx::call(tx, inner, write, || unsafe {
             inner.cont.backend.daos_array_write(
                 inner.oh,
                 th,
@@ -403,8 +418,7 @@ impl Array {
                 &mut sgl,
                 std::ptr::null_mut(),
             )
-        };
-        tx::note(tx, rc);
+        })?;
         let gauge = &inner.cont.gauges.array_write;
         gauge.io_called(data.len());
         gauge.io_done((rc == 0).then_some(data.len()));
@@ -467,7 +481,7 @@ impl Array {
                 std::ptr::null_mut(),
             )
         };
-        tx::note(tx, rc);
+        tx::read(tx, inner, rc);
         let gauge = &inner.cont.gauges.array_read;
         gauge.io_called(buf.len());
         gauge.io_done((rc == 0).then_some(buf.len()));
@@ -496,7 +510,7 @@ impl Array {
         let mut size = 0u64;
         let inner = &self.inner;
         // SAFETY: live handle; out-pointer to a local; ev NULL.
-        let rc = self.call(tx, false, |th| unsafe {
+        let rc = self.call(tx, None, |th| unsafe {
             inner
                 .cont
                 .backend
@@ -538,6 +552,11 @@ impl Array {
     /// commit is larger than `cells`, or write its zeros over the new last
     /// cell. Set the size first and write after it, or commit the writes
     /// before.
+    ///
+    /// When the transaction runs again after a commit, the call is refused with
+    /// [`Error::Unconfirmed`] in the place of an earlier write, also of the same call:
+    /// see [`Tx::restart`](crate::Tx::restart). Without a transaction this does not
+    /// happen.
     pub fn set_size(&self, tx: Option<&Tx<'_>>, cells: u64) -> Result<()> {
         let (th, _pass) = self.begin(tx, true)?;
         if one_past_chunk_start(cells, self.chunk_size) {
@@ -548,13 +567,17 @@ impl Array {
         }
         let inner = &self.inner;
         // SAFETY: live handle (gate held by `_pass`); ev NULL.
-        let rc = unsafe {
-            inner
-                .cont
-                .backend
-                .daos_array_set_size(inner.oh, th, cells, std::ptr::null_mut())
-        };
-        tx::note(tx, rc);
+        let rc = tx::call(
+            tx,
+            inner,
+            Some(Write::set_size(inner.oid, self.cell_size)),
+            || unsafe {
+                inner
+                    .cont
+                    .backend
+                    .daos_array_set_size(inner.oh, th, cells, std::ptr::null_mut())
+            },
+        )?;
         ok(&inner.cont, "daos_array_set_size", rc)
     }
 
@@ -576,16 +599,16 @@ impl Array {
             arr_nr_read: 0,
         };
         let inner = &self.inner;
+        let write = tx.map(|_| self.write_of(&iod, false));
         // SAFETY: live handle (gate held by `_pass`); iod is a local; the
         // range list as in write_checked (a local, or the caller's list
         // lent for reading until the call returned); arr_nr > 0; ev NULL.
-        let rc = unsafe {
+        let rc = tx::call(tx, inner, write, || unsafe {
             inner
                 .cont
                 .backend
                 .daos_array_punch(inner.oh, th, &mut iod, std::ptr::null_mut())
-        };
-        tx::note(tx, rc);
+        })?;
         ok(&inner.cont, "daos_array_punch", rc)
     }
 
@@ -594,7 +617,7 @@ impl Array {
         let mut st = sys::daos_array_stbuf_t::default();
         let inner = &self.inner;
         // SAFETY: live handle; out-pointer to a local; ev NULL.
-        let rc = self.call(tx, false, |th| unsafe {
+        let rc = self.call(tx, None, |th| unsafe {
             inner
                 .cont
                 .backend
@@ -611,7 +634,7 @@ impl Array {
     pub fn destroy(self, tx: Option<&Tx<'_>>) -> Result<()> {
         let inner = &self.inner;
         // SAFETY: live handle; ev NULL.
-        let rc = self.call(tx, true, |th| unsafe {
+        let rc = self.call(tx, Some(Write::punch()), |th| unsafe {
             inner
                 .cont
                 .backend

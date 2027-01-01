@@ -20,7 +20,8 @@ pub(crate) struct ObjInner {
     pub(crate) cont: Arc<ContConn>,
     pub(crate) oh: daos_handle_t,
     pub(crate) oid: ObjectId,
-    slot: u64,
+    /// Its slot in the handle table, which no other handle of the container gets.
+    pub(crate) slot: u64,
 }
 
 impl ObjInner {

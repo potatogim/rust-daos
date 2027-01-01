@@ -236,7 +236,9 @@ At the end of a program:
 
 1. Commit what is to stay, and close or drop every `Tx`. `commit` and `abort`
    leave the handle open, and a container does not close while one exists.
-   `Container::transaction` closes its own.
+   `Container::transaction` closes its own. In rare cases after a restart it cannot,
+   because libdaos could crash then, and the container does not close either
+   ([`Tx::close`][tx-close]).
 2. Wait for the writes of event queues and close each queue with `Eq::close`.
 3. Call `daos::shutdown(timeout)`. It closes the pool and container handles
    that are left, with their DFS mounts, and refuses new connects from then
@@ -333,8 +335,9 @@ fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
   libdfs can put an empty one in its place, and on a mount without DTX a
   removal empties the file and fails. This crate, from 0.2.2 on, checks the
   name first: `OpenOptions::create` opens the existing file, `create_new` and
-  `create_dir` return `EEXIST`, and removing or moving it without DTX is
-  refused (see the limitations below). A call that empties an existing file
+  `create_dir` return `EEXIST`, or `ENOSPC` in a pool without free space for
+  metadata, and removing or moving it without DTX is refused (see the limitations
+  below). A call that empties an existing file
   still does so: `Dfs::create`, `Dfs::write`, `Dfs::write_with` and
   `Dfs::writer`, and an open with `truncate`.
 - Do not empty or remove a file before its new content is stored. When the pool
@@ -371,13 +374,38 @@ fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
   one of its shards, at the same time: an engine of DAOS 2.8.1 can end. Besides your
   own transactions this is about those that calls make for themselves: updates and
   punches with a condition on objects of an erasure-code class, inserts with
-  `Object::update` into objects of a type that `ObjectType` does not name, moves with
-  DTX, and in 0.2.2 every other insert too. [`daos::tx`][tx] tells how to keep them
-  apart.
-- `Container::transaction` runs its closure again when the transaction has to
-  restart. Keep out of it what must not happen twice. An error with `op`
-  `"daos_tx_close"` comes after a successful commit: the changes are stored.
-- A read in a transaction does not see what the same transaction wrote.
+  `Object::update` into objects of a type that `ObjectType` does not name, punches of
+  whole objects with several groups of shards, moves and removals with DTX, and in
+  0.2.2 every other insert too. While the servers move shards, for example in a rebuild,
+  it can also be a single write. [`daos::tx`][tx] tells how to keep them apart. In a
+  directory of an erasure-code class or with several groups of shards this is about moves
+  and removals without DTX too.
+- Let only one caller at a time create an array with the same object id of an erasure-code
+  class while a parity shard is missing. libdaos can make a transaction then, and two
+  callers with different sizes can both succeed.
+- `Container::transaction` runs its closure again when the transaction has to restart.
+  Keep out of it what must not happen twice. Read first, then make the same writes in
+  every run: to the same keys and the same ranges of records and cells, in the same
+  order, with values of the same size. After a commit that asked for a restart, the
+  crate refuses some other ones with `Error::Unconfirmed`, because libdaos of DAOS 2.6.0
+  to 2.8.1 would store something else, crash or not return. The transaction can then
+  only be closed. Two are refused also when every run makes the same ones:
+  `Array::set_size`, and an array write or punch with several ranges that are not empty,
+  or for more than one chunk, that has itself asked for a restart after a commit. In the
+  place of this call and after it the next run can only punch akeys
+  ([`Tx::restart`][restart]).
+- The answer to a commit can be lost, in rare cases. So an error of a transaction does
+  not always mean that nothing was stored: with `Error::Unconfirmed`, an error of a
+  commit, most often `DER_TX_RESTART`, a timeout or one of the network, or, after a
+  commit that DAOS answered with `DER_TX_RESTART`, any error of the restart or of a
+  later run, this is not known. And when `Container::transaction` returns `Ok`, the
+  value can be from another run of the closure than what is stored. An error with `op`
+  `"daos_tx_close"` from the close that `Container::transaction` makes itself comes
+  after a successful commit. With a `Tx` of your own look at the result of `commit`, not
+  at the one of `close`. [`Container::transaction`][transaction] has the details.
+- A read in a transaction does not see what the same transaction wrote. After a restart
+  it can find what an earlier run wrote, when the answer to the commit of that run was
+  lost.
 - A fetch of records leaves the buffer untouched where nothing is stored, and
   so can a read of an array ([`daos::array`][array] says when). Zero the
   buffer first when that matters.
@@ -529,10 +557,13 @@ Objects:
 - Key queries are passed on only where the answer of the library can be relied
   on; others return `Unsupported` ([`Object::query_key`][query_key] has the
   table).
-- On objects of the key-value and array types a dkey has one value, whatever the
-  name of the akey: a value under another name replaces it. An `update` or
-  `fetch` takes one akey there, and `akeys_in` lists only in a snapshot
-  transaction ([`daos::obj`][obj] says why).
+- On objects of the key-value and array types a dkey has one value, whatever the name of
+  the akey: another name leads to the same value. This is so for a dkey that was first
+  made when the pool had the format of DAOS 2.6 or later. For an older one the name
+  still counts, also after an upgrade of the pool, so use one name for the akeys. The
+  servers refuse a single value in the place of records, and the reverse. An `update` or
+  `fetch` takes one akey there, and `akeys_in` lists only in a snapshot transaction
+  ([`daos::obj`][obj] says why).
 - On erasure-code objects some key types cannot be listed (`Unsupported`):
   lexical keys, and akeys when only one of dkeys and akeys are integers.
   libdaos would return many keys more than once, or can end the process.
@@ -700,6 +731,9 @@ Origin sign-off.
 [kv]: https://docs.rs/daos/0.2/daos/kv/
 [array]: https://docs.rs/daos/0.2/daos/array/
 [tx]: https://docs.rs/daos/0.2/daos/tx/
+[restart]: https://docs.rs/daos/0.2/daos/tx/struct.Tx.html#method.restart
+[tx-close]: https://docs.rs/daos/0.2/daos/tx/struct.Tx.html#method.close
+[transaction]: https://docs.rs/daos/0.2/daos/cont/struct.Container.html#method.transaction
 [path]: https://docs.rs/daos/0.2/daos/path/#symbolic-links
 [File]: https://docs.rs/daos/0.2/daos/struct.File.html
 [Pool]: https://docs.rs/daos/0.2/daos/pool/struct.Pool.html

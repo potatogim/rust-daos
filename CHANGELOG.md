@@ -9,9 +9,10 @@ minor-version change and are listed here.
 
 ## [Unreleased]
 
-## [0.2.3] - 2027-01-01
+## [0.2.3] - 2027-01-02
 
-Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
+Fixes only. The public API has two additions since 0.2.0: the error
+`Error::Unconfirmed`, and `Error::is_unconfirmed`. Some calls take longer. See
 "Changed" below.
 
 ### Fixed
@@ -58,6 +59,76 @@ Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
   let only one write at a time go to shards that have none yet; `daos::tx` tells how.
   With 0.2.2 this is necessary for every insert, also when you give it no transaction.
   Threads of one process count as callers too.
+- A transaction that DAOS had asked to restart could store wrong data, go on for ever
+  or crash the process. `daos_tx_restart` of DAOS 2.6.0 to 2.8.1 leaves parts of the old
+  requests in the new ones (DAOS-20224). In tests on DAOS 2.6.4 and 2.8.1, after a
+  commit that DAOS had answered with `DER_TX_RESTART`:
+  - Wrong data, without an error: the first run queued an `Array::punch`, or an
+    `Array::set_size` to a smaller size, and the next one a value or cells of 16 bytes
+    in its place. 16 other bytes were stored.
+  - The commit did not end: the first run queued a value, a punch of akeys or an
+    `Array::punch`, and the next one a punch of a dkey or of the object.
+  - The process crashed: the first run queued a large value, and the next one a small one
+    (1 MiB and then 4 KiB, 8 KiB and then 16 bytes) or an `Array::punch`.
+  - The process crashed, also with the same writes in both runs: each queued 1 MiB, and
+    the second one was closed without a commit, or a read in it asked for a restart.
+
+  By the source of DAOS this is so for other sizes as well, and for records and cells.
+
+  This is about `Container::transaction`, `Container::transaction_with` and
+  `Tx::restart` in all versions since 0.1.0. As long as no commit was answered with
+  `DER_TX_RESTART`, the crate now opens a new transaction of DAOS for a restart. After
+  that it still restarts the old one, because the servers may have applied it, and would
+  apply a new one a second time. It then refuses the writes that would do harm, with the
+  new `Error::Unconfirmed`, and the transaction can only be closed after that. Runs that
+  make the same writes in the same order, with the same ranges and values of the same
+  size, go on as before, with two exceptions. `Array::set_size` is refused in the place
+  of any earlier write. And when an array write or punch with several ranges that are
+  not empty, or for more than one chunk, has itself asked for a restart after a commit,
+  the next run can only punch akeys in the place of this call and after it, and is
+  refused any other write there. When the crate finds that libdaos could crash while it
+  frees such a transaction, it does not restart or close it, and the container
+  connection stays open. This can happen when a run after a commit makes a large write
+  and then ends without a commit, and in rare cases when the pool loses or gets a target
+  at the same time. So use the same handle for each write in every run, or read with it
+  in the transaction in the same run. When removed akeys have come in the place of such
+  an array call or of `Array::set_size`, read with every handle that removes akeys after
+  that, also with one that was used there before. Otherwise the crate cannot tell
+  whether libdaos would crash. In two more rare cases while the pool changes the crate
+  does not see this, and a crash is still possible. `Tx::restart` has the lists.
+
+  Until you update, never restart a transaction, also when every run makes the same
+  writes: close the `Tx` and open a new one for each attempt, or set
+  `TxOptions::max_restarts` to 0 for `Container::transaction_with` and call it again. In
+  rare cases a commit that returned `DER_TX_RESTART` has been applied all the same, and
+  the next attempt applies the writes again. So after such a commit try again only when
+  this does no harm, or when each attempt, the first one included, looks in its
+  transaction for an id of the operation before it writes. When the id is there, let it
+  write nothing, and otherwise store the id with the other writes, under a key of its own
+  that no other operation overwrites. In 0.2.2 `Kv::put_if_absent`, and updates and
+  punches with a condition, make a transaction of their own and restart it in the same
+  way. Give them one of yours, with `Some(tx)` or `.tx(tx)`, that you do not restart.
+  `Container::array_create` of 0.2.2 restarts its own transaction too, and you cannot turn
+  this off. It makes the same small write each time, which libdaos stores as it is.
+- In a transaction, a part of an array write could be committed. When a write or a punch
+  of an `Array` with several ranges that are not empty, or for more than one chunk, or
+  `Array::set_size`, failed in DAOS, other parts of it could be in the transaction, and a
+  commit after that stored them. After such an error, and after `DER_NOMEM` from any write,
+  the transaction can now only be closed. An error of a read that a call makes before it
+  writes does not do this. `DER_TX_RESTART` still asks for `Tx::restart`, which can return
+  `Error::Unconfirmed` when a commit has asked for a restart before. All versions since
+  0.1.0 have this. Until you update, do not commit after such an error.
+- An update of about 2 GiB or more in a transaction is now refused with
+  `Error::InvalidArgument`. By the source of DAOS, libdaos cannot count its bytes there,
+  and the commit can fail with an error that has nothing to do with it. An array call
+  counts with its largest part in one chunk; `Tx` tells how the bytes are counted. On an
+  object of an erasure-code class the commit can still fail in this way with less. An
+  update with a condition, and `Kv::put_if_absent`, are now refused too when they are given
+  no transaction, because libdaos can make one for them. This comes before they look for
+  the key. Other updates without a transaction do not have this limit.
+- A punch of 2^31 or more akeys, and a fetch or an update with as many extents for one
+  akey, are now refused with `Error::InvalidArgument`, with and without a transaction.
+  libdaos counts them in 32 bits with a sign.
 - Links in the directories of a path now work in every call when they have an
   absolute value in a subdirectory, which was `EINVAL`, or end with `..`, which was
   `ENOTSUP`.
@@ -181,15 +252,23 @@ No version can notice every change during a call, with or without DTX:
 
 See `Dfs` for the rules for other clients, and `rename` for the steps to recover.
 
+### Added
+
+- `Error::Unconfirmed` and `Error::is_unconfirmed`: a transaction cannot go on, and it
+  is not known whether it was committed.
+
 ### Changed
 
 - `Kv::put_if_absent`, and an update with `DKEY_INSERT`, `AKEY_INSERT` or these two and
   no other condition, look for the dkey first when they are given no transaction.
   When it is not there, they send the value without a transaction, and ask DAOS to
-  store it only if there is no such dkey. This can overwrite a dkey that another
-  program makes after the look, and removes and writes again in one transaction
-  (DAOS-20232). An update goes on in a transaction, as before, when the dkey is
-  there, and in some cases when another client makes it after the look; see `Cond`.
+  store it only if there is no such dkey. This can overwrite a value when, after the
+  look, another client commits a transaction that removes the dkey and then writes it,
+  also when there was none to remove (DAOS-20232). When the answer of the servers was
+  lost, which is rare, an insert of more than about 19,000 bytes can find its own
+  value and tell that the key exists. While the servers move shards of the object, one of
+  any size can. An update goes on in a transaction, as before, when the dkey is there, and
+  in some cases when another client makes it after the look; see `Cond`.
   The look takes one or two requests, and there can be a second look after DAOS has
   refused the value. Nothing changes for objects of an erasure-code class and of a type
   that `ObjectType` does not name.

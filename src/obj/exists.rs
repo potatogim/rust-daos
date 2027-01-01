@@ -112,7 +112,7 @@ impl Object {
                 std::ptr::null_mut(),
             )
         };
-        tx::note(tx, rc);
+        tx::read(tx, inner, rc);
         match rc {
             0 => Ok(true),
             NONEXIST => Ok(false),

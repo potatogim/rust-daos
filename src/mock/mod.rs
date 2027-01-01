@@ -33,7 +33,9 @@
 //! As in DAOS, a read in a transaction sees committed data (or the snapshot of
 //! a snapshot transaction): a fetch, a listing, a KV get, an array read or size
 //! and a key query miss the changes staged in the same transaction, and the
-//! size of an array changes at the commit. That size ends with the last cell of
+//! size of an array changes at the commit. Here it is always the newest data. In DAOS
+//! the reads of one transaction agree with each other, or one of them asks for a
+//! restart. The size of an array ends with the last cell of
 //! the array, as libdaos reads it, and `set_size` shrinks only the chunks a read
 //! lists. A chunk is listed from its first write until a smaller size punches it
 //! as a whole; the first chunk and the chunk of the new end stay listed also when
@@ -46,6 +48,11 @@
 //! wrote something, and a key that a conditional fetch of it looked for is there
 //! at the commit and was not before, or the reverse. The conditions that are
 //! looked at in a transaction rely on that.
+//!
+//! The sizes and the cells of an array are not among the keys of its object. Calls of
+//! an [`Object`](crate::Object) with the same id do not find them, and can store other
+//! values under the same keys. In DAOS they are values of the object like any other, and
+//! such a write changes the array, or the servers refuse it.
 //!
 //! A punched key is gone at once. The servers keep its history for some time,
 //! and can refuse the other kind of value or records of another size under the
@@ -1545,6 +1552,12 @@ impl MemDfs {
         self.daos.evict_objects();
     }
 
+    /// The client gets a newer pool map, as after the loss of a target.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn change_pool_map(&self) {
+        self.daos.lock().map_changes += 1;
+    }
+
     /// Everything that is stored now happened `secs` seconds earlier.
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn age(&self, secs: i64) {
@@ -1745,6 +1758,13 @@ impl MemDfs {
     /// Transactions open and not yet closed.
     pub fn open_transactions(&self) -> usize {
         self.daos.lock().objs.txs.len()
+    }
+
+    /// Those that cannot write: opened with `DAOS_TF_RDONLY`, or for a snapshot.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn read_only_transactions(&self) -> usize {
+        let inner = self.daos.lock();
+        inner.objs.txs.values().filter(|t| t.read_only).count()
     }
 
     /// Make the next `times` key list calls return `DER_KEY2BIG`, reporting
@@ -2613,7 +2633,7 @@ unsafe impl Raw for MemDfs {
             info.pi_uuid = daos::POOL_UUID;
             info.pi_ntargets = 8;
             info.pi_nnodes = 1;
-            info.pi_map_ver = 1;
+            info.pi_map_ver = 1 + self.daos.lock().map_changes;
             info.pi_space.ps_ntargets = 8;
             info.pi_space.ps_space.s_total = [1 << 30, 1 << 34];
             info.pi_space.ps_space.s_free = [1 << 29, 1 << 33];
@@ -2623,6 +2643,35 @@ unsafe impl Raw for MemDfs {
             info.pi_rebuild_st.rs_state = 2;
             0
         })
+    }
+
+    unsafe fn daos_pool_local2global(&self, poh: daos_handle_t, glob: *mut d_iov_t) -> c_int {
+        if let Some(rc) = self.enter("daos_pool_local2global") {
+            return rc;
+        }
+        // SAFETY: a description of a buffer, or NULL.
+        let Some(glob) = (unsafe { glob.as_mut() }) else {
+            return -daos::DER_INVAL;
+        };
+        let d = self.daos.lock();
+        // A local call: a handle that the servers have forgotten is still there.
+        if !d.pools.contains_key(&poh.cookie) {
+            return -daos::DER_NO_HDL;
+        }
+        let bytes = [poh.cookie, u64::from(1 + d.map_changes)];
+        let len = std::mem::size_of_val(&bytes);
+        let room = std::mem::replace(&mut glob.iov_buf_len, len);
+        if glob.iov_buf.is_null() {
+            return 0;
+        }
+        if room < len {
+            return -daos::DER_TRUNC;
+        }
+        glob.iov_buf_len = room;
+        glob.iov_len = len;
+        // SAFETY: `room` writable bytes from the caller, and `len` of them are enough.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr().cast(), glob.iov_buf, len) };
+        0
     }
 
     unsafe fn daos_pool_query_target(

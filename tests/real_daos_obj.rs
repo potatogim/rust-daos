@@ -35,9 +35,10 @@ use daos::obj::{
     ObjectType, OpenMode, Recx,
 };
 use daos::pool::{Access, PoolOptions};
-use daos::tx::TxMode;
+use daos::tx::{TxMode, TxOptions};
 use daos::{
-    Consistency, Container, EffectiveConsistency, Error, InitOptions, MountOptions, Pool, Uuid,
+    Array, Consistency, Container, EffectiveConsistency, Error, InitOptions, Kv, MountOptions,
+    Object, Pool, Uuid,
 };
 
 const PREFIX: &str = "rust-daos-test-";
@@ -1361,7 +1362,9 @@ fn a_key_with_the_other_kind_of_value_exists() {
         ObjectType::ArrayByte,
     ] {
         println!("{ty:?}");
-        check_other_kind(&c, ty, oid(&c, ty, ObjectClass::UNKNOWN));
+        let new = || oid(&c, ty, ObjectClass::UNKNOWN);
+        check_other_kind(&c, ty, new());
+        check_reads_of_the_other_kind(&c, ty, new());
     }
     c.close(T).unwrap();
 }
@@ -2684,6 +2687,362 @@ fn transactions() {
     );
     tx.close().unwrap();
     c.close(T).unwrap();
+}
+
+const SMALL: [u8; 16] = [9; 16];
+
+/// More restarts than any of these tests needs, so that none goes on for ever.
+fn at_most() -> TxOptions {
+    TxOptions::new().max_restarts(100)
+}
+
+/// What a transaction writes that has to start again. The names of the writes are
+/// those in the tests of `src/slots.rs`, and there are some more.
+struct Written {
+    o: Object,
+    kv: Kv,
+    a: Array,
+    /// For reads and writes that make the transaction restart.
+    other: Object,
+    large: Vec<u8>,
+}
+
+/// The single values, the last of them written by every run, the cells of the array and
+/// the records.
+type Stored = (Vec<Option<Vec<u8>>>, Vec<u8>, Vec<u8>);
+
+impl Written {
+    fn new(c: &Container) -> Written {
+        let object = || {
+            let id = oid(c, ObjectType::MultiHashed, ObjectClass::S1);
+            c.object(id, OpenMode::ReadWrite).unwrap()
+        };
+        let w = Written {
+            o: object(),
+            kv: c
+                .kv(
+                    oid(c, ObjectType::KvHashed, ObjectClass::S1),
+                    OpenMode::ReadWrite,
+                )
+                .unwrap(),
+            a: c.array_create(oid(c, ObjectType::Array, ObjectClass::S1), 1, 1 << 16)
+                .unwrap(),
+            other: object(),
+            large: pattern(1 << 20, 7),
+        };
+        w.o.put_single(None, b"old", b"a", b"v").unwrap();
+        w.kv.put(None, "k", b"before").unwrap();
+        w.a.write_at(None, 0, &[0xAA; 2 << 16]).unwrap();
+        for dkey in [b"start", b"meets", b"later"] {
+            w.other.put_single(None, dkey, b"a", b"0").unwrap();
+        }
+        w
+    }
+
+    fn write(&self, tx: &daos::Tx<'_>, name: &str) -> daos::Result<()> {
+        let (o, a, l) = (&self.o, &self.a, &self.large);
+        let two = o.update(b"n").single(b"b", b"1").single(b"c", b"2").tx(tx);
+        let tx = Some(tx);
+        match name {
+            "small" => o.put_single(tx, b"new", b"a", &SMALL),
+            "4k" => o.put_single(tx, b"new", b"a", &l[..4096]),
+            "8k" => o.put_single(tx, b"new", b"a", &l[..8192]),
+            "large" => o.put_single(tx, b"new", b"a", l),
+            "akey" => o.punch_akeys(tx, b"old", &[b"a"]),
+            "dkey" => o.punch_dkeys(tx, &[b"old"]),
+            "object" => o.punch(tx),
+            "kvput" => self.kv.put(tx, "k", &SMALL),
+            "kvrm" => self.kv.remove(tx, "k"),
+            "apunch" => a.punch(tx, &[ArrayRange::new(0, 16)]),
+            "asmall" => a.write_at(tx, 0, &SMALL),
+            "alarge" => a.write_at(tx, 0, &l[..1 << 16]),
+            "across" => a.write_at(tx, (1 << 16) - 8, &SMALL),
+            "size" => a.set_size(tx, (1 << 16) + 100),
+            "two" => two.execute(),
+            "records" => o.write_records(tx, b"n", b"r", 4, 0, l),
+            _ => panic!("{name}"),
+        }
+    }
+
+    fn stored(&self) -> Stored {
+        let single = |dkey: &[u8], akey: &[u8]| self.o.get_single_vec(None, dkey, akey).unwrap();
+        let values = vec![
+            single(b"new", b"a"),
+            single(b"old", b"a"),
+            self.kv.get(None, "k").unwrap(),
+            single(b"n", b"b"),
+            single(b"n", b"c"),
+            self.other.get_single_vec(None, b"meets", b"a").unwrap(),
+        ];
+        let mut cells = vec![0; self.a.size(None).unwrap() as usize];
+        self.a.read_at(None, 0, &mut cells).unwrap();
+        let mut records = vec![0; self.large.len()];
+        self.o
+            .read_records(None, b"n", b"r", 4, 0, &mut records)
+            .unwrap();
+        (values, cells, records)
+    }
+
+    /// `before` with what a run with the write `name` stores.
+    fn after(&self, before: &Stored, name: &str) -> Stored {
+        let (mut values, mut cells, mut records) = before.clone();
+        let l = &self.large;
+        values[5] = Some(b"mine".to_vec());
+        match name {
+            "small" => values[0] = Some(SMALL.to_vec()),
+            "4k" => values[0] = Some(l[..4096].to_vec()),
+            "8k" => values[0] = Some(l[..8192].to_vec()),
+            "large" => values[0] = Some(l.clone()),
+            "akey" | "dkey" => values[1] = None,
+            "kvput" => values[2] = Some(SMALL.to_vec()),
+            "two" => (values[3], values[4]) = (Some(b"1".to_vec()), Some(b"2".to_vec())),
+            "apunch" => cells[..16].fill(0),
+            "alarge" => cells[..1 << 16].copy_from_slice(&l[..1 << 16]),
+            "across" => cells[(1 << 16) - 8..(1 << 16) + 8].copy_from_slice(&SMALL),
+            "records" => records.copy_from_slice(l),
+            _ => panic!("{name}"),
+        }
+        (values, cells, records)
+    }
+
+    /// One run of the transaction: a read, `name` and a value that is the same in
+    /// every run.
+    fn run(&self, tx: &daos::Tx<'_>, name: &str) -> daos::Result<()> {
+        self.other.get_single_vec(Some(tx), b"start", b"a")?;
+        self.write(tx, name)?;
+        self.other.put_single(Some(tx), b"meets", b"a", b"mine")
+    }
+
+    /// Another transaction reads what a run is going to write. It is a later one, so
+    /// the run has to start again at its commit.
+    fn read_later(&self, c: &Container) {
+        c.transaction_with(TxMode::ReadWrite, &at_most(), |tx| {
+            self.other.get_single_vec(Some(tx), b"meets", b"a")?;
+            self.other.put_single(Some(tx), b"later", b"a", b"1")
+        })
+        .unwrap();
+    }
+
+    /// The runs of `case`. All of them but the last one have to start again at their
+    /// commit. Returns the error of a write that is refused.
+    fn restarts(&self, c: &Container, case: &str) -> daos::Result<()> {
+        let names: Vec<&str> = case.split('/').collect();
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        let mut n = 0;
+        for _ in 0..100 {
+            let last = n + 1 == names.len();
+            match self.run(&tx, names[n]) {
+                Ok(()) => {}
+                // A read can ask for it too. Then the same run comes again.
+                Err(e) if e.is_tx_restart() => {
+                    tx.restart().unwrap();
+                    continue;
+                }
+                Err(e) => {
+                    tx.close().unwrap();
+                    return Err(e);
+                }
+            }
+            if !last {
+                self.read_later(c);
+            }
+            match tx.commit() {
+                Ok(()) => {
+                    assert!(last, "{case}: run {n} was committed");
+                    tx.close().unwrap();
+                    return Ok(());
+                }
+                Err(e) => assert!(e.is_tx_restart(), "{case}: {e}"),
+            }
+            tx.restart()
+                .unwrap_or_else(|e| panic!("{case}: {e}. Has the pool map changed?"));
+            n += usize::from(!last);
+        }
+        panic!("{case}: the last run was not committed");
+    }
+}
+
+/// A transaction that starts again after its commit can make other writes than
+/// before. `daos_tx_restart` leaves parts of the old ones in libdaos (DAOS-20224).
+/// Those with which the commit would not end, crash the process or store something
+/// else are refused, and so are some that the crate cannot tell from them. All others
+/// are stored as they are. The pool map, and what else libdaos gives with the pool handle,
+/// must stay the same during the test, or a large write can be refused a second restart.
+fn other_writes_after_a_commit() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    for case in [
+        "small/small",
+        "kvput/kvput",
+        "kvrm/kvput",
+        "small/large",
+        "4k/small",
+        "large/large",
+        // The second commit asks for a restart too, and must have prepared the value.
+        "large/large/large/large",
+        "alarge/alarge/alarge",
+        "large/8k",
+        "alarge/alarge",
+        "small/akey",
+        "large/akey",
+        "akey/akey",
+        "akey/small",
+        "dkey/small",
+        "dkey/akey",
+        "dkey/dkey",
+        "small/apunch",
+        "apunch/apunch",
+        "apunch/akey",
+        "apunch/alarge",
+        "apunch/large",
+        "across/across",
+        "two/records",
+    ] {
+        let w = Written::new(&c);
+        let before = w.stored();
+        w.restarts(&c, case).unwrap();
+        let last = case.rsplit('/').next().unwrap();
+        assert!(w.stored() == w.after(&before, last), "{case}");
+    }
+    for case in [
+        "apunch/asmall",
+        "apunch/small",
+        "apunch/kvput",
+        "apunch/akey/small",
+        "small/dkey",
+        "small/object",
+        "kvput/kvrm",
+        "akey/dkey",
+        "akey/object",
+        "large/dkey",
+        "apunch/dkey",
+        "large/4k",
+        "8k/small",
+        "alarge/asmall",
+        "large/apunch",
+        "large/akey/small",
+        "across/asmall",
+        "small/size",
+        "size/size",
+        "size/asmall",
+    ] {
+        let w = Written::new(&c);
+        let before = w.stored();
+        let e = w.restarts(&c, case).unwrap_err();
+        assert!(e.is_unconfirmed(), "{case}: {e}");
+        assert!(w.stored() == before, "{case}");
+    }
+
+    // The closure form.
+    let w = Written::new(&c);
+    let before = w.stored();
+    let transaction = |then: &str| {
+        let mut again = false;
+        c.transaction_with(TxMode::ReadWrite, &at_most(), |tx| {
+            w.run(tx, if again { then } else { "small" })?;
+            if !again {
+                w.read_later(&c);
+                again = true;
+            }
+            Ok(())
+        })
+    };
+    assert!(transaction("dkey").unwrap_err().is_unconfirmed());
+    assert!(w.stored() == before);
+    transaction("4k").unwrap();
+    assert!(w.stored() == w.after(&before, "4k"));
+
+    // Each run opens its own handles and reads with them. The first three that make both
+    // writes meet another client at the commit.
+    drop(w);
+    let w = Written::new(&c);
+    let before = w.stored();
+    let mut written = 0;
+    c.transaction_with(TxMode::ReadWrite, &at_most(), |tx| {
+        let o = c.object(w.o.id(), OpenMode::ReadWrite)?;
+        let other = c.object(w.other.id(), OpenMode::ReadWrite)?;
+        other.get_single_vec(Some(tx), b"start", b"a")?;
+        o.get_single_vec(Some(tx), b"new", b"a")?;
+        o.put_single(Some(tx), b"new", b"a", &w.large)?;
+        other.put_single(Some(tx), b"meets", b"a", b"mine")?;
+        written += 1;
+        if written < 4 {
+            w.read_later(&c);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(written >= 4, "{written} runs");
+    assert!(w.stored() == w.after(&before, "large"));
+    drop(w);
+    c.close(T).unwrap();
+}
+
+/// When a read asks for the restart, and no commit has done so before, nothing of the
+/// old writes is left, and every other write can come.
+fn other_writes_before_a_commit() {
+    let (_e, pool) = setup();
+    let tc = TestCont::create(&pool, "", ContainerCreate::new());
+    let c = tc.open();
+    let mut no_restart = Vec::new();
+    // For all tries together, well below the limit for the test.
+    let until = Instant::now() + Duration::from_secs(240);
+    for (first, then) in [
+        ("small", "dkey"),
+        ("large", "small"),
+        ("large", "apunch"),
+        ("apunch", "small"),
+        ("size", "across"),
+    ] {
+        let w = Written::new(&c);
+        let before = w.stored();
+        // A value that was stored just after the start of the transaction. DAOS cannot
+        // tell which of the two was first while this is within the error of its clocks.
+        // A slow run can miss this time.
+        let asks = |_| {
+            let tx = c.tx(TxMode::ReadWrite).unwrap();
+            if let Err(e) = w.run(&tx, first) {
+                assert!(e.is_tx_restart(), "{first}: {e}");
+                return None;
+            }
+            w.other.put_single(None, b"later", b"a", b"1").unwrap();
+            match w.other.get_single_vec(Some(&tx), b"later", b"a") {
+                Ok(_) => {
+                    tx.close().unwrap();
+                    None
+                }
+                Err(e) => {
+                    assert!(e.is_tx_restart(), "{first}: {e}");
+                    Some(tx)
+                }
+            }
+        };
+        let mut tries = (0..100).take_while(|_| Instant::now() < until);
+        let Some(mut tx) = tries.find_map(asks) else {
+            no_restart.push(format!("{first}/{then}"));
+            continue;
+        };
+        tx.restart().unwrap();
+        let committed = (0..100).any(|_| {
+            let r = w.run(&tx, then).and_then(|()| tx.commit());
+            if let Err(e) = &r {
+                assert!(e.is_tx_restart(), "{first}/{then}: {e}");
+                tx.restart().unwrap();
+            }
+            r.is_ok()
+        });
+        assert!(committed, "{first}/{then}");
+        tx.close().unwrap();
+        assert!(w.stored() == w.after(&before, then), "{first}/{then}");
+    }
+    c.close(T).unwrap();
+    drop(tc);
+    if !no_restart.is_empty() {
+        skip(&format!(
+            "no read asked for a restart in time, for {no_restart:?}"
+        ));
+    }
 }
 
 fn threads_and_close() {
@@ -4985,6 +5344,8 @@ fn main() {
         case("multi_range_array_calls", multi_range_array_calls),
         case("conditional_punch", conditional_punch),
         case("transactions", transactions),
+        case("other_writes_after_a_commit", other_writes_after_a_commit),
+        case("other_writes_before_a_commit", other_writes_before_a_commit),
         case("threads_and_close", threads_and_close),
         case("container_close_with_dfs_io", container_close_with_dfs_io),
         Case {

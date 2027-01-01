@@ -306,7 +306,7 @@ impl Cursor {
         let mut shard = self.anchor.da_shard;
         loop {
             let (rc, nr) = self.call(th, one)?;
-            tx::note(tx, rc);
+            tx::read(tx, &self.obj, rc);
             if rc == KEY2BIG {
                 self.grow(&mut key2big, &mut one)?;
                 continue;

@@ -32,6 +32,7 @@ use super::{Object, ObjectType};
 use crate::array::noted;
 use crate::conn::Native;
 use crate::error::{DerCode, Error, Result};
+use crate::slots::Write;
 use crate::sys::{self, d_iov_t, d_sg_list_t, daos_iod_t, daos_recx_t};
 use crate::tx::{self, Tx};
 
@@ -130,6 +131,8 @@ const _: () = {
 /// - An `INSERT` without a transaction can find its own change too, because libdaos can
 ///   send it again as another request: when its data and 24 bytes for each akey are
 ///   19,456 bytes or more, and with any size while the servers move shards of the object.
+/// - An update that is too large for a transaction ([`Tx`]) is refused, also
+///   when the call is given none.
 /// - An update is stored when all of its conditions hold, and otherwise
 ///   nothing of it is. `DKEY_INSERT` together with `DKEY_UPDATE` never holds,
 ///   nor does `AKEY_INSERT` together with `AKEY_UPDATE`.
@@ -204,6 +207,16 @@ fn check_akeys(obj: &Object, n: usize, wrong: &'static str) -> Result<()> {
     Ok(())
 }
 
+/// libdaos counts the keys and the extents of a request in an `int`.
+pub(crate) fn check_count(n: usize) -> Result<()> {
+    match i32::try_from(n) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(Error::InvalidArgument(
+            "a request has less than 2^31 keys and extents",
+        )),
+    }
+}
+
 /// Check a record request: non-zero record size and counts, and a buffer of
 /// exactly `sum(count) * record_size` bytes.
 pub(crate) fn check_records(record_size: u64, recxs: &[Recx], len: usize) -> Result<()> {
@@ -213,6 +226,7 @@ pub(crate) fn check_records(record_size: u64, recxs: &[Recx], len: usize) -> Res
     if recxs.is_empty() {
         return Err(Error::InvalidArgument("the extent list is empty"));
     }
+    check_count(recxs.len())?;
     let mut total: u64 = 0;
     for r in recxs {
         if r.count == 0 {
@@ -366,6 +380,19 @@ impl<'a> Update<'a> {
             })
             .collect();
         let mut dkey_iov = dkey.iov();
+        tx::th(self.tx, &obj.cont, true)?;
+        let write = (self.tx.is_some() || self.cond != Cond::NONE).then(|| {
+            let of = |it: &UpdateItem<'a>| match *it {
+                UpdateItem::Single(_, v) => (v.len(), None),
+                UpdateItem::Records(_, size, recxs, data) => (data.len(), Some((size, recxs))),
+            };
+            Write::update(obj.oid, self.items.iter().map(of))
+        });
+        if let Some(write) = &write {
+            // Before the look at the condition. Without a transaction too, because libdaos
+            // can make one of a request with a condition.
+            tx::counted(write)?;
+        }
         let mut store = |tx: Option<&Tx<'_>>, flags: u64| {
             let th = tx::th(tx, &obj.cont, true)?;
             let _pass = obj.enter()?;
@@ -373,7 +400,7 @@ impl<'a> Update<'a> {
             // recx lists, iovs and sgls all live in the calling frame (or are
             // the caller's borrowed slices) until the blocking call returns;
             // libdaos only reads them on update; ev NULL.
-            let rc = unsafe {
+            let rc = tx::call(tx, obj, write.clone(), || unsafe {
                 obj.cont.backend.daos_obj_update(
                     obj.oh,
                     th,
@@ -384,8 +411,7 @@ impl<'a> Update<'a> {
                     sgls.as_mut_ptr(),
                     std::ptr::null_mut(),
                 )
-            };
-            tx::note(tx, rc);
+            })?;
             update_result(&obj.cont.native, rc)
         };
         // libdaos refuses the conditions of a punch and of a fetch on an
@@ -657,7 +683,7 @@ impl<'a> Fetch<'a> {
                 )
             }
         };
-        tx::note(self.tx, rc);
+        tx::read(self.tx, &obj, rc);
         let sizes: Vec<u64> = iods.iter().map(|i| i.iod_size).collect();
         fetch_result(&obj.cont.native, rc, &sizes, &caps, probe)?;
         Ok(FetchOutput { sizes })

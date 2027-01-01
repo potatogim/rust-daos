@@ -86,6 +86,8 @@ pub(super) struct DaosInner {
     props: HashSet<usize>,
     next_epoch: u64,
     next_uuid: u64,
+    /// How often the pool map has changed.
+    pub(super) map_changes: u32,
     pub(super) objs: super::objects::Objects,
 }
 

@@ -129,6 +129,7 @@ use crate::cont::Container;
 use crate::error::{Error, Result};
 use crate::gate::Pass;
 use crate::handles::Kind;
+use crate::slots::Write;
 use crate::sys::api::Group;
 use crate::sys::{self, daos_handle_t, daos_key_t, daos_recx_t};
 use crate::tx::{self, Tx};
@@ -529,23 +530,12 @@ impl Object {
         Ok((th, pass))
     }
 
-    fn call(
-        &self,
-        tx: Option<&Tx<'_>>,
-        write: bool,
-        f: impl FnOnce(daos_handle_t) -> i32,
-    ) -> Result<i32> {
-        let (th, _pass) = self.begin(tx, write)?;
-        let rc = f(th);
-        tx::note(tx, rc);
-        Ok(rc)
-    }
-
     /// Punch the whole object (`daos_obj_punch`).
     pub fn punch(&self, tx: Option<&Tx<'_>>) -> Result<()> {
+        let (th, _pass) = self.begin(tx, true)?;
         let inner = &self.inner;
-        // SAFETY: live handle (gate held in `call`); ev NULL.
-        let rc = self.call(tx, true, |th| unsafe {
+        // SAFETY: live handle (gate held by `_pass`); ev NULL.
+        let rc = tx::call(tx, inner, Some(Write::punch()), || unsafe {
             inner
                 .cont
                 .backend
@@ -563,8 +553,9 @@ impl Object {
     /// punched). The first call that fails ends the loop and its error is
     /// returned. Without a transaction the keys before it are punched and
     /// stay punched. Inside a transaction the punches before it are part
-    /// of the transaction and a commit would apply them: a caller that
-    /// wants all or nothing drops or aborts the transaction on that error.
+    /// of the transaction, and where the error does not end it ([`Tx`] tells when one
+    /// does), a commit would apply them: a caller that wants all or nothing drops or
+    /// aborts the transaction on that error.
     pub fn punch_dkeys(&self, tx: Option<&Tx<'_>>, dkeys: &[&[u8]]) -> Result<()> {
         let (th, _pass) = self.begin(tx, true)?;
         if dkeys.is_empty() {
@@ -619,7 +610,7 @@ impl Object {
         // SAFETY: live handle (the caller holds the gate); `iov` points
         // into `key` (an aligned integer or the caller's bytes), alive for
         // the call; ev NULL.
-        let rc = unsafe {
+        let rc = tx::call(tx, inner, Some(Write::punch()), || unsafe {
             inner.cont.backend.daos_obj_punch_dkeys(
                 inner.oh,
                 th,
@@ -628,8 +619,7 @@ impl Object {
                 &mut iov,
                 std::ptr::null_mut(),
             )
-        };
-        tx::note(tx, rc);
+        })?;
         ok(&inner.cont, "daos_obj_punch_dkeys", rc)
     }
 
@@ -663,6 +653,7 @@ impl Object {
         if akeys.is_empty() {
             return Ok(());
         }
+        io::check_count(akeys.len())?;
         let (dint, aint) = self.key_types();
         let d = Key::new(dkey, dint)?;
         let keys: Vec<Key<'_>> = akeys
@@ -698,7 +689,7 @@ impl Object {
         // SAFETY: live handle (the caller holds the gate); `div` and `iovs`
         // point into `dkey` and `akeys` (aligned integers or the caller's
         // bytes), alive for the call; ev NULL.
-        let rc = unsafe {
+        let rc = tx::call(tx, inner, Some(Write::punch_akeys()), || unsafe {
             inner.cont.backend.daos_obj_punch_akeys(
                 inner.oh,
                 th,
@@ -708,8 +699,7 @@ impl Object {
                 iovs.as_mut_ptr(),
                 std::ptr::null_mut(),
             )
-        };
-        tx::note(tx, rc);
+        })?;
         ok(&inner.cont, "daos_obj_punch_akeys", rc)
     }
 
@@ -955,7 +945,7 @@ impl Object {
                 std::ptr::null_mut(),
             )
         };
-        tx::note(tx, rc);
+        tx::read(tx, inner, rc);
         // Not a result libdaos is seen to return for this call; kept so
         // that a library that does is not reported as an error.
         if rc == DER_NONEXIST {

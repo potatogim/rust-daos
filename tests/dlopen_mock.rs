@@ -1926,6 +1926,92 @@ fn new_oid(c: &Container, t: ObjectType) -> daos::ObjectId {
         .unwrap()
 }
 
+/// A key with a value of the other kind, as the servers treat it.
+fn the_other_kind_of_value_through_the_library() {
+    init_mock(MockVariant::Full);
+    let c = Container::open("pool", "objs").unwrap();
+    for ty in [
+        ObjectType::MultiHashed,
+        ObjectType::KvHashed,
+        ObjectType::ArrayByte,
+    ] {
+        check_other_kind(&c, ty, new_oid(&c, ty));
+        check_reads_of_the_other_kind(&c, ty, new_oid(&c, ty));
+        let o = c.object(new_oid(&c, ty), OpenMode::ReadWrite).unwrap();
+        check_akey_listing_in_a_transaction(&c, &o, ty != ObjectType::MultiHashed);
+    }
+    let id = new_oid(&c, ObjectType::MultiHashed);
+    let o = c.object(id, OpenMode::ReadWrite).unwrap();
+    check_an_akey_twice(&c, &o);
+    // A transaction that writes the same keys very often.
+    let names: Vec<[u8; 1]> = (0..64).map(|a| [a]).collect();
+    c.transaction(TxMode::ReadWrite, |tx| {
+        for n in 0..300u32 {
+            let v = n.to_le_bytes();
+            let u = names.iter().fold(o.update(b"d"), |u, a| u.single(a, &v));
+            u.tx(tx).execute()?;
+        }
+        o.put_single(Some(tx), b"d", b"one more", b"v")
+    })
+    .unwrap();
+    let v = o.get_single_vec(None, b"d", &names[63]).unwrap().unwrap();
+    assert_eq!(v, 299u32.to_le_bytes());
+    let v = o.get_single_vec(None, b"d", b"one more").unwrap().unwrap();
+    assert_eq!(v, b"v");
+    let e = o.write_records(None, b"d", b"one more", 1, 0, b"r");
+    assert_eq!(e.unwrap_err().der(), Some(daos::DerCode::NO_PERM));
+}
+
+/// A new container has nothing of one that was destroyed, under the same object id.
+fn a_new_container_has_no_old_keys() {
+    init_mock(MockVariant::Full);
+    let pool = Pool::connect("pool").unwrap();
+    let mut id = None;
+    for label in ["old", "new"] {
+        pool.create_container(&ContainerCreate::new().label(label))
+            .unwrap();
+        let c = pool.open_container(label).unwrap();
+        let id = *id.get_or_insert_with(|| new_oid(&c, ObjectType::MultiHashed));
+        let o = c.object(id, OpenMode::ReadWrite).unwrap();
+        assert_eq!(o.dkeys().unwrap().count(), 0, "{label}");
+        if label == "old" {
+            o.put_single(None, b"d", b"a", b"v").unwrap();
+            o.put_single(None, b"e", b"a", b"v").unwrap();
+            o.punch_dkeys(None, &[b"d"]).unwrap();
+        } else {
+            // The kind of the old value does not count.
+            o.write_records(None, b"d", b"a", 1, 0, b"new").unwrap();
+        }
+        c.close(T).unwrap();
+        pool.destroy_container(label, false).unwrap();
+    }
+
+    // Nor does it get anything through the handles of one that was destroyed with force.
+    let id = id.unwrap();
+    let open = |label| {
+        pool.create_container(&ContainerCreate::new().label(label))
+            .unwrap();
+        pool.open_container(label).unwrap()
+    };
+    let old = open("forced");
+    let o = old.object(id, OpenMode::ReadWrite).unwrap();
+    let mut tx = old.tx(TxMode::ReadWrite).unwrap();
+    o.put_single(Some(&tx), b"d", b"a", b"v").unwrap();
+    pool.destroy_container(&old.uuid().to_string(), true)
+        .unwrap();
+    let new = open("next");
+    let e = o.put_single(None, b"d", b"a", b"v").unwrap_err();
+    assert_eq!(e.der(), Some(daos::DerCode::NO_HDL));
+    assert_eq!(tx.commit().unwrap_err().der(), Some(daos::DerCode::NO_HDL));
+    tx.close().unwrap();
+    let n = new.object(id, OpenMode::ReadWrite).unwrap();
+    assert_eq!(n.dkeys().unwrap().count(), 0);
+    drop((o, n));
+    old.close(T).unwrap();
+    new.close(T).unwrap();
+    pool.destroy_container("next", false).unwrap();
+}
+
 /// A full walk: pool, the four creation routes, object, KV, array and a
 /// transaction; then close. Checks the order of the close calls, that every
 /// handle and property list was released, and that no commit came from a
@@ -2373,6 +2459,7 @@ fn committed_reads_through_the_library() {
     an_array_created_by_two_threads(&c);
     an_array_in_a_container_open_for_reading(&c);
     records_under_a_key(&c);
+    the_conditions_of_an_insert(&c);
     drop((o, kv, a));
     c.close(T).unwrap();
 }
@@ -2402,6 +2489,112 @@ fn records_under_a_key(c: &Container) {
     assert!(kv.put_if_absent(None, "free", b"first").unwrap());
     assert!(!kv.put_if_absent(None, "free", b"again").unwrap());
     assert_eq!(kv.get(None, "free").unwrap().unwrap(), b"first");
+
+    // The servers take the changes of a transaction in their order, and a key that was
+    // removed still takes the kind it had, until they clean up some time later.
+    type Steps<'a> = &'a dyn Fn(&daos::Tx<'_>) -> daos::Result<()>;
+    let records = |tx: Option<&daos::Tx<'_>>, key: &str| {
+        o.write_records(tx, key.as_bytes(), b"other", 1, 0, b"new")
+    };
+    let refused: [(&str, Steps<'_>); 3] = [
+        ("free-2", &|tx| {
+            records(Some(tx), "free-2")?;
+            assert!(kv.put_if_absent(Some(tx), "free-2", b"new")?);
+            Ok(())
+        }),
+        ("k", &|tx| {
+            kv.put(Some(tx), "k", b"new")?;
+            kv.remove(Some(tx), "k")
+        }),
+        ("k", &|tx| {
+            kv.remove(Some(tx), "k")?;
+            kv.put(Some(tx), "k", b"new")
+        }),
+    ];
+    for (key, steps) in refused {
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        kv.put(Some(&tx), "also", b"new").unwrap();
+        steps(&tx).unwrap();
+        let e = tx.commit().unwrap_err();
+        assert_eq!(e.der().unwrap().name(), "DER_NO_PERM", "{key}");
+        tx.close().unwrap();
+        assert_eq!(kv.size(None, "also").unwrap(), None, "{key}");
+    }
+    let mut b = *b"---";
+    o.read_records(None, b"k", b"other", 1, 0, &mut b).unwrap();
+    assert_eq!(&b, b"old");
+
+    // There is no akey to punch, and no other value under another name.
+    let e = o.punch_akeys(None, b"k", &[b"other"]).unwrap_err();
+    assert_eq!(e.der().unwrap().name(), "DER_INVAL");
+    let mut b = *b"---";
+    o.read_records(None, b"k", b"any", 1, 0, &mut b).unwrap();
+    assert_eq!(&b, b"old");
+    o.put_single(None, b"free", b"any", b"second").unwrap();
+    assert_eq!(kv.get(None, "free").unwrap().unwrap(), b"second");
+
+    // A removal takes records that came later too. Only records come back.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    kv.remove(Some(&tx), "k").unwrap();
+    // The stand-in has room for keys of 256 bytes.
+    for len in [256, 257] {
+        let r = kv.remove(Some(&tx), &"k".repeat(len));
+        assert_eq!(r.is_ok(), len == 256, "{r:?}");
+    }
+    o.write_records(None, b"k", b"other", 1, 5, b"later")
+        .unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    let mut b = [b'-'; 10];
+    o.read_records(None, b"k", b"other", 1, 0, &mut b).unwrap();
+    assert_eq!(b, [b'-'; 10]);
+    let e = kv.put(None, "k", b"new").unwrap_err();
+    assert_eq!(e.der().unwrap().name(), "DER_NO_PERM");
+    records(None, "k").unwrap();
+
+    // An object of the last type of DAOS, where each akey has a value of its own.
+    let id = new_oid(c, ObjectType::MultiHashed);
+    let id = daos::ObjectId::new(id.lo, (id.hi & (u64::MAX >> 8)) | (14 << 56));
+    assert_eq!(id.object_type(), None);
+    let o = c.object(id, OpenMode::ReadWrite).unwrap();
+    o.put_single(None, b"d", b"a", b"v").unwrap();
+    for (akey, stored) in [(b"b", true), (b"a", false)] {
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        o.write_records(Some(&tx), b"d", akey, 1, 0, b"new")
+            .unwrap();
+        let r = tx.commit();
+        assert_eq!(r.is_ok(), stored, "{r:?}");
+        tx.close().unwrap();
+    }
+    assert_eq!(o.single_size(None, b"d", b"a").unwrap(), Some(1));
+}
+
+/// Without a transaction libdaos gets both conditions, for the dkey and for its
+/// value, and with one none.
+fn the_conditions_of_an_insert(c: &Container) {
+    use daos::obj::Cond;
+    let ctl = MockCtl::open(MockVariant::Full);
+    let kv = c
+        .kv(new_oid(c, ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let both = (Cond::DKEY_INSERT | Cond::AKEY_INSERT).bits();
+    assert!(kv.put_if_absent(None, "k", b"v").unwrap());
+    assert_eq!(ctl.last_put_flags(), both);
+    kv.put(None, "k", b"v").unwrap();
+    assert_eq!(ctl.last_put_flags(), 0);
+    assert!(kv.put_if_absent(None, "k2", b"v").unwrap());
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    assert!(kv.put_if_absent(Some(&tx), "k3", b"v").unwrap());
+    assert_eq!(ctl.last_put_flags(), 0);
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    let ids = c.oid_allocator();
+    let (ty, class) = (ObjectType::KvHashed, ObjectClass::EC_2P1G1);
+    let id = ids.next(ty, class, ClassHints::default()).unwrap();
+    let ec = c.kv(id, OpenMode::ReadWrite).unwrap();
+    assert!(kv.put_if_absent(None, "k4", b"v").unwrap());
+    assert!(ec.put_if_absent(None, "k", b"v").unwrap());
+    assert_eq!(ctl.last_put_flags(), 0);
 }
 
 /// Refused, and no array is there afterwards.
@@ -2590,9 +2783,10 @@ fn chunks_listed_by_set_size(c: &Container) {
         matches!(&r, Err(Error::Daos { code, .. }) if code.value() == 1009),
         "{r:?}"
     );
-    // Also in a transaction: the commit marks no change of the array.
+    // For a transaction the cell is too large, which has no effect on it.
     let mut tx = c.tx(TxMode::ReadWrite).unwrap();
-    assert!(huge.set_size(Some(&tx), 5).is_err());
+    let r = huge.set_size(Some(&tx), 5);
+    assert!(matches!(&r, Err(Error::InvalidArgument(_))), "{r:?}");
     tx.commit().unwrap();
     tx.close().unwrap();
     let st = huge.stat(None).unwrap();
@@ -3259,8 +3453,55 @@ fn libdaos_tx_restart_loop() {
     })
     .unwrap();
     assert_eq!(runs, 3);
-    assert_eq!(ctl.calls("daos_tx_restart"), 2);
+    let count = || ["daos_tx_open", "daos_tx_restart", "daos_tx_close"].map(|op| ctl.calls(op));
+    assert_eq!(count(), [1, 2, 1]);
+    // Before a commit the next run has a transaction of its own.
+    ctl.set_fail("daos_kv_put", -2025, 0, 2);
+    c.transaction(TxMode::ReadWrite, |tx| kv.put(Some(tx), "k", b"w"))
+        .unwrap();
+    assert_eq!(count(), [4, 2, 4]);
+    assert_eq!(kv.get(None, "k").unwrap().as_deref(), Some(&b"w"[..]));
     assert_eq!(ctl.live_txs(), 0);
+
+    // After one it is the same transaction, whichever call asks for the restart.
+    let mut runs = 0;
+    c.transaction(TxMode::ReadWrite, |tx| {
+        runs += 1;
+        match runs {
+            1 => ctl.set_fail("daos_tx_commit", -2025, 0, 1),
+            2 => ctl.set_fail("daos_kv_put", -2025, 0, 1),
+            3 => ctl.set_fail("daos_kv_get", -2025, 0, 1),
+            _ => {}
+        }
+        kv.get(Some(tx), "k")?;
+        kv.put(Some(tx), "k", b"x")
+    })
+    .unwrap();
+    assert_eq!(runs, 4);
+    assert_eq!(count(), [5, 5, 5]);
+    assert_eq!(kv.get(None, "k").unwrap().as_deref(), Some(&b"x"[..]));
+
+    // A large value again in each run: the transaction goes on as long as the pool map
+    // stays the same. Otherwise it is not closed.
+    let large = [7; 8192];
+    for changes in [false, true] {
+        let restarts = ctl.calls("daos_tx_restart");
+        ctl.set_fail("daos_tx_commit", -2025, 0, 3);
+        let mut runs = 0;
+        let r = c.transaction(TxMode::ReadWrite, |tx| {
+            runs += 1;
+            if changes && runs == 3 {
+                ctl.change_pool_map();
+            }
+            kv.put(Some(tx), "large", &large)
+        });
+        assert_eq!(r.is_ok(), !changes, "{r:?}");
+        assert_eq!(runs, if changes { 3 } else { 4 });
+        let restarts = ctl.calls("daos_tx_restart") - restarts;
+        assert_eq!(restarts, if changes { 2 } else { 3 });
+        assert_eq!(r.is_err_and(|e| e.is_unconfirmed()), changes);
+        assert_eq!(ctl.live_txs(), i64::from(changes));
+    }
 }
 
 /// The C mock enforces the libdaos state rules (abort only while open,
@@ -5077,6 +5318,14 @@ fn main() {
         case(
             "record_extent_of_a_byte_akey_through_the_library",
             record_extent_of_a_byte_akey_through_the_library,
+        ),
+        case(
+            "the_other_kind_of_value_through_the_library",
+            the_other_kind_of_value_through_the_library,
+        ),
+        case(
+            "a_new_container_has_no_old_keys",
+            a_new_container_has_no_old_keys,
         ),
         case(
             "conditional_punch_through_the_library",

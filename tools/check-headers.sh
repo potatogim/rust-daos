@@ -40,6 +40,7 @@ daos_fs.h:dfs_readdirplus daos_fs.h:dfs_obj_get_info daos_fs.h:dfs_obj_set_oclas
 daos_fs.h:dfs_obj_set_chunk_size daos_fs.h:dfs_punch daos_fs.h:dfs_osetattr
 daos_pool.h:daos_pool_connect daos_pool.h:daos_pool_disconnect daos_pool.h:daos_pool_query
 daos_pool.h:daos_pool_query_target daos_pool.h:daos_pool_list_cont
+daos_pool.h:daos_pool_local2global
 daos_cont.h:daos_cont_open daos_cont.h:daos_cont_close daos_cont.h:daos_cont_create
 daos_cont.h:daos_cont_create_with_label daos_cont.h:daos_cont_destroy daos_cont.h:daos_cont_query
 daos_cont.h:daos_cont_alloc_oids daos_cont.h:daos_cont_create_snap

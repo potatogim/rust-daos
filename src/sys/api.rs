@@ -37,11 +37,12 @@
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
 use super::{
-    d_rank_t, d_sg_list_t, daos_anchor_t, daos_array_iod_t, daos_array_stbuf_t, daos_cont_info_t,
-    daos_epoch_range_t, daos_epoch_t, daos_eq_query_t, daos_event_t, daos_handle_t, daos_iod_t,
-    daos_key_desc_t, daos_key_t, daos_obj_id_t, daos_oclass_hints_t, daos_otype_t,
-    daos_pool_cont_info, daos_pool_info_t, daos_prop_t, daos_recx_t, daos_target_info_t,
-    dfs_attr_t, dfs_filler_cb_t, dfs_obj_info_t, dfs_obj_t, dfs_t, dirent, mode_t, stat_t, uuid_t,
+    d_iov_t, d_rank_t, d_sg_list_t, daos_anchor_t, daos_array_iod_t, daos_array_stbuf_t,
+    daos_cont_info_t, daos_epoch_range_t, daos_epoch_t, daos_eq_query_t, daos_event_t,
+    daos_handle_t, daos_iod_t, daos_key_desc_t, daos_key_t, daos_obj_id_t, daos_oclass_hints_t,
+    daos_otype_t, daos_pool_cont_info, daos_pool_info_t, daos_prop_t, daos_recx_t,
+    daos_target_info_t, dfs_attr_t, dfs_filler_cb_t, dfs_obj_info_t, dfs_obj_t, dfs_t, dirent,
+    mode_t, stat_t, uuid_t,
 };
 
 /// Symbol groups of the dlopen backend.
@@ -59,7 +60,7 @@ pub(crate) enum Group {
     Kv = 4,
     /// Arrays (`daos_array_*`).
     Array = 5,
-    /// Transactions (`daos_tx_*`).
+    /// Transactions (`daos_tx_*`), and the pool map of the client for them.
     Tx = 6,
     /// Event queues and events (`daos_eq_*`, `daos_event_*`).
     Eq = 7,
@@ -715,6 +716,7 @@ raw_api! {
         daos_tx_close(th: daos_handle_t, ev: *mut c_void) -> c_int;
         daos_tx_restart(th: daos_handle_t, ev: *mut c_void) -> c_int;
         daos_tx_hdl2epoch(th: daos_handle_t, epoch: *mut daos_epoch_t) -> c_int;
+        daos_pool_local2global(poh: daos_handle_t, glob: *mut d_iov_t) -> c_int;
     }
     Eq {
         daos_eq_create(eqh: *mut daos_handle_t) -> c_int;

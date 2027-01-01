@@ -54,6 +54,7 @@ use crate::handles::Kind;
 use crate::obj::{
     insert_flags, Cursor, KeyBatch, ListKind, ObjInner, ObjectId, ObjectType, OpenMode,
 };
+use crate::slots::Write;
 use crate::sys::api::Group;
 use crate::sys::{self, daos_handle_t};
 use crate::tx::{self, Tx};
@@ -160,7 +161,7 @@ impl Kv {
     }
 
     /// The shared handle.
-    #[cfg(feature = "eq")]
+    #[cfg(any(feature = "eq", all(test, feature = "mock")))]
     pub(crate) fn obj(&self) -> &Arc<ObjInner> {
         &self.inner
     }
@@ -168,15 +169,13 @@ impl Kv {
     fn call(
         &self,
         tx: Option<&Tx<'_>>,
-        write: bool,
+        write: Option<Write>,
         f: impl FnOnce(daos_handle_t) -> i32,
     ) -> Result<i32> {
         self.inner.cont.stamp.check()?;
-        let th = tx::th(tx, &self.inner.cont, write)?;
+        let th = tx::th(tx, &self.inner.cont, write.is_some())?;
         let _pass = self.inner.enter()?;
-        let rc = f(th);
-        tx::note(tx, rc);
-        Ok(rc)
+        tx::call(tx, &self.inner, write, || f(th))
     }
 
     /// Store `value` under `key` (`daos_kv_put`).
@@ -189,10 +188,11 @@ impl Kv {
         let k = ckey(key)?;
         check_value(value.len())?;
         let inner = &self.inner;
+        let write = Write::update(inner.oid, std::iter::once((value.len(), None)));
         // SAFETY: live handle (gate held in `call`); NUL-terminated key and
         // the caller's value, alive for the blocking call; libdaos only reads
         // them; ev NULL.
-        let rc = self.call(tx, true, |th| unsafe {
+        let rc = self.call(tx, Some(write), |th| unsafe {
             inner.cont.backend.daos_kv_put(
                 inner.oh,
                 th,
@@ -223,6 +223,9 @@ impl Kv {
     /// key was first made before the pool had this format, the call returns `false`, also
     /// for newer records.
     ///
+    /// A value that is too large for a transaction ([`Tx`]) is refused, also
+    /// without `tx`, and also when the key exists.
+    ///
     /// # When `false` is wrong
     ///
     /// In rare cases, when the answer of the servers was lost, the call finds the value
@@ -230,7 +233,8 @@ impl Kv {
     ///
     /// - in a transaction that runs again after its commit, your own or the one that the
     ///   call makes for an object of an erasure-code class
-    ///   ([`Container::transaction`](crate::Container::transaction));
+    ///   ([`Container::transaction`](crate::Container::transaction), "When the result is
+    ///   not known");
     /// - without a transaction, with a value of 19,432 bytes or more. libdaos sends
     ///   it again as another request, which the servers do not know as the same one. While
     ///   the servers move shards of the object, this can happen with any value.
@@ -241,6 +245,10 @@ impl Kv {
     pub fn put_if_absent(&self, tx: Option<&Tx<'_>>, key: &str, value: &[u8]) -> Result<bool> {
         ckey(key)?;
         check_value(value.len())?;
+        // Also without a transaction, because libdaos can make one of a request with a
+        // condition.
+        let put = Write::update(self.inner.oid, std::iter::once((value.len(), None)));
+        tx::counted(&put)?;
         let store = |tx: Option<&Tx<'_>>, flags: u64| {
             // `DAOS_COND_KEY_GET`: also an empty value counts.
             match self.raw_get(tx, key, None, sys::DAOS_COND_DKEY_FETCH)?.0 {
@@ -256,7 +264,13 @@ impl Kv {
         };
         match insert_flags(self.inner.oid) {
             Some(flags) if tx.is_none() => store(None, flags),
-            _ => tx::within(tx, &self.inner.cont, |tx| store(Some(tx), 0)),
+            _ => {
+                if let Some(tx) = tx {
+                    // Before the look, which counts as a read of the transaction.
+                    tx.handle_for(&self.inner.cont, true)?;
+                }
+                tx::within(tx, &self.inner.cont, |tx| store(Some(tx), 0))
+            }
         }
     }
 
@@ -277,7 +291,7 @@ impl Kv {
         // SAFETY: live handle; NUL-terminated key; `size` in/out; `ptr` is
         // NULL (probe) or the caller's buffer of `size` bytes, mutably
         // borrowed for the blocking call; ev NULL.
-        let rc = self.call(tx, false, |th| unsafe {
+        let rc = self.call(tx, None, |th| unsafe {
             inner.cont.backend.daos_kv_get(
                 inner.oh,
                 th,
@@ -355,7 +369,7 @@ impl Kv {
         let k = ckey(key)?;
         let inner = &self.inner;
         // SAFETY: live handle; NUL-terminated key; ev NULL.
-        let rc = self.call(tx, true, |th| unsafe {
+        let rc = self.call(tx, Some(Write::punch()), |th| unsafe {
             inner
                 .cont
                 .backend
@@ -393,7 +407,7 @@ impl Kv {
     pub fn destroy(self, tx: Option<&Tx<'_>>) -> Result<()> {
         let inner = &self.inner;
         // SAFETY: live handle; ev NULL.
-        let rc = self.call(tx, true, |th| unsafe {
+        let rc = self.call(tx, Some(Write::punch()), |th| unsafe {
             inner
                 .cont
                 .backend

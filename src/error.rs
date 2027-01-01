@@ -331,6 +331,21 @@ pub enum Error {
         /// The native call that had not returned.
         op: &'static str,
     },
+    /// It is not known whether a transaction was committed. DAOS answered a commit
+    /// with `DER_TX_RESTART`. It does so after a conflict, when nothing was stored,
+    /// and in rare cases when the answer of the servers was lost, when everything
+    /// was stored. A restart of the same transaction is right in both cases, but
+    /// this one cannot go on after it ([`Tx::restart`](crate::Tx::restart) tells
+    /// when). Close or drop the [`Tx`](crate::Tx); `Container::transaction` has done so.
+    ///
+    /// Before you do the same again, find out whether it was stored: a transaction that
+    /// reads a value and writes a new one could be applied twice.
+    /// [`Tx::commit`](crate::Tx::commit) tells how.
+    #[non_exhaustive]
+    Unconfirmed {
+        /// The native call whose result is not known: `"daos_tx_commit"`.
+        op: &'static str,
+    },
     /// An event queue (feature `eq`) holds `max_in_flight` operations already,
     /// from their submit until they are reaped; nothing was submitted.
     /// Transient: it ends when operations complete and are reaped, except for
@@ -432,7 +447,8 @@ impl Error {
             | Error::Busy { .. }
             | Error::NotInitialized
             | Error::AlreadyInitialized
-            | Error::Conflict { .. } => io::ErrorKind::Other,
+            | Error::Conflict { .. }
+            | Error::Unconfirmed { .. } => io::ErrorKind::Other,
             Error::TimedOut { .. } => io::ErrorKind::TimedOut,
             Error::QueueFull { .. } => io::ErrorKind::WouldBlock,
         }
@@ -453,10 +469,17 @@ impl Error {
         matches!(self.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM))
     }
 
-    /// The error is `DER_TX_RESTART`: the transaction conflicted and must be
-    /// restarted.
+    /// The error is `DER_TX_RESTART`: the transaction has to be restarted. Mostly it met
+    /// a conflict. After a commit it can also be that the answer was lost, and the
+    /// transaction applied: see [`Tx::commit`](crate::Tx::commit).
     pub fn is_tx_restart(&self) -> bool {
         self.der() == Some(DerCode::TX_RESTART)
+    }
+
+    /// The error is [`Error::Unconfirmed`]: it is not known whether a transaction
+    /// was committed.
+    pub fn is_unconfirmed(&self) -> bool {
+        matches!(self, Error::Unconfirmed { .. })
     }
 
     /// The error is [`Error::Busy`] or a DAOS or DFS "busy" code
@@ -685,6 +708,11 @@ impl fmt::Display for Error {
                 f,
                 "{op} had not returned at the deadline; it goes on and a later call returns its \
                  outcome"
+            ),
+            Error::Unconfirmed { op } => write!(
+                f,
+                "{op}: it is not known whether the transaction was committed; it was asked to \
+                 restart, and could not go on after that"
             ),
             Error::QueueFull { max_in_flight } => write!(
                 f,
@@ -950,6 +978,7 @@ pub(crate) mod tests {
     const VARIANTS_ADDED_AFTER_0_1: &[(&str, &str)] = &[
         ("ShuttingDown", "000000"),
         ("TimedOut", "000000"),
+        ("Unconfirmed", "000000"),
         ("QueueFull", "000000"),
     ];
 
@@ -1043,6 +1072,9 @@ pub(crate) mod tests {
         };
         TimedOut: Error::TimedOut { .. } => Error::TimedOut {
             op: "daos_eq_destroy",
+        };
+        Unconfirmed: Error::Unconfirmed { .. } => Error::Unconfirmed {
+            op: "daos_tx_commit",
         };
         QueueFull: Error::QueueFull { .. } => Error::QueueFull { max_in_flight: 1 };
     }

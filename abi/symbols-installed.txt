@@ -75,6 +75,7 @@ daos_tx_abort found
 daos_tx_close found
 daos_tx_restart found
 daos_tx_hdl2epoch found
+daos_pool_local2global found
 daos_eq_create found
 daos_eq_destroy found
 daos_eq_poll found

@@ -200,6 +200,7 @@ impl Error {
             Error::Busy { .. } => ErrorClass::Busy,
             Error::NotInitialized => ErrorClass::NotInitialized,
             Error::TimedOut { .. } => ErrorClass::TimedOut,
+            Error::Unconfirmed { .. } => ErrorClass::Other,
             Error::QueueFull { .. } => ErrorClass::TryAgain,
         }
     }
@@ -264,7 +265,8 @@ impl Error {
             Error::Daos { op, .. }
             | Error::Dfs { op, .. }
             | Error::BufferTooSmall { op, .. }
-            | Error::TimedOut { op } => op_scope(op),
+            | Error::TimedOut { op }
+            | Error::Unconfirmed { op } => op_scope(op),
             Error::ShortRead { .. } => ErrorScope::Entry,
             Error::LibraryNotFound { .. }
             | Error::MissingSymbol { .. }
@@ -927,6 +929,7 @@ mod tests {
     const NOT_OPS: &[&str] = &[
         "daos_cont_destroy2",
         "daos_cont_open2",
+        "daos_pool_local2global",
         "daos_pool_connect2",
         "daos_server",
     ];

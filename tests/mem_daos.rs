@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     check_akey_listing_in_a_transaction, check_conditional_punches, check_conditions,
-    check_one_value, check_other_kind, check_refused_updates,
+    check_one_value, check_other_kind, check_reads_of_the_other_kind, check_refused_updates,
 };
 use daos::array::ArrayRange;
 use daos::cont::{ContainerCreate, ContainerOptions, Layout, RedundancyLevel};
@@ -1368,7 +1368,80 @@ fn a_key_with_the_other_kind_of_value_exists() {
         ObjectType::ArrayByte,
     ] {
         check_other_kind(&c, ty, oid(&c, ty));
+        check_reads_of_the_other_kind(&c, ty, oid(&c, ty));
     }
+    // With erasure code a shard that knows every akey is asked after the one for the
+    // records. It does not look at the kind, and nothing is read.
+    let id = oid_of(&c, ObjectType::MultiHashed, ObjectClass::EC_2P1G1);
+    let o = c.object(id, OpenMode::ReadWrite).unwrap();
+    o.put_single(None, b"d", b"a", b"old").unwrap();
+    for cond in [Cond::DKEY_FETCH, Cond::AKEY_FETCH] {
+        for (akey, there) in [(b"a", true), (b"b", false)] {
+            let mut b = *b"---";
+            let all = [Recx::new(0, 3)];
+            let f = o.fetch(b"d").cond(cond).records(akey, 1, &all, &mut b);
+            let r = f.execute().map(drop);
+            match there {
+                true => r.unwrap(),
+                false => assert!(r.unwrap_err().is_not_found(), "{cond:?}"),
+            }
+            assert_eq!(&b, b"---", "{cond:?}");
+        }
+    }
+}
+
+/// libdaos can make a transaction of an update with a condition, and cannot count
+/// this one there.
+#[test]
+fn an_insert_of_about_2_gib_is_refused() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    let big = vec![0; (1 << 31) - 24];
+    let refused = |r: Result<(), Error>| assert!(matches!(r, Err(Error::InvalidArgument(_))));
+    let kv = c
+        .kv(oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    // This comes before the look, with a transaction and without one.
+    let reads = || ["daos_kv_get", "daos_obj_fetch"].map(|op| mem.calls(op));
+    let before = reads();
+    refused(kv.put_if_absent(None, "k", &big).map(drop));
+    assert_eq!(mem.calls("daos_kv_put"), 0);
+    let o = c
+        .object(oid(&c, ObjectType::MultiHashed), OpenMode::ReadWrite)
+        .unwrap();
+    for cond in [Cond::DKEY_INSERT, Cond::AKEY_INSERT] {
+        refused(o.update(b"d").cond(cond).single(b"a", &big).execute());
+    }
+    let all = [Recx::new(0, big.len() as u64)];
+    let u = o.update(b"d").cond(Cond::DKEY_INSERT);
+    refused(u.records(b"a", 1, &all, &big).execute());
+    assert_eq!(mem.calls("daos_obj_update"), 0);
+    assert_eq!(mem.calls("daos_tx_open"), 0);
+    // Also when the key is there.
+    kv.put(None, "k", b"v").unwrap();
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    for (tx, key) in [
+        (None, "k"),
+        (None, "other"),
+        (Some(&tx), "k"),
+        (Some(&tx), "other"),
+    ] {
+        refused(kv.put_if_absent(tx, key, &big).map(drop));
+    }
+    for cond in [Cond::DKEY_UPDATE, Cond::AKEY_INSERT, Cond::NONE] {
+        refused(
+            o.update(b"d")
+                .cond(cond)
+                .tx(&tx)
+                .single(b"a", &big)
+                .execute(),
+        );
+    }
+    assert_eq!(reads(), before);
+    kv.put(Some(&tx), "other", b"v").unwrap();
+    tx.commit().unwrap();
+    tx.close().unwrap();
+    assert!(!kv.put_if_absent(None, "other", b"w").unwrap());
 }
 
 /// A change is refused also when the value of the other kind comes from the
@@ -1761,8 +1834,15 @@ fn new_keys_are_inserted_without_a_transaction() {
         kv.put_if_absent(Some(tx), "new", b"v")
             .map(|new| assert!(new))
     };
+    let stored = || {
+        let single = o.single_size(None, b"new", b"a").unwrap();
+        (single, kv.size(None, "new").unwrap())
+    };
     type Call<'a> = &'a dyn Fn(&daos::Tx<'_>) -> Result<(), Error>;
-    for call in [&update as Call<'_>, &put] {
+    for (call, then) in [
+        (&update as Call<'_>, (Some(1), None)),
+        (&put, (Some(1), Some(1))),
+    ] {
         let tx = c.tx(TxMode::ReadOnly).unwrap();
         let before = looks();
         assert!(matches!(call(&tx), Err(Error::InvalidArgument(_))));
@@ -1770,13 +1850,15 @@ fn new_keys_are_inserted_without_a_transaction() {
         tx.close().unwrap();
         let mut tx = c.tx(TxMode::ReadWrite).unwrap();
         let opens = mem.calls("daos_tx_open");
+        let was = stored();
         call(&tx).unwrap();
         assert_eq!(mem.calls("daos_tx_open"), opens);
+        assert_eq!(stored(), was, "stored before the commit");
         tx.commit().unwrap();
         tx.close().unwrap();
+        assert_eq!(stored(), then);
+        assert_ne!(was, then);
     }
-    assert_eq!(o.single_size(None, b"new", b"a").unwrap(), Some(1));
-    assert_eq!(kv.size(None, "new").unwrap(), Some(1));
 }
 
 /// Not every shard of an erasure-code object knows every dkey, and an object of a
@@ -1896,6 +1978,23 @@ fn a_key_made_after_the_look_is_kept() {
         o.read_records(None, b"d", b"0", 1, 0, &mut b).unwrap();
         assert_eq!(&b, b"theirs", "{cond:?}");
     }
+    // The same kind: the value is there when the insert looks again.
+    let o = c
+        .object(oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite)
+        .unwrap();
+    let insert = || {
+        let u = o.update(b"d").single(b"0", b"mine");
+        u.cond(Cond::AKEY_INSERT).execute()
+    };
+    let count = || ["daos_tx_open", "daos_obj_update"].map(|op| mem.calls(op));
+    let before = count();
+    let r = meet(&mem, "daos_obj_update", insert, || {
+        o.put_single(None, b"d", b"0", b"theirs").unwrap();
+    });
+    assert!(matches!(&r, Err(e) if e.is_already_exists()), "{r:?}");
+    assert_eq!(count(), [before[0] + 1, before[1] + 2]);
+    let v = o.get_single_vec(None, b"d", b"0").unwrap();
+    assert_eq!(v.unwrap(), b"theirs");
     let insert = || kv.put_if_absent(None, "k", b"mine").unwrap();
     let new = meet(&mem, "daos_kv_put", insert, || {
         kv.put(None, "k", b"theirs").unwrap();
@@ -2718,6 +2817,8 @@ fn transactions_commit_abort_restart() {
     drop(tx);
     assert_eq!(kv.get(None, "k").unwrap().as_deref(), Some(&b"1"[..]));
     // Closure API with restarts.
+    let count = || ["daos_tx_open", "daos_tx_restart", "daos_tx_close"].map(|op| mem.calls(op));
+    let before = count();
     mem.fail_nth("daos_tx_commit", 0, -2025, 2);
     let mut runs = 0;
     c.transaction(TxMode::ReadWrite, |tx| {
@@ -2726,7 +2827,8 @@ fn transactions_commit_abort_restart() {
     })
     .unwrap();
     assert_eq!(runs, 3);
-    assert_eq!(mem.calls("daos_tx_restart"), 2);
+    // One native transaction: the servers know it again by its id.
+    assert_eq!(count(), [before[0] + 1, before[1] + 2, before[2] + 1]);
     assert_eq!(kv.get(None, "k").unwrap().as_deref(), Some(&b"9"[..]));
     // Bounded restarts return the restart error.
     mem.fail_nth("daos_tx_commit", 0, -2025, 5);
@@ -3360,10 +3462,11 @@ fn transaction_state_rules() {
     assert_eq!(mem.calls("daos_tx_abort"), aborts);
     assert_eq!(kv.get(None, "b").unwrap(), None);
     // Restart of an open transaction is refused before any call.
-    let restarts = mem.calls("daos_tx_restart");
     let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    let count = || ["daos_tx_open", "daos_tx_restart", "daos_tx_close"].map(|op| mem.calls(op));
+    let calls = count();
     assert!(matches!(tx.restart(), Err(Error::InvalidArgument(_))));
-    assert_eq!(mem.calls("daos_tx_restart"), restarts);
+    assert_eq!(count(), calls);
     // Abort of an open transaction calls daos_tx_abort once.
     tx.abort().unwrap();
     tx.abort().unwrap();
@@ -3401,14 +3504,268 @@ fn transaction_with_edge_cases() {
     assert!(e.is_tx_restart(), "{e}");
     // A restart error that did not come from this transaction is returned
     // as it is, without a restart.
-    let restarts = mem.calls("daos_tx_restart");
+    let (opened, restarted) = (mem.calls("daos_tx_open"), mem.calls("daos_tx_restart"));
     mem.fail_next("daos_kv_put", -2025);
     let e = c
         .transaction(TxMode::ReadWrite, |_tx| kv.put(None, "z", b"1"))
         .unwrap_err();
     assert!(e.is_tx_restart(), "{e}");
-    assert_eq!(mem.calls("daos_tx_restart"), restarts);
+    assert_eq!(mem.calls("daos_tx_open"), opened + 1);
+    assert_eq!(mem.calls("daos_tx_restart"), restarted);
     assert_eq!(mem.open_transactions(), 0);
+}
+
+/// A write that libdaos would make wrongly at the place of an earlier one is not
+/// made once a commit may have been applied.
+#[test]
+fn other_writes_after_a_commit_are_refused() {
+    use daos::Tx;
+    type Op<'a> = (&'a str, &'a dyn Fn(&Tx<'_>) -> daos::Result<()>);
+    let mem = backend();
+    let c = cont(&mem, "restarts");
+    let id = |ty, class| oid_of(&c, ty, class);
+    let o = c
+        .object(
+            id(ObjectType::MultiHashed, ObjectClass::S1),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    let kv = c
+        .kv(
+            id(ObjectType::KvHashed, ObjectClass::S1),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    let a = c
+        .array_create(id(ObjectType::Array, ObjectClass::S1), 1, 64)
+        .unwrap();
+    let coded = c
+        .kv(
+            id(ObjectType::KvHashed, ObjectClass::EC_2P1G1),
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+    let coded_cells = c
+        .array_create(id(ObjectType::Array, ObjectClass::EC_2P1G1), 1, 64)
+        .unwrap();
+    let large = vec![7u8; 8192];
+    let cells = [ArrayRange::new(0, 16)];
+    let value: Op<'_> = ("daos_obj_update", &|tx| {
+        o.put_single(Some(tx), b"d", b"a", b"v")
+    });
+    let value_large: Op<'_> = ("daos_obj_update", &|tx| {
+        o.put_single(Some(tx), b"d", b"a", &large)
+    });
+    let records: Op<'_> = ("daos_obj_update", &|tx| {
+        o.write_records(Some(tx), b"d", b"r", 4, 0, &[1; 64])
+    });
+    let several: Op<'_> = ("daos_obj_update", &|tx| {
+        o.update(b"d")
+            .single(b"a", &large[..3000])
+            .records(b"r", 1, &[Recx::new(0, 3000)], &large[..3000])
+            .tx(tx)
+            .execute()
+    });
+    let akey: Op<'_> = ("daos_obj_punch_akeys", &|tx| {
+        o.punch_akeys(Some(tx), b"d", &[b"a"])
+    });
+    let dkey: Op<'_> = ("daos_obj_punch_dkeys", &|tx| {
+        o.punch_dkeys(Some(tx), &[b"d"])
+    });
+    let object: Op<'_> = ("daos_obj_punch", &|tx| o.punch(Some(tx)));
+    let put: Op<'_> = ("daos_kv_put", &|tx| kv.put(Some(tx), "k", b"v"));
+    let put_large: Op<'_> = ("daos_kv_put", &|tx| kv.put(Some(tx), "k", &large));
+    let remove: Op<'_> = ("daos_kv_remove", &|tx| kv.remove(Some(tx), "k"));
+    let kv_end: Op<'_> = ("daos_kv_destroy", &|tx| kv.clone().destroy(Some(tx)));
+    let write: Op<'_> = ("daos_array_write", &|tx| a.write_at(Some(tx), 0, &[1; 16]));
+    let write_across: Op<'_> = ("daos_array_write", &|tx| a.write_at(Some(tx), 56, &[1; 16]));
+    let punch: Op<'_> = ("daos_array_punch", &|tx| a.punch(Some(tx), &cells));
+    let size: Op<'_> = ("daos_array_set_size", &|tx| a.set_size(Some(tx), 10));
+    let array_end: Op<'_> = ("daos_array_destroy", &|tx| a.clone().destroy(Some(tx)));
+    // An object with erasure code.
+    let ec_put: Op<'_> = ("daos_kv_put", &|tx| coded.put(Some(tx), "k", b"v"));
+    let ec_punch: Op<'_> = ("daos_array_punch", &|tx| {
+        coded_cells.punch(Some(tx), &cells)
+    });
+
+    for (first, then, good) in [
+        (value, value, true),
+        (value, put, true),
+        (value, value_large, true),
+        (value, akey, true),
+        (value, punch, true),
+        (value, dkey, false),
+        (value, object, false),
+        (value, remove, false),
+        (value, kv_end, false),
+        (value, array_end, false),
+        (value, size, false),
+        (value, write_across, false),
+        (put, remove, false),
+        (remove, put, true),
+        (remove, size, false),
+        (remove, dkey, true),
+        (akey, dkey, false),
+        (akey, records, true),
+        (value_large, value, false),
+        (value_large, records, false),
+        (value_large, put_large, true),
+        (put_large, put, false),
+        (several, write, false),
+        (several, value_large, true),
+        (punch, punch, true),
+        (punch, write, false),
+        (punch, put, false),
+        (punch, records, false),
+        (punch, value_large, true),
+        (punch, akey, true),
+        (write, punch, true),
+        (write, write, true),
+        (write_across, write_across, true),
+        (write_across, write, false),
+        (size, size, false),
+        (size, write, false),
+        (size, akey, true),
+        (put, ec_put, true),
+        (ec_put, ec_put, true),
+        (ec_put, put, false),
+        (ec_put, value_large, false),
+        (ec_punch, ec_punch, true),
+        (ec_punch, ec_put, false),
+        (ec_punch, punch, false),
+        (punch, ec_punch, false),
+    ] {
+        let what = format!("{} then {}", first.0, then.0);
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        first.1(&tx).unwrap();
+        mem.fail_next("daos_tx_commit", -2025);
+        assert!(tx.commit().unwrap_err().is_tx_restart());
+        tx.restart().unwrap();
+        let made = mem.calls(then.0);
+        let r = then.1(&tx);
+        assert_eq!(mem.calls(then.0) - made, u64::from(good), "{what}");
+        if good {
+            r.unwrap();
+            tx.abort().unwrap();
+            // Whether it can be closed then is tested with the transaction.
+            drop(tx);
+            continue;
+        }
+        let e = r.unwrap_err();
+        assert!(
+            matches!(
+                e,
+                Error::Unconfirmed {
+                    op: "daos_tx_commit",
+                    ..
+                }
+            ),
+            "{what}: {e:?}"
+        );
+        // Nothing else goes either, also what would be good.
+        let calls = [
+            "daos_tx_restart",
+            "daos_tx_commit",
+            "daos_tx_abort",
+            "daos_tx_hdl2epoch",
+            "daos_kv_get",
+            first.0,
+        ];
+        let before = calls.map(|op| mem.calls(op));
+        assert!(!tx.needs_restart());
+        assert!(tx.commit().unwrap_err().is_unconfirmed());
+        assert!(tx.restart().unwrap_err().is_unconfirmed());
+        assert!(tx.abort().unwrap_err().is_unconfirmed());
+        assert!(tx.epoch().unwrap_err().is_unconfirmed());
+        assert!(kv.get(Some(&tx), "k").unwrap_err().is_unconfirmed());
+        assert!(first.1(&tx).unwrap_err().is_unconfirmed());
+        assert_eq!(calls.map(|op| mem.calls(op)), before, "{what}");
+        tx.close().unwrap();
+    }
+
+    // Before a commit a restart has nothing of the old writes: all go.
+    for (first, then) in [(punch, write), (value, dkey), (value_large, value)] {
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        first.1(&tx).unwrap();
+        mem.fail_next("daos_kv_get", -2025);
+        assert!(kv.get(Some(&tx), "k").unwrap_err().is_tx_restart());
+        tx.restart().unwrap();
+        then.1(&tx).unwrap();
+        tx.commit().unwrap();
+        tx.close().unwrap();
+    }
+
+    // After one it does, also when a read asks for the next one.
+    for (then, good) in [(value, true), (dkey, false)] {
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        value.1(&tx).unwrap();
+        mem.fail_next("daos_tx_commit", -2025);
+        assert!(tx.commit().unwrap_err().is_tx_restart());
+        tx.restart().unwrap();
+        mem.fail_next("daos_kv_get", -2025);
+        assert!(kv.get(Some(&tx), "k").unwrap_err().is_tx_restart());
+        tx.restart().unwrap();
+        let made = mem.calls(then.0);
+        assert_eq!(then.1(&tx).is_ok(), good, "{}", then.0);
+        assert_eq!(mem.calls(then.0) - made, u64::from(good), "{}", then.0);
+        tx.close().unwrap();
+    }
+
+    // The closure form returns the error, and stores nothing of that run.
+    o.punch(None).unwrap();
+    o.put_single(None, b"d", b"a", b"there").unwrap();
+    mem.fail_next("daos_tx_commit", -2025);
+    let mut runs = 0;
+    let e = c
+        .transaction(TxMode::ReadWrite, |tx| {
+            runs += 1;
+            kv.put(Some(tx), "other", b"v")?;
+            match runs {
+                1 => value.1(tx),
+                _ => dkey.1(tx),
+            }
+        })
+        .unwrap_err();
+    assert!(e.is_unconfirmed(), "{e}");
+    assert_eq!(runs, 2);
+    assert_eq!(kv.get(None, "other").unwrap(), None);
+    let mut b = [0u8; 5];
+    o.get_single(None, b"d", b"a", &mut b).unwrap();
+    assert_eq!(&b, b"there");
+}
+
+/// What one request of an array write carries decides whether the transaction can be
+/// closed after the same write in a second run. When this write fails, some of its
+/// requests can be there, but not when it is only one.
+#[test]
+fn a_write_over_small_chunks_leaves_nothing_behind() {
+    for (chunk, fails, busy) in [
+        (4096, false, false),
+        (4096, true, false),
+        (5000, false, true),
+        (5000, true, true),
+        (1 << 16, false, true),
+        (1 << 16, true, false),
+    ] {
+        let mem = backend();
+        let c = cont(&mem, "chunks");
+        let a = c
+            .array_create(oid(&c, ObjectType::Array), 1, chunk)
+            .unwrap();
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        let write = |tx: &daos::tx::Tx<'_>| a.write_at(Some(tx), 0, &[1; 8192]);
+        write(&tx).unwrap();
+        mem.fail_next("daos_tx_commit", -2025);
+        assert!(tx.commit().unwrap_err().is_tx_restart());
+        tx.restart().unwrap();
+        if fails {
+            mem.fail_next("daos_array_write", -1003);
+        }
+        assert_eq!(write(&tx).is_err(), fails);
+        let r = tx.close();
+        assert_eq!(r.is_err(), busy, "{chunk} {fails}: {r:?}");
+        assert_eq!(mem.calls("daos_tx_close"), u64::from(!busy));
+    }
 }
 
 /// Zero-cell array requests and empty punch lists go through the fork,

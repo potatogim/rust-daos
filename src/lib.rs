@@ -291,6 +291,7 @@ pub mod path;
 pub mod pool;
 mod runtime;
 mod shutdown;
+mod slots;
 mod stats;
 mod sys;
 pub mod tx;

@@ -50,6 +50,11 @@
 // overwriting, then reads CRT_MRC_ENABLE with the number rule of libdaos and,
 // for a zero request, sets FI_MR_CACHE_MAX_COUNT=0 and UCX_RCACHE_ENABLE=n.
 //
+// Objects: every class is treated like one without erasure code, except that the
+// listings take their anchors as for the class. Two transactions are never in
+// conflict. The cells of an array are kept under one dkey of its object, and the
+// sizes apart from it, so object calls do not find them where the servers have them.
+//
 // This mock checks calls and error paths only. Layouts are checked by the
 // ABI probe (tools/abi-probe) against the real headers.
 
@@ -506,6 +511,11 @@ typedef struct {
 	} pi_rebuild_st;
 } daos_pool_info_t;
 typedef struct {
+	void  *iov_buf;
+	size_t iov_buf_len;
+	size_t iov_len;
+} d_iov_t;
+typedef struct {
 	uint32_t          ta_reserved;
 	int32_t           ta_state;
 	int32_t           ta_perf;
@@ -648,11 +658,25 @@ c_find(const char *name)
 	return -1;
 }
 
+static int txs_in(int cont);
+
+/* Whether a handle is left that was opened in the container of this slot. After a
+ * destroy with force the slot is not used again as long as this is so: a call with the
+ * old handle would go to the new container. */
+static int
+c_held(int cont)
+{
+	for (int i = 0; i < MAX_HANDLES; i++)
+		if (handles[i].kind == H_CONT && handles[i].cont == cont)
+			return 1;
+	return txs_in(cont);
+}
+
 static int
 c_new(const char *label, int posix)
 {
 	for (int i = 0; i < MAX_CONTS; i++)
-		if (!conts[i].used) {
+		if (!conts[i].used && !c_held(i)) {
 			memset(&conts[i], 0, sizeof(conts[i]));
 			conts[i].used = 1;
 			snprintf(conts[i].label, sizeof(conts[i].label), "%s", label ? label : "");
@@ -972,6 +996,8 @@ daos_cont_close(daos_handle_t coh, void *ev)
 	return rc;
 }
 
+static uint32_t pool_map_version = 1; /* under the lock */
+
 int
 daos_pool_query(daos_handle_t poh, void *ranks, daos_pool_info_t *info, void *pool_prop, void *ev)
 {
@@ -990,10 +1016,48 @@ daos_pool_query(daos_handle_t poh, void *ranks, daos_pool_info_t *info, void *po
 		memcpy(info->pi_uuid, "mock-pool-uuid\0\1", 16);
 		info->pi_ntargets                     = 4;
 		info->pi_nnodes                       = 1;
+		info->pi_map_ver                      = pool_map_version;
 		info->pi_space.ps_ntargets            = 4;
 		info->pi_space.ps_space.s_total[1]    = 1ull << 34;
 		info->pi_space.ps_space.s_free[1]     = 1ull << 33;
 		info->pi_rebuild_st.rs_state          = 2;
+	}
+	pthread_mutex_unlock(&lock);
+	return rc;
+}
+
+/* The client gets a newer pool map, as after the loss of a target. */
+void
+mock_change_pool_map(void)
+{
+	pthread_mutex_lock(&lock);
+	pool_map_version++;
+	pthread_mutex_unlock(&lock);
+}
+
+/* A local call: nothing is asked of the servers. */
+int
+daos_pool_local2global(daos_handle_t poh, d_iov_t *glob)
+{
+	uint64_t bytes[2] = {poh.cookie};
+	int      rc;
+
+	if (mock_enter("daos_pool_local2global", &rc))
+		return rc;
+	if (!glob || (glob->iov_buf && (!glob->iov_buf_len || glob->iov_buf_len < glob->iov_len)))
+		return -DER_INVAL;
+	pthread_mutex_lock(&lock);
+	bytes[1] = pool_map_version;
+	if (!h_find(poh.cookie, H_POOL)) {
+		rc = -DER_NO_HDL;
+	} else if (!glob->iov_buf) {
+		glob->iov_buf_len = sizeof(bytes);
+	} else if (glob->iov_buf_len < sizeof(bytes)) {
+		glob->iov_buf_len = sizeof(bytes);
+		rc                = -DER_TRUNC;
+	} else {
+		glob->iov_len = sizeof(bytes);
+		memcpy(glob->iov_buf, bytes, sizeof(bytes));
 	}
 	pthread_mutex_unlock(&lock);
 	return rc;
@@ -1076,6 +1140,8 @@ daos_cont_create_with_label(daos_handle_t poh, const char *label, daos_prop_t *p
 	return mock_cont_create(poh, label, prop, uuid, 0);
 }
 
+static void objs_forget(int cont);
+
 int
 CONT_DESTROY_NAME(daos_handle_t poh, const char *cont, int force, void *ev)
 {
@@ -1097,6 +1163,7 @@ CONT_DESTROY_NAME(daos_handle_t poh, const char *cont, int force, void *ev)
 		if (conts[i].label[0] && ndestroyed < MAX_CONTS)
 			snprintf(destroyed[ndestroyed++], 128, "%s", conts[i].label);
 		conts[i].used = 0;
+		objs_forget(i);
 	}
 	pthread_mutex_unlock(&lock);
 	return rc;
@@ -1289,17 +1356,14 @@ daos_cont_destroy_snap(daos_handle_t coh, daos_epoch_range_t epr, void *ev)
 /* Records: (container, oid, dkey, akey) -> a single value, or one record  */
 /* of an array value per index. A transaction writes pending records       */
 /* tagged with its handle; commit publishes them, abort and restart drop   */
-/* them. Reads through a transaction see its own pending records first.     */
+/* them. Reads through a transaction see the newest committed records, and  */
+/* not its own pending ones. No conflict of transactions is found here: a   */
+/* commit asks for a restart only when a test makes it do so.               */
 /* Build variants: -DNO_KV and -DNO_ARRAY leave out those groups.           */
 
 typedef struct {
 	uint64_t lo, hi;
 } daos_obj_id_t;
-typedef struct {
-	void  *iov_buf;
-	size_t iov_buf_len;
-	size_t iov_len;
-} d_iov_t;
 typedef struct {
 	uint32_t sg_nr;
 	uint32_t sg_nr_out;
@@ -1382,6 +1446,30 @@ struct rec {
 	int      dead; /* pending punch */
 };
 
+/*
+ * What a transaction did to the keys of an object, in this order: a value of one
+ * kind stored under an akey, or a punch. The table grows.
+ */
+enum { KEY_PUNCH, KEY_SINGLE, KEY_RECORDS };
+struct keyop {
+	uint64_t tx;
+	int      cont;
+	uint64_t lo, hi;
+	uint8_t  dkey[MAX_KEY]; /* length 0: every dkey */
+	size_t   dlen;
+	uint8_t  akey[MAX_KEY]; /* length 0: every akey */
+	size_t   alen;
+	int      what;
+};
+static struct keyop *keyops;
+static size_t        nkeyops, cap_keyops;
+
+/* The kind of the first value that was stored under an akey. As in DAOS it stays
+ * when the akey, the dkey or the object is punched. The servers forget it when they
+ * clean up some time later, which is not done here. The table grows. */
+static struct keyop *kinds;
+static size_t        nkinds, cap_kinds;
+
 struct objh {
 	int      used;
 	uint64_t cookie;
@@ -1417,6 +1505,7 @@ struct txh {
 	uint64_t  snap;
 	pthread_t owner;
 	int       owner_set;
+	int       refused; /* the error of a write that the servers refuse */
 };
 
 static struct rec     recs[MAX_RECS];
@@ -1874,6 +1963,106 @@ r_find(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const ui
 	return NULL;
 }
 
+/* The types with one value for a dkey, whatever its akey is called. */
+static int
+one_value(uint64_t hi)
+{
+	return otype(hi) >= 8 && otype(hi) <= 13;
+}
+
+/* Values of the objects with one value for a dkey are kept under the akey "0". */
+static void
+kept_akey(uint64_t hi, const uint8_t **a, size_t *al)
+{
+	if (one_value(hi)) {
+		*a  = (const uint8_t *)"0";
+		*al = 1;
+	}
+}
+
+static int
+same_akey(const struct keyop *k, const struct keyop *l)
+{
+	return k->cont == l->cont && k->lo == l->lo && k->hi == l->hi && k->dlen == l->dlen &&
+	       !memcmp(k->dkey, l->dkey, k->dlen) && k->alen == l->alen &&
+	       !memcmp(k->akey, l->akey, k->alen);
+}
+
+/* The kind of value that the akey of `k` takes, or KEY_PUNCH for any. */
+static int
+kind_of(const struct keyop *k)
+{
+	for (size_t i = 0; i < nkinds; i++)
+		if (same_akey(&kinds[i], k))
+			return kinds[i].what;
+	return KEY_PUNCH;
+}
+
+/* A value was stored under the akey of `k`. */
+static void
+kind_set(const struct keyop *k)
+{
+	if (kind_of(k) != KEY_PUNCH)
+		return;
+	if (nkinds == cap_kinds) {
+		cap_kinds = cap_kinds ? 2 * cap_kinds : 64;
+		kinds     = realloc(kinds, cap_kinds * sizeof(*kinds));
+		if (!kinds)
+			abort();
+	}
+	kinds[nkinds++] = *k;
+}
+
+static struct keyop
+keyop_new(uint64_t tx, int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl,
+	  const uint8_t *a, size_t al, int what)
+{
+	struct keyop k = {.tx = tx, .cont = cont, .lo = lo, .hi = hi, .what = what};
+
+	if (d)
+		memcpy(k.dkey, d, k.dlen = dl);
+	if (a)
+		memcpy(k.akey, a, k.alen = al);
+	return k;
+}
+
+/* Whether a value of the kind `what` is refused because the akey takes the other. */
+static int
+refused(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const uint8_t *a,
+	size_t al, int what)
+{
+	struct keyop k    = keyop_new(0, cont, lo, hi, d, dl, a, al, what);
+	int          kind = kind_of(&k);
+
+	return kind != KEY_PUNCH && kind != what;
+}
+
+static void
+keyop_add(struct keyop k)
+{
+	/* A second write of the same kind under the same keys adds no entry, unless the
+	 * other kind or any punch of the transaction came between. Nor does a second punch
+	 * of the same keys, when nothing came between. */
+	for (size_t i = nkeyops; i-- > 0;) {
+		const struct keyop *l = &keyops[i];
+
+		if (l->tx != k.tx)
+			continue;
+		int same = same_akey(l, &k);
+		if (same && l->what == k.what)
+			return;
+		if (same || l->what == KEY_PUNCH || k.what == KEY_PUNCH)
+			break;
+	}
+	if (nkeyops == cap_keyops) {
+		cap_keyops = cap_keyops ? 2 * cap_keyops : 64;
+		keyops     = realloc(keyops, cap_keyops * sizeof(*keyops));
+		if (!keyops)
+			abort();
+	}
+	keyops[nkeyops++] = k;
+}
+
 static int
 r_put(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const uint8_t *a, size_t al,
       int single, uint64_t idx, uint64_t rsize, const void *val, size_t vlen, uint64_t tx, int dead)
@@ -1921,6 +2110,14 @@ r_put(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const uin
 	memcpy(slot->akey, a, al);
 	slot->vlen = vlen;
 	slot->val  = copy;
+	if (!dead) {
+		struct keyop k = keyop_new(tx, cont, lo, hi, d, dl, a, al,
+					   single ? KEY_SINGLE : KEY_RECORDS);
+		if (tx)
+			keyop_add(k);
+		else
+			kind_set(&k);
+	}
 	return 0;
 }
 
@@ -1931,7 +2128,7 @@ r_drop(struct rec *r)
 	memset(r, 0, sizeof(*r));
 }
 
-/* Remove committed records matching the filter (or mark them dead in a tx). */
+/* Whether a record is under these keys; `d` or `a` NULL: under any. */
 static int
 r_match(const struct rec *r, int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl,
 	const uint8_t *a, size_t al)
@@ -1946,8 +2143,8 @@ r_match(const struct rec *r, int cont, uint64_t lo, uint64_t hi, const uint8_t *
 }
 
 /*
- * Punch what matches. Two passes: first every matching record that this
- * transaction (or, without one, anybody) holds is dropped; then, in a
+ * Punch what matches. Two passes: first every matching record of this
+ * transaction is dropped, or without one every committed record; then, in a
  * transaction, one delete marker of the transaction is added for every
  * committed record that matches. In one pass a marker written into a free
  * slot ahead of the cursor would be met by the same loop and dropped again.
@@ -1963,6 +2160,7 @@ r_punch(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const u
 	}
 	if (!tx)
 		return;
+	keyop_add(keyop_new(tx, cont, lo, hi, d, dl, a, al, KEY_PUNCH));
 	for (int i = 0; i < MAX_RECS; i++) {
 		struct rec *r = &recs[i];
 		if (r_match(r, cont, lo, hi, d, dl, a, al) && r->tx == 0)
@@ -1984,25 +2182,104 @@ r_committed(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, con
 	return 0;
 }
 
-/* Whether a dkey of an object with one value for a dkey holds records where a
- * single value comes, or the reverse. Transaction tx can have punched them. */
+/* As r_committed, for one kind of value. */
 static int
-other_kind(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, int single, uint64_t tx)
+r_holds(const struct objh *o, const uint8_t *d, size_t dl, const uint8_t *a, size_t al, int single)
 {
-	for (int i = 0; otype(hi) >= 8 && i < MAX_RECS; i++) {
-		const struct rec *r       = &recs[i];
-		int               punched = 0;
-
-		if (!r_match(r, cont, lo, hi, d, dl, NULL, 0) || r->tx || r->single == single)
-			continue;
-		for (int j = 0; tx && j < MAX_RECS && !punched; j++)
-			punched = r_match(&recs[j], cont, lo, hi, d, dl, r->akey, r->alen) &&
-				  recs[j].tx == tx && recs[j].dead &&
-				  recs[j].single == r->single && recs[j].idx == r->idx;
-		if (!punched)
+	for (int i = 0; i < MAX_RECS; i++) {
+		const struct rec *r = &recs[i];
+		if (r_match(r, o->cont, o->lo, o->hi, d, dl, a, al) && r->tx == 0 && !r->dead &&
+		    !r->single == !single)
 			return 1;
 	}
 	return 0;
+}
+
+/* Whether transaction tx stores one kind of value where the other was first, there or
+ * in the transaction. A punch before or after it does not change this. */
+static int
+other_kind(uint64_t tx)
+{
+	for (size_t i = 0; i < nkeyops; i++) {
+		const struct keyop *k = &keyops[i];
+
+		if (k->tx != tx || k->what == KEY_PUNCH)
+			continue;
+		int first = kind_of(k);
+		for (size_t j = 0; j < i && first == KEY_PUNCH; j++)
+			if (keyops[j].tx == tx && same_akey(&keyops[j], k))
+				first = keyops[j].what;
+		if (first != KEY_PUNCH && first != k->what)
+			return 1;
+	}
+	return 0;
+}
+
+/* The end of transaction tx. Its punches also remove what others stored since. */
+static void
+keyops_end(uint64_t tx, int commit)
+{
+	size_t left = 0;
+
+	for (size_t i = 0; i < nkeyops; i++) {
+		const struct keyop *k = &keyops[i];
+
+		if (k->tx != tx) {
+			keyops[left++] = *k;
+			continue;
+		}
+		if (commit && k->what != KEY_PUNCH)
+			kind_set(k);
+		for (int j = 0; commit && k->what == KEY_PUNCH && j < MAX_RECS; j++)
+			if (!recs[j].tx && r_match(&recs[j], k->cont, k->lo, k->hi,
+						   k->dlen ? k->dkey : NULL, k->dlen,
+						   k->alen ? k->akey : NULL, k->alen))
+				r_drop(&recs[j]);
+	}
+	nkeyops = left;
+}
+
+/* Whether a transaction handle of the container is open. */
+static int
+txs_in(int cont)
+{
+	for (int i = 0; i < MAX_TXS; i++)
+		if (txs[i].used && txs[i].cont == cont)
+			return 1;
+	return 0;
+}
+
+/* A container is destroyed, and another one can get its slot: drop what it held.
+ * Handles that are left do not add to it: their calls fail with -DER_NO_HDL. */
+static void
+objs_forget(int cont)
+{
+	size_t left = 0;
+
+	for (int i = 0; i < MAX_RECS; i++)
+		if (recs[i].used && recs[i].cont == cont)
+			r_drop(&recs[i]);
+	for (size_t i = 0; i < nkeyops; i++)
+		if (keyops[i].cont != cont)
+			keyops[left++] = keyops[i];
+	nkeyops = left;
+	left    = 0;
+	for (size_t i = 0; i < nkinds; i++)
+		if (kinds[i].cont != cont)
+			kinds[left++] = kinds[i];
+	nkinds = left;
+	for (int i = 0; i < MAX_OBJS; i++)
+		if (arrays[i].cont == cont)
+			arrays[i].used = 0;
+	left = 0;
+	for (size_t i = 0; i < npends; i++)
+		if (pends[i].cont != cont)
+			pends[left++] = pends[i];
+	npends = left;
+	for (size_t i = 0; i < nmarks; i++)
+		if (marks[i].cont == cont)
+			marks[i].tx = UINT64_MAX;
+	marks_compact();
 }
 
 /* Check a data call: object handle, transaction, write permission. */
@@ -2010,7 +2287,7 @@ static int
 data_check(daos_handle_t oh, daos_handle_t th, int write, struct objh **o)
 {
 	*o = o_find(oh.cookie);
-	if (!*o)
+	if (!*o || !conts[(*o)->cont].used)
 		return -DER_NO_HDL;
 	if (write && !(*o)->rw)
 		return -DER_NO_PERM;
@@ -2088,6 +2365,20 @@ obj_close_kind(daos_handle_t oh, int kind)
 		int _rc;                                                                           \
 		if (mock_enter(name, &_rc))                                                        \
 			return _rc;                                                                \
+		if ((_rc = event_der()))                                                           \
+			return _rc;                                                                \
+	} while (0)
+
+static void tx_call_failed(daos_handle_t th, int rc);
+
+/* As MOCK_ENTER, for a call that can be a part of a transaction. */
+#define MOCK_ENTER_TX(name, th)                                                                    \
+	do {                                                                                       \
+		int _rc;                                                                           \
+		if (mock_enter(name, &_rc)) {                                                      \
+			tx_call_failed(th, _rc);                                                   \
+			return _rc;                                                                \
+		}                                                                                  \
 		if ((_rc = event_der()))                                                           \
 			return _rc;                                                                \
 	} while (0)
@@ -2203,7 +2494,11 @@ update_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey,
 		dexists = recs[i].used && !recs[i].dead && recs[i].cont == o->cont &&
 			  recs[i].lo == o->lo && recs[i].hi == o->hi && recs[i].dlen == dl &&
 			  !memcmp(recs[i].dkey, d, dl) && recs[i].tx == 0;
-	if ((flags & COND_DKEY_INS) && dexists)
+	/* Where a dkey has one value, the servers look at its kind before a condition. */
+	int kind  = iods[0].iod_type == 1 ? KEY_SINGLE : KEY_RECORDS;
+	int other = one_value(o->hi) && refused(o->cont, o->lo, o->hi, d, dl,
+						(const uint8_t *)"0", 1, kind);
+	if ((flags & COND_DKEY_INS) && dexists && !other)
 		return -DER_EXIST;
 	if ((flags & COND_DKEY_UPD) && !dexists)
 		return -DER_NONEXIST;
@@ -2212,15 +2507,30 @@ update_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey,
 		daos_iod_t *iod = &iods[i];
 		if ((rc = key_of(&iod->iod_name, akey_int(o->hi), &a, &al)))
 			return rc;
+		kept_akey(o->hi, &a, &al);
 		if (sgls[i].sg_nr != 1 || !sgls[i].sg_iovs)
 			return -DER_INVAL;
 		d_iov_t *v = &sgls[i].sg_iovs[0];
 		/* The akey exists with a single value or with records. */
 		int aexists = r_committed(o->cont, o->lo, o->hi, d, dl, a, al);
-		if ((flags & COND_AKEY_INS) && aexists)
+		if ((flags & COND_AKEY_INS) && aexists && !other)
 			return -DER_EXIST;
 		if ((flags & COND_AKEY_UPD) && !aexists)
 			return -DER_NONEXIST;
+		/* The servers refuse an akey that comes twice. */
+		for (unsigned k = 0; k < i; k++) {
+			const uint8_t *b;
+			size_t         bl;
+
+			if ((rc = key_of(&iods[k].iod_name, akey_int(o->hi), &b, &bl)))
+				return rc;
+			kept_akey(o->hi, &b, &bl);
+			if (al != bl || memcmp(a, b, al))
+				continue;
+			if (!th.cookie)
+				return -DER_NO_PERM;
+			t_find(th.cookie)->refused = -DER_NO_PERM;
+		}
 		if (iod->iod_type == 1) {
 			if (iod->iod_size != v->iov_len)
 				return -DER_INVAL;
@@ -2233,11 +2543,15 @@ update_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey,
 		} else {
 			return -DER_INVAL;
 		}
+		kind = iod->iod_type == 1 ? KEY_SINGLE : KEY_RECORDS;
+		if (!th.cookie && refused(o->cont, o->lo, o->hi, d, dl, a, al, kind))
+			return -DER_NO_PERM;
 	}
 	for (unsigned i = 0; i < nr; i++) {
 		daos_iod_t *iod = &iods[i];
 		d_iov_t    *v   = &sgls[i].sg_iovs[0];
 		key_of(&iod->iod_name, akey_int(o->hi), &a, &al);
+		kept_akey(o->hi, &a, &al);
 		if (iod->iod_type == 1) {
 			if ((rc = r_put(o->cont, o->lo, o->hi, d, dl, a, al, 1, 0, 0, v->iov_buf,
 					v->iov_len, th.cookie, 0)))
@@ -2265,7 +2579,7 @@ int
 daos_obj_update(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey, unsigned nr,
 		daos_iod_t *iods, d_sg_list_t *sgls, void *ev)
 {
-	MOCK_ENTER("daos_obj_update");
+	MOCK_ENTER_TX("daos_obj_update", th);
 	/* libdaos refuses the punch condition on an update. */
 	if (flags & COND_PUNCH)
 		return -DER_INVAL;
@@ -2275,7 +2589,8 @@ daos_obj_update(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dke
 }
 
 /* The sizes of array o, where libdaos keeps them: one value under the dkey 0 and
- * the akey "0". NULL for other keys and when there is no array. */
+ * the akey "0". NULL for other keys and when there is no array. Only a fetch sees
+ * them, and no condition does; an update can store something else there. */
 static const uint64_t *
 arr_sizes(const struct objh *o, const uint8_t *d, size_t dl, const uint8_t *a, size_t al)
 {
@@ -2308,21 +2623,18 @@ fetch_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey, 
 		return -DER_INVAL;
 	if ((rc = key_of(dkey, dkey_int(o->hi), &d, &dl)))
 		return rc;
-	if (flags & COND_DKEY_GET) {
-		int found = 0;
-		for (int i = 0; i < MAX_RECS && !found; i++)
-			found = recs[i].used && !recs[i].dead && recs[i].tx == 0 &&
-				recs[i].cont == o->cont && recs[i].lo == o->lo && recs[i].hi == o->hi &&
-				recs[i].dlen == dl && !memcmp(recs[i].dkey, d, dl);
-		if (!found)
-			return -DER_NONEXIST;
-	}
+	/* Where a dkey has one value, one of the other kind is not found. */
+	if ((flags & COND_DKEY_GET) &&
+	    !(one_value(o->hi) ? r_holds(o, d, dl, NULL, 0, iods[0].iod_type == 1)
+			       : r_committed(o->cont, o->lo, o->hi, d, dl, NULL, 0)))
+		return -DER_NONEXIST;
 	for (unsigned i = 0; i < nr; i++) {
 		daos_iod_t *iod = &iods[i];
 		if ((rc = key_of(&iod->iod_name, akey_int(o->hi), &a, &al)))
 			return rc;
+		kept_akey(o->hi, &a, &al);
 		d_iov_t *v = sgls ? &sgls[i].sg_iovs[0] : NULL;
-		if ((flags & COND_AKEY_GET) && !r_committed(o->cont, o->lo, o->hi, d, dl, a, al))
+		if ((flags & COND_AKEY_GET) && !r_holds(o, d, dl, a, al, iod->iod_type == 1))
 			return -DER_NONEXIST;
 		if (iod->iod_type == 1) {
 			struct rec *r   = r_find(o->cont, o->lo, o->hi, d, dl, a, al, 1, 0);
@@ -2362,7 +2674,7 @@ int
 daos_obj_fetch(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey, unsigned nr,
 	       daos_iod_t *iods, d_sg_list_t *sgls, void *ioms, void *ev)
 {
-	MOCK_ENTER("daos_obj_fetch");
+	MOCK_ENTER_TX("daos_obj_fetch", th);
 	/* libdaos refuses the punch condition on a fetch. */
 	if (ioms || (flags & COND_PUNCH))
 		return -DER_INVAL;
@@ -2449,6 +2761,14 @@ punch_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkeys,
 		for (unsigned i = 0; i < nak; i++)
 			if ((rc = key_of(&akeys[i], akey_int(o->hi), &a, &al)))
 				return rc;
+		/* Where the servers have no akeys, they punch none: a transaction
+		 * learns it from its commit. */
+		if (one_value(o->hi)) {
+			if (!th.cookie)
+				return -DER_INVAL;
+			t_find(th.cookie)->refused = -DER_INVAL;
+			return 0;
+		}
 	}
 	/*
 	 * A conditional punch needs every key to exist. As in libdaos the check
@@ -2488,7 +2808,7 @@ int
 daos_obj_punch(daos_handle_t oh, daos_handle_t th, uint64_t flags, void *ev)
 {
 	(void)flags;
-	MOCK_ENTER("daos_obj_punch");
+	MOCK_ENTER_TX("daos_obj_punch", th);
 	if (ev)
 		return -DER_INVAL;
 	LOCKED(punch_locked(oh, th, 0, NULL, 0, NULL, NULL, 0));
@@ -2498,7 +2818,7 @@ int
 daos_obj_punch_dkeys(daos_handle_t oh, daos_handle_t th, uint64_t flags, unsigned nr,
 		     d_iov_t *dkeys, void *ev)
 {
-	MOCK_ENTER("daos_obj_punch_dkeys");
+	MOCK_ENTER_TX("daos_obj_punch_dkeys", th);
 	/* libdaos punches exactly one dkey per call. */
 	if (ev || nr != 1 || !dkeys)
 		return -DER_INVAL;
@@ -2509,7 +2829,7 @@ int
 daos_obj_punch_akeys(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey,
 		     unsigned nr, d_iov_t *akeys, void *ev)
 {
-	MOCK_ENTER("daos_obj_punch_akeys");
+	MOCK_ENTER_TX("daos_obj_punch_akeys", th);
 	if (ev || !nr || !akeys || !dkey)
 		return -DER_INVAL;
 	LOCKED(punch_locked(oh, th, flags, NULL, 0, dkey, akeys, nr));
@@ -2564,6 +2884,10 @@ list_locked(daos_handle_t oh, daos_handle_t th, d_iov_t *dkey, uint32_t *nr, dao
 			continue;
 		if (d && (r->dlen != dl || memcmp(r->dkey, d, dl)))
 			continue;
+		/* Where a dkey has one value, the servers look for records on the array
+		 * types and for a single value on the others. */
+		if (d && one_value(o->hi) && r->single == (otype(o->hi) >= 11))
+			continue;
 		memset(&tmp[n], 0, sizeof(tmp[n]));
 		if (d) {
 			memcpy(tmp[n].dkey, r->akey, r->alen);
@@ -2607,7 +2931,7 @@ int
 daos_obj_list_dkey(daos_handle_t oh, daos_handle_t th, uint32_t *nr, daos_key_desc_t *kds,
 		   d_sg_list_t *sgl, daos_anchor_t *anchor, void *ev)
 {
-	MOCK_ENTER("daos_obj_list_dkey");
+	MOCK_ENTER_TX("daos_obj_list_dkey", th);
 	if (ev)
 		return -DER_INVAL;
 	LOCKED(list_locked(oh, th, NULL, nr, kds, sgl, anchor));
@@ -2617,7 +2941,7 @@ int
 daos_obj_list_akey(daos_handle_t oh, daos_handle_t th, d_iov_t *dkey, uint32_t *nr,
 		   daos_key_desc_t *kds, d_sg_list_t *sgl, daos_anchor_t *anchor, void *ev)
 {
-	MOCK_ENTER("daos_obj_list_akey");
+	MOCK_ENTER_TX("daos_obj_list_akey", th);
 	if (ev || !dkey)
 		return -DER_INVAL;
 	LOCKED(list_locked(oh, th, dkey, nr, kds, sgl, anchor));
@@ -2712,8 +3036,12 @@ q_below(const struct objh *o, uint64_t flags, const uint8_t *d, size_t dl, const
 			return q_extent(o, max, d, dl, (const uint8_t *)&best, 8, ext);
 		return 1;
 	}
-	if (flags & GET_RECX)
-		return q_extent(o, max, d, dl, akey->iov_buf, akey->iov_len, ext);
+	if (flags & GET_RECX) {
+		const uint8_t *a  = akey->iov_buf;
+		size_t         al = akey->iov_len;
+		kept_akey(o->hi, &a, &al);
+		return q_extent(o, max, d, dl, a, al, ext);
+	}
 	for (int i = 0; i < MAX_RECS; i++)
 		if (q_rec(o, &recs[i]) && q_key_is(recs[i].dkey, recs[i].dlen, d, dl))
 			return 1;
@@ -2813,7 +3141,7 @@ int
 daos_obj_query_key(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey,
 		   d_iov_t *akey, daos_recx_t *recx, void *ev)
 {
-	MOCK_ENTER("daos_obj_query_key");
+	MOCK_ENTER_TX("daos_obj_query_key", th);
 	if (ev)
 		return -DER_INVAL;
 	pthread_mutex_lock(&lock);
@@ -2850,7 +3178,7 @@ daos_kv_close(daos_handle_t oh, void *ev)
 int
 daos_kv_destroy(daos_handle_t oh, daos_handle_t th, void *ev)
 {
-	MOCK_ENTER("daos_kv_destroy");
+	MOCK_ENTER_TX("daos_kv_destroy", th);
 	if (ev)
 		return -DER_INVAL;
 	LOCKED(punch_locked(oh, th, 0, NULL, 0, NULL, NULL, 0));
@@ -2937,10 +3265,10 @@ kv_put_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *ke
 		return rc;
 	if (!key || !key[0] || strlen(key) > MAX_KEY)
 		return -DER_INVAL;
-	/* The servers look at the kind of the value under the key first, whatever
-	 * akey it has, and refuse to replace records: here, or at the commit. */
-	if (!th.cookie &&
-	    other_kind(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key), 1, 0))
+	/* The servers look at the kind of the value under the key first and refuse to
+	 * replace records: here, or at the commit. */
+	if (!th.cookie && refused(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key),
+				  (const uint8_t *)"0", 1, KEY_SINGLE))
 		return -DER_NO_PERM;
 	if ((flags & COND_DKEY_INS) &&
 	    r_committed(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key), NULL, 0))
@@ -2949,11 +3277,26 @@ kv_put_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *ke
 		     1, 0, 0, buf, size, th.cookie, 0);
 }
 
+static uint64_t last_put_flags;
+
+/* The flags of the last daos_kv_put. */
+uint64_t
+mock_last_put_flags(void)
+{
+	pthread_mutex_lock(&lock);
+	uint64_t flags = last_put_flags;
+	pthread_mutex_unlock(&lock);
+	return flags;
+}
+
 int
 daos_kv_put(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *key, uint64_t size,
 	    const void *buf, void *ev)
 {
-	MOCK_ENTER("daos_kv_put");
+	MOCK_ENTER_TX("daos_kv_put", th);
+	pthread_mutex_lock(&lock);
+	last_put_flags = flags;
+	pthread_mutex_unlock(&lock);
 	if (ev)
 		return kv_submit("daos_kv_put", KV_PUT, oh, th, flags, key, NULL, size, (void *)buf,
 				 ev);
@@ -2990,7 +3333,7 @@ int
 daos_kv_get(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *key, uint64_t *size,
 	    void *buf, void *ev)
 {
-	MOCK_ENTER("daos_kv_get");
+	MOCK_ENTER_TX("daos_kv_get", th);
 	if (ev)
 		return kv_submit("daos_kv_get", KV_GET, oh, th, flags, key, size, 0, buf, ev);
 	LOCKED(kv_get_locked(oh, th, flags, key, size, buf));
@@ -3004,7 +3347,7 @@ kv_remove_locked(daos_handle_t oh, daos_handle_t th, const char *key)
 
 	if (rc)
 		return rc;
-	if (!key)
+	if (!key || !key[0] || strlen(key) > MAX_KEY)
 		return -DER_INVAL;
 	r_punch(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key), NULL, 0, th.cookie);
 	return 0;
@@ -3013,7 +3356,7 @@ kv_remove_locked(daos_handle_t oh, daos_handle_t th, const char *key)
 int
 daos_kv_remove(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *key, void *ev)
 {
-	MOCK_ENTER("daos_kv_remove");
+	MOCK_ENTER_TX("daos_kv_remove", th);
 	if (ev)
 		return kv_submit("daos_kv_remove", KV_REMOVE, oh, th, flags, key, NULL, 0, NULL, ev);
 	(void)flags;
@@ -3024,7 +3367,7 @@ int
 daos_kv_list(daos_handle_t oh, daos_handle_t th, uint32_t *nr, daos_key_desc_t *kds,
 	     d_sg_list_t *sgl, daos_anchor_t *anchor, void *ev)
 {
-	MOCK_ENTER("daos_kv_list");
+	MOCK_ENTER_TX("daos_kv_list", th);
 	if (ev)
 		return -DER_INVAL;
 	LOCKED(list_locked(oh, th, NULL, nr, kds, sgl, anchor));
@@ -3195,7 +3538,7 @@ array_create_locked(daos_handle_t coh, daos_obj_id_t oid, uint64_t cell, uint64_
 {
 	struct handle *c = h_find(coh.cookie, H_CONT);
 
-	if (!c)
+	if (!c || !conts[c->cont].used)
 		return -DER_NO_HDL;
 	if (otype(oid.hi) != 11 || !cell || !chunk)
 		return -DER_INVAL;
@@ -3236,7 +3579,7 @@ array_open_locked(daos_handle_t coh, daos_obj_id_t oid, unsigned mode, uint64_t 
 {
 	struct handle *c = h_find(coh.cookie, H_CONT);
 
-	if (!c)
+	if (!c || !conts[c->cont].used)
 		return -DER_NO_HDL;
 	if (otype(oid.hi) != 11)
 		return -DER_INVAL;
@@ -3456,7 +3799,7 @@ int
 daos_array_read(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod, d_sg_list_t *sgl,
 		void *ev)
 {
-	MOCK_ENTER("daos_array_read");
+	MOCK_ENTER_TX("daos_array_read", th);
 	if (ev)
 		return array_submit(0, oh, th, iod, sgl, ev);
 	LOCKED(array_io_locked(oh, th, iod, sgl, 0));
@@ -3466,7 +3809,7 @@ int
 daos_array_write(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod, d_sg_list_t *sgl,
 		 void *ev)
 {
-	MOCK_ENTER("daos_array_write");
+	MOCK_ENTER_TX("daos_array_write", th);
 	if (ev)
 		return array_submit(1, oh, th, iod, sgl, ev);
 	LOCKED(array_io_locked(oh, th, iod, sgl, 1));
@@ -3538,7 +3881,7 @@ array_size_locked(daos_handle_t oh, daos_handle_t th, uint64_t *get, uint64_t se
 int
 daos_array_get_size(daos_handle_t oh, daos_handle_t th, uint64_t *size, void *ev)
 {
-	MOCK_ENTER("daos_array_get_size");
+	MOCK_ENTER_TX("daos_array_get_size", th);
 	if (ev || !size)
 		return -DER_INVAL;
 	LOCKED(array_size_locked(oh, th, size, 0, 0, NULL));
@@ -3547,7 +3890,7 @@ daos_array_get_size(daos_handle_t oh, daos_handle_t th, uint64_t *size, void *ev
 int
 daos_array_set_size(daos_handle_t oh, daos_handle_t th, uint64_t size, void *ev)
 {
-	MOCK_ENTER("daos_array_set_size");
+	MOCK_ENTER_TX("daos_array_set_size", th);
 	if (ev)
 		return -DER_INVAL;
 	LOCKED(array_size_locked(oh, th, NULL, size, 1, NULL));
@@ -3556,7 +3899,7 @@ daos_array_set_size(daos_handle_t oh, daos_handle_t th, uint64_t size, void *ev)
 int
 daos_array_stat(daos_handle_t oh, daos_handle_t th, daos_array_stbuf_t *st, void *ev)
 {
-	MOCK_ENTER("daos_array_stat");
+	MOCK_ENTER_TX("daos_array_stat", th);
 	if (ev || !st)
 		return -DER_INVAL;
 	LOCKED(array_size_locked(oh, th, NULL, 0, 0, st));
@@ -3588,7 +3931,7 @@ array_punch_locked(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod)
 int
 daos_array_punch(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod, void *ev)
 {
-	MOCK_ENTER("daos_array_punch");
+	MOCK_ENTER_TX("daos_array_punch", th);
 	if (ev)
 		return -DER_INVAL;
 	LOCKED(array_punch_locked(oh, th, iod));
@@ -3631,7 +3974,7 @@ array_destroy_locked(daos_handle_t oh, daos_handle_t th)
 int
 daos_array_destroy(daos_handle_t oh, daos_handle_t th, void *ev)
 {
-	MOCK_ENTER("daos_array_destroy");
+	MOCK_ENTER_TX("daos_array_destroy", th);
 	if (ev)
 		return -DER_INVAL;
 	LOCKED(array_destroy_locked(oh, th));
@@ -3730,6 +4073,7 @@ tx_fail_locked(struct txh *t, daos_handle_t th, int rc)
 	for (int i = 0; i < MAX_RECS; i++)
 		if (recs[i].used && recs[i].tx == th.cookie)
 			r_drop(&recs[i]);
+	keyops_end(th.cookie, 0);
 	pd_end(th.cookie, 0);
 	t->status = rc == -DER_TX_RESTART ? TXS_FAILED : TXS_ABORTED;
 }
@@ -3755,15 +4099,19 @@ tx_end_locked(daos_handle_t th, int op)
 		return -DER_NO_PERM;
 	if (op == 2 && t->status != TXS_FAILED)
 		return -DER_NO_PERM;
-	/* One value that the servers refuse, and nothing of the transaction is stored. */
-	for (int i = 0; op == 0 && i < MAX_RECS; i++) {
-		const struct rec *r = &recs[i];
-		if (!r->used || r->tx != th.cookie || r->dead ||
-		    !other_kind(r->cont, r->lo, r->hi, r->dkey, r->dlen, r->single, th.cookie))
-			continue;
-		tx_fail_locked(t, th, -DER_NO_PERM);
-		return -DER_NO_PERM;
+	if (op == 0 && !conts[t->cont].used) {
+		tx_fail_locked(t, th, -DER_NO_HDL);
+		return -DER_NO_HDL;
 	}
+	/* One write that the servers refuse, and nothing of the transaction is stored. */
+	if (op == 0 && (t->refused || other_kind(th.cookie))) {
+		int rc = t->refused ? t->refused : -DER_NO_PERM;
+
+		tx_fail_locked(t, th, rc);
+		return rc;
+	}
+	t->refused = 0;
+	keyops_end(th.cookie, op == 0);
 	for (int i = 0; i < MAX_RECS; i++) {
 		struct rec *r = &recs[i];
 		if (!r->used || r->tx != th.cookie)
@@ -3792,6 +4140,17 @@ tx_end_locked(daos_handle_t th, int op)
 	else
 		t->used = 0;
 	return 0;
+}
+
+/* An injected result of a data call: a restart error ends the run. */
+static void
+tx_call_failed(daos_handle_t th, int rc)
+{
+	pthread_mutex_lock(&lock);
+	struct txh *t = th.cookie ? t_find(th.cookie) : NULL;
+	if (t && rc == -DER_TX_RESTART && t->status == TXS_OPEN)
+		tx_fail_locked(t, th, rc);
+	pthread_mutex_unlock(&lock);
 }
 
 /* An injected commit result: the state change libdaos makes for it. */

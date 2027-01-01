@@ -167,8 +167,8 @@ impl Look {
     /// found, nor is a dkey that has one value and holds the other kind.
     ///
     /// On an object of an erasure-code class a request for records goes to one
-    /// data shard. It is taken here for one without the dkey, and then a shard
-    /// is asked that looks for the akey as well.
+    /// data shard. It is taken here for one without the key, and then a shard
+    /// is asked that looks for the akey too, but not at the kind of its value.
     fn finds(&self, o: Option<&ObjData>) -> bool {
         let Some(akeys) = o.and_then(|o| o.dkeys.get(&self.dkey)) else {
             return false;
@@ -178,9 +178,10 @@ impl Look {
             Value::Records(..) => self.kind == sys::DAOS_IOD_ARRAY,
         };
         let ec = crate::obj::ObjectId::new(self.oid.0, self.oid.1).is_erasure_coded();
-        match self.on_dkey {
-            true if one_value(self.oid) => akeys.values().any(of_kind),
-            true if !ec || self.kind == sys::DAOS_IOD_SINGLE => true,
+        match (one_value(self.oid), ec && self.kind == sys::DAOS_IOD_ARRAY) {
+            (true, _) => akeys.values().any(of_kind),
+            (_, true) => akeys.contains_key(&self.akey),
+            _ if self.on_dkey => true,
             _ => akeys.get(&self.akey).is_some_and(of_kind),
         }
     }
@@ -837,10 +838,6 @@ impl DaosInner {
             Ok(v) => v,
             Err(rc) => return rc,
         };
-        // Where the servers have no akeys, they punch none.
-        if akeys.is_some() && one_value(oid) {
-            return -DER_INVAL;
-        }
         let dint = dkey_int(oid);
         let aint = matches!(otype(oid), 3 | 4);
         let mut dk = Vec::new();
@@ -863,6 +860,10 @@ impl DaosInner {
                 Ok(b) => ak.push(b),
                 Err(rc) => return rc,
             }
+        }
+        // Where the servers have no akeys, they punch none.
+        if akeys.is_some() && one_value(oid) {
+            return self.try_change(th, cont, oid, |_| -DER_INVAL);
         }
         // A conditional punch needs every key to exist. As in libdaos the
         // check reads committed data, never the writes staged in the same

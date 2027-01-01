@@ -34,6 +34,7 @@ daos_pool.h: int daos_pool_disconnect(daos_handle_t poh, daos_event_t *ev);
 daos_pool.h: int daos_pool_query(daos_handle_t poh, d_rank_list_t **ranks, daos_pool_info_t *info, daos_prop_t *pool_prop, daos_event_t *ev);
 daos_pool.h: int daos_pool_query_target(daos_handle_t poh, uint32_t tgt, d_rank_t rank, daos_target_info_t *info, daos_event_t *ev);
 daos_pool.h: int daos_pool_list_cont(daos_handle_t poh, daos_size_t *ncont, struct daos_pool_cont_info *cbuf, daos_event_t *ev);
+daos_pool.h: int daos_pool_local2global(daos_handle_t poh, d_iov_t *glob);
 daos_cont.h: int daos_cont_open(daos_handle_t poh, const char *cont, unsigned int flags, daos_handle_t *coh, daos_cont_info_t *info, daos_event_t *ev);
 daos_cont.h: int daos_cont_close(daos_handle_t coh, daos_event_t *ev);
 daos_cont.h: int daos_cont_create(daos_handle_t poh, uuid_t *uuid, daos_prop_t *cont_prop, daos_event_t *ev);

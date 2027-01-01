@@ -1324,6 +1324,13 @@ impl MockCtl {
         unsafe { f(rc) }
     }
 
+    /// The client gets a newer pool map, as after the loss of a target.
+    pub fn change_pool_map(&self) {
+        let f: unsafe extern "C" fn() = self.sym("mock_change_pool_map");
+        // SAFETY: no arguments.
+        unsafe { f() }
+    }
+
     /// Call `daos_obj_list_dkey` (or, with `dkey`, `daos_obj_list_akey`) of
     /// the mock directly on object handle `oh` with transaction `th` (0:
     /// none), for up to `nr` keys in `bytes` bytes. Returns the result and
@@ -1546,6 +1553,13 @@ impl MockCtl {
         // SAFETY: room for the seven values the mock writes.
         unsafe { f(out.as_mut_ptr()) };
         out
+    }
+
+    /// The flags of the last `daos_kv_put`.
+    pub fn last_put_flags(&self) -> u64 {
+        let f: unsafe extern "C" fn() -> u64 = self.sym("mock_last_put_flags");
+        // SAFETY: takes nothing and returns a number.
+        unsafe { f() }
     }
 
     /// Make the next call of `op` (`dfs_read`, `dfs_write`,
@@ -2140,12 +2154,66 @@ pub fn check_other_kind(c: &Container, ty: ObjectType, id: ObjectId) {
     assert_eq!(&b, b"old");
 }
 
-/// Updates of `o`, an object with akeys and without keys, that the servers
-/// refuse: at once, or in a transaction at its commit, which stores nothing.
-pub fn check_refused_updates(c: &Container, o: &Object) {
+/// What a request for the other kind of value finds, and the punch of an akey, on an
+/// object without erasure code.
+pub fn check_reads_of_the_other_kind(c: &Container, ty: ObjectType, id: ObjectId) {
+    let o = c.object(id, OpenMode::ReadWrite).unwrap();
+    let key = |i: u64| {
+        if ty.dkey_is_u64() {
+            u64_key(i).to_vec()
+        } else {
+            format!("k{i}").into_bytes()
+        }
+    };
+    let (records, single, other) = (key(1), key(2), key(3));
+    let first = [Recx::new(0, 3)];
+    let code = |r: Result<(), Error>| match r {
+        Ok(()) => "done",
+        Err(e) => e.der().map_or("no DER code", |c| c.name()),
+    };
+    // A fetch of the other kind finds nothing, and with a condition it says so. Where a
+    // dkey has akeys, a condition on the dkey does not look at the kind.
+    o.write_records(None, &records, b"0", 1, 0, b"old").unwrap();
+    o.put_single(None, &single, b"0", b"old").unwrap();
+    let flat = ty != ObjectType::MultiHashed;
+    for (cond, found) in [
+        (Cond::NONE, true),
+        (Cond::DKEY_FETCH, !flat),
+        (Cond::AKEY_FETCH, false),
+    ] {
+        let want = if found { "done" } else { "DER_NONEXIST" };
+        let mut b = *b"---";
+        let r = o.fetch(&records).cond(cond).single(b"0", &mut b).execute();
+        // There is no single value, which the size tells.
+        let r = r.map(|got| assert_eq!(got.sizes(), [0], "{ty:?} {cond:?}"));
+        assert_eq!(code(r), want, "{ty:?} {cond:?}");
+        assert_eq!(&b, b"---", "{ty:?} {cond:?}");
+        let f = o.fetch(&single).cond(cond);
+        let r = f.records(b"0", 1, &first, &mut b).execute();
+        assert_eq!(code(r.map(drop)), want, "{ty:?} {cond:?}");
+        assert_eq!(&b, b"---", "{ty:?} {cond:?}");
+    }
+    // Where a dkey has no akeys, the servers refuse to punch one. A transaction learns it
+    // from its commit, which stores nothing.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    o.put_single(Some(&tx), &other, b"0", b"kept").unwrap();
+    o.punch_akeys(Some(&tx), &records, &[b"0"]).unwrap();
+    let want = if flat { "DER_INVAL" } else { "done" };
+    assert_eq!(code(tx.commit()), want, "{ty:?}");
+    tx.close().unwrap();
+    let mut b = *b"---";
+    let left = if flat { b"old" } else { b"---" };
+    o.read_records(None, &records, b"0", 1, 0, &mut b).unwrap();
+    assert_eq!(&b, left, "{ty:?}");
+    let kept = o.get_single_vec(None, &other, b"0").unwrap();
+    assert_eq!(kept.is_some(), !flat, "{ty:?}");
+}
+
+/// An update of `o`, an object with akeys and without keys, that has an akey twice. The
+/// servers refuse it: at once, or in a transaction at its commit, which stores nothing.
+pub fn check_an_akey_twice(c: &Container, o: &Object) {
     let two = [Recx::new(0, 2)];
     let name = |r: Result<(), Error>| r.unwrap_err().der().unwrap().name().to_string();
-    // An akey twice.
     for i in 0..3 {
         let twice = || {
             let u = o.update(b"d");
@@ -2163,6 +2231,12 @@ pub fn check_refused_updates(c: &Container, o: &Object) {
         tx.close().unwrap();
         assert_eq!(o.dkeys().unwrap().count(), 0, "{i}");
     }
+}
+
+/// Other updates of `o` that the servers refuse in the same way.
+pub fn check_refused_updates(c: &Container, o: &Object) {
+    check_an_akey_twice(c, o);
+    let name = |r: Result<(), Error>| r.unwrap_err().der().unwrap().name().to_string();
     // Records of another size than those that are there, or that another writer
     // stored before the commit.
     o.write_records(None, b"d", b"a", 1, 0, b"one").unwrap();
@@ -2202,9 +2276,11 @@ pub fn check_akey_listing_in_a_transaction(c: &Container, o: &Object, refused: b
     o.put_single(None, single, b"0", b"v").unwrap();
     o.write_records(None, records, b"0", 1, 0, b"r").unwrap();
     assert_eq!(o.dkeys().unwrap().count(), 2, "{what:?}");
-    assert_eq!(o.akeys(d).unwrap().count(), 1, "{what:?}");
-    let other = usize::from(!refused);
-    assert_eq!(o.akeys(e).unwrap().count(), other, "{what:?}");
+    let one = [b"0".to_vec()];
+    let other = if refused { &[][..] } else { &one[..] };
+    let listed = |keys: daos::obj::KeyIter| keys.collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(listed(o.akeys(d).unwrap()), one, "{what:?}");
+    assert_eq!(listed(o.akeys(e).unwrap()), other, "{what:?}");
     let v = o.get_single_vec(None, single, b"0").unwrap();
     assert_eq!(v.as_deref(), Some(&b"v"[..]), "{what:?}");
     let mut b = *b"-";
@@ -2213,7 +2289,10 @@ pub fn check_akey_listing_in_a_transaction(c: &Container, o: &Object, refused: b
     for mode in [TxMode::ReadWrite, TxMode::ReadOnly] {
         let mut tx = c.tx(mode).unwrap();
         match o.akeys_in(&tx, d) {
-            Ok(keys) => assert!(!refused && keys.count() == 1, "{what:?}"),
+            Ok(keys) => {
+                let keys: Result<Vec<_>, _> = keys.collect();
+                assert!(!refused && keys.unwrap() == one, "{what:?}");
+            }
             Err(e) => assert!(
                 refused && matches!(e, Error::Unsupported { .. }),
                 "{what:?}: {e}"
@@ -2224,8 +2303,10 @@ pub fn check_akey_listing_in_a_transaction(c: &Container, o: &Object, refused: b
     }
     let s = c.create_snapshot().unwrap();
     let tx = c.snapshot_tx(s.epoch).unwrap();
-    assert_eq!(o.akeys_in(&tx, d).unwrap().count(), 1, "{what:?}");
-    assert_eq!(o.akeys_in(&tx, e).unwrap().count(), other, "{what:?}");
+    for (dkey, want) in [(d, &one[..]), (e, other)] {
+        let keys: Result<Vec<_>, _> = o.akeys_in(&tx, dkey).unwrap().collect();
+        assert_eq!(keys.unwrap(), want, "{what:?}");
+    }
     tx.close().unwrap();
     c.destroy_snapshot(s.epoch).unwrap();
 }
