@@ -20,17 +20,28 @@ Fixes only; the public API is unchanged from 0.2.0. Some calls take longer. See
   after the other, also when no other client changed anything. An example: `/a/b/p`
   leads to `../q`, `/a/q` to `r`, and `/a/r` to `../z`, so `/a/b/p/f` is `/z/f`.
   `read`, `write`, `remove_file` and the other calls took `/a/z/f` when `/a` had a
-  directory `z`. `dfs_lookup` of DAOS 2.6.0 to 2.8.1 does this, and all versions
-  since 0.1.0 left the links to it, except in `rename`, `rename_dir`, `layout`,
-  `read_dir_plus` and `set_dir_defaults`. The crate now follows the links itself in
-  every call. No setting of an older version avoids this.
+  directory `z`. `dfs_lookup` of DAOS 2.6.0 to 2.8.1 does this (DAOS-20291), and all
+  versions since 0.1.0 left the links to it, except in `rename`, `rename_dir`,
+  `layout`, `read_dir_plus` and `set_dir_defaults`. The crate now follows the links
+  itself in every call. No setting of an older version avoids this.
 - A path that goes on after a symbolic link to a file could corrupt the memory of
   the process and crash it. An example: `/link` leads to `/file`, and a call gets
   `/link/x/y`. `dfs_lookup` of DAOS 2.6.0 to 2.8.1 then uses the file handle as a
-  directory handle. The same calls as above were affected, in all versions since
-  0.1.0. The result is now the same as for `/file/x/y`. Until you update, use only
-  paths without symbolic links, the last component included, and let no other
-  client put one there.
+  directory handle (DAOS-20292). The same calls as above were affected, in all
+  versions since 0.1.0. The result is now the same as for `/file/x/y`. Until you
+  update, use only paths without symbolic links, the last component included, and
+  let no other client put one there.
+- `Container::array_create` could succeed for two callers that created the same
+  array at the same time. When they had asked for different sizes, the `Array` of
+  one of them did not agree with the stored cell and chunk size. With another chunk
+  size it could write where others do not look. Of the released versions only 0.2.2
+  has this: the call made a transaction there, and the servers can commit two such
+  transactions. In a test on DAOS 2.8.1 with four threads it happened once in about
+  1,000 rounds, and the engine ended in the same test. The crate makes no
+  transaction for this call any more. It looks for the sizes of an array first, and
+  when it finds none, it asks DAOS to store the new ones on the condition that there
+  are none. Until you update, let only one caller at a time create an array with a
+  given object id. Threads of one process count as callers too.
 - Links in the directories of a path now work in every call when they have an
   absolute value in a subdirectory, which was `EINVAL`, or end with `..`, which was
   `ENOTSUP`.

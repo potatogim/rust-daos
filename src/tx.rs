@@ -34,8 +34,9 @@
 //! An update or a punch with a condition ([`Cond`](crate::obj::Cond)) and
 //! [`Kv::put_if_absent`](crate::Kv::put_if_absent) make a transaction for
 //! themselves when they are given none.
-//! [`Container::array_create`](crate::Container::array_create) always makes one
-//! for itself and cannot join that of the caller.
+//! The crate makes none for
+//! [`Container::array_create`](crate::Container::array_create), and that call
+//! cannot join the one of the caller.
 //!
 //! # What a transaction reads
 //!
@@ -613,14 +614,15 @@ fn run<T>(
 /// Run `f`, which reads and then writes, in `tx`, or in a transaction of its
 /// own that is committed when `f` succeeds.
 ///
-/// This is how the crate makes a write that depends on whether a key exists.
-/// The conditional writes of DAOS 2.6.0 to 2.8.1 are not used for that: they
-/// take a key for absent that was removed and written again in one transaction
-/// (DAOS-20232), before 2.8.1 they ignore conditions on akeys in some requests
-/// (DAOS-19258), and they can end the client (DAOS-19937) or an engine
-/// (DAOS-20014) when they are part of a transaction. The servers put the transactions of all clients in an
-/// order in which what each one read holds until its writes, and refuse a commit
-/// with `DER_TX_RESTART` when there is no place for it.
+/// This is how the crate makes the conditions of object updates and punches and
+/// [`Kv::put_if_absent`](crate::Kv::put_if_absent). The conditional writes of
+/// DAOS 2.6.0 to 2.8.1 are not used for them: they take a key for absent that was
+/// removed and written again in one transaction (DAOS-20232), before 2.8.1 they
+/// ignore conditions on akeys in some requests (DAOS-19258), and they can end the
+/// client (DAOS-19937) or an engine (DAOS-20014) when they are part of a
+/// transaction. The servers put the transactions of all clients in an order in
+/// which what each one read holds until its writes, and refuse a commit with
+/// `DER_TX_RESTART` when there is no place for it.
 ///
 /// A failed close of the own transaction is not an error of the call: the
 /// answer of `f` is committed by then. The connection keeps the failure, and the

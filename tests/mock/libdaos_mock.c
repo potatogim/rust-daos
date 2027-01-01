@@ -1425,15 +1425,13 @@ static struct arrmeta arrays[MAX_OBJS];
 static struct txh     txs[MAX_TXS];
 
 /* What a transaction does to an array besides its records, applied at the
- * commit: a destroy drops the metadata, a create makes it (with the cell and
- * chunk size), any other change marks the epoch.
+ * commit: a destroy drops the metadata, any other change marks the epoch.
  * The array is named by container and object id; the table grows. */
 struct pend {
 	uint64_t tx;
 	int      cont;
 	uint64_t lo, hi;
 	int      destroy;
-	uint64_t cell, chunk; /* 0 unless created */
 };
 static struct pend *pends;
 static size_t       npends, cap_pends;
@@ -2255,6 +2253,25 @@ daos_obj_update(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dke
 	LOCKED(update_locked(oh, th, flags, dkey, nr, iods, sgls));
 }
 
+/* The sizes of array o, where libdaos keeps them: one value under the dkey 0 and
+ * the akey "0". NULL for other keys and when there is no array. */
+static const uint64_t *
+arr_sizes(const struct objh *o, const uint8_t *d, size_t dl, const uint8_t *a, size_t al)
+{
+	static uint64_t sizes[3]; /* under the lock */
+	const uint64_t  zero = 0;
+
+	if (otype(o->hi) != 11 || dl != 8 || memcmp(d, &zero, 8) || al != 1 || a[0] != '0')
+		return NULL;
+	struct arrmeta *m = a_find(o->cont, o->lo, o->hi, 0);
+	if (!m || !m->cell)
+		return NULL;
+	sizes[0] = 0xdaca55a9daca55a9;
+	sizes[1] = m->cell;
+	sizes[2] = m->chunk;
+	return sizes;
+}
+
 static int
 fetch_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey, unsigned nr,
 	     daos_iod_t *iods, d_sg_list_t *sgls)
@@ -2287,13 +2304,15 @@ fetch_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey, 
 		if ((flags & COND_AKEY_GET) && !r_committed(o->cont, o->lo, o->hi, d, dl, a, al))
 			return -DER_NONEXIST;
 		if (iod->iod_type == 1) {
-			struct rec *r = r_find(o->cont, o->lo, o->hi, d, dl, a, al, 1, 0);
-			iod->iod_size = r ? r->vlen : 0;
-			if (v && r) {
-				if (r->vlen > v->iov_buf_len)
+			struct rec *r   = r_find(o->cont, o->lo, o->hi, d, dl, a, al, 1, 0);
+			const void *val = r ? (const void *)r->val : arr_sizes(o, d, dl, a, al);
+			size_t      len = r ? r->vlen : val ? 24 : 0;
+			iod->iod_size   = len;
+			if (v && val) {
+				if (len > v->iov_buf_len)
 					out = -DER_REC2BIG;
 				else
-					memcpy(v->iov_buf, r->val, r->vlen);
+					memcpy(v->iov_buf, val, len);
 			}
 		} else if (iod->iod_type == 2) {
 			uint64_t off = 0, size = 0;
@@ -3130,17 +3149,6 @@ arr_room(void)
 	return 0;
 }
 
-/* A new entry for array o and transaction tx; arr_room() made room for it. */
-static struct pend *
-pend_add(struct objh *o, uint64_t tx)
-{
-	if (npends == cap_pends)
-		abort();
-	struct pend *p = &pends[npends++];
-	*p             = (struct pend){.tx = tx, .cont = o->cont, .lo = o->lo, .hi = o->hi};
-	return p;
-}
-
 /* Record a change of array o by transaction tx for its commit, once the
  * change was made; arr_room() made room for it before. */
 static void
@@ -3148,42 +3156,37 @@ arr_pend(struct objh *o, uint64_t tx, int destroy)
 {
 	for (size_t i = 0; i < npends; i++)
 		if (pends[i].tx == tx && pends[i].cont == o->cont && pends[i].lo == o->lo &&
-		    pends[i].hi == o->hi && pends[i].destroy == destroy && !pends[i].cell)
+		    pends[i].hi == o->hi && pends[i].destroy == destroy)
 			return;
-	pend_add(o, tx)->destroy = destroy;
+	if (npends == cap_pends)
+		abort();
+	pends[npends++] = (struct pend){
+	    .tx = tx, .cont = o->cont, .lo = o->lo, .hi = o->hi, .destroy = destroy};
 }
 
 static int
-array_create_locked(daos_handle_t coh, daos_obj_id_t oid, daos_handle_t th, uint64_t cell,
-		    uint64_t chunk, daos_handle_t *oh)
+array_create_locked(daos_handle_t coh, daos_obj_id_t oid, uint64_t cell, uint64_t chunk,
+		    daos_handle_t *oh)
 {
 	struct handle *c = h_find(coh.cookie, H_CONT);
-	struct objh   *o;
-	int            rc;
 
 	if (!c)
 		return -DER_NO_HDL;
 	if (otype(oid.hi) != 11 || !cell || !chunk)
 		return -DER_INVAL;
-	/* As in a program for the servers of today: without a transaction they
-	 * can miss the sizes of an array and replace them (DAOS-20232). */
-	if (!th.cookie) {
-		fprintf(stderr, "daos_array_create: called without a transaction\n");
-		abort();
-	}
-	struct arrmeta *m = a_find(c->cont, oid.lo, oid.hi, 0);
-	if (m && m->cell)
-		return -DER_EXIST;
-	if ((rc = obj_open_kind(coh, oid, OO_RW, oh, K_ARRAY, cell, chunk)))
+	/* As in libdaos the object is opened first, and not for writing in a
+	 * container that is open for reading. */
+	int rc = obj_open_kind(coh, oid, OO_RW, oh, K_ARRAY, cell, chunk);
+	if (rc)
 		return rc;
-	if ((rc = data_check(*oh, th, 1, &o)) || (rc = arr_room())) {
+	struct arrmeta *m = a_find(c->cont, oid.lo, oid.hi, 1);
+	if (m->cell) {
 		o_find(oh->cookie)->used = 0;
 		c->users--;
-		return rc;
+		return -DER_EXIST;
 	}
-	struct pend *p = pend_add(o, th.cookie);
-	p->cell        = cell;
-	p->chunk       = chunk;
+	m->cell  = cell;
+	m->chunk = chunk;
 	return 0;
 }
 
@@ -3194,7 +3197,12 @@ daos_array_create(daos_handle_t coh, daos_obj_id_t oid, daos_handle_t th, uint64
 	MOCK_ENTER("daos_array_create");
 	if (ev || !oh)
 		return -DER_INVAL;
-	LOCKED(array_create_locked(coh, oid, th, cell, chunk, oh));
+	/* The servers can let two transactions create the same array. */
+	if (th.cookie) {
+		fprintf(stderr, "daos_array_create: called in a transaction\n");
+		abort();
+	}
+	LOCKED(array_create_locked(coh, oid, cell, chunk, oh));
 }
 
 static int
@@ -3681,11 +3689,8 @@ pd_end(uint64_t tx, int commit)
 			i++;
 			continue;
 		}
-		struct arrmeta *m = commit ? a_find(p->cont, p->lo, p->hi, p->cell != 0) : NULL;
-		if (m && p->cell) {
-			m->cell  = p->cell;
-			m->chunk = p->chunk;
-		} else if (m && p->destroy)
+		struct arrmeta *m = commit ? a_find(p->cont, p->lo, p->hi, 0) : NULL;
+		if (m && p->destroy)
 			m->used = 0;
 		else if (m)
 			m->epoch = ++epoch_now;
@@ -3702,20 +3707,6 @@ tx_fail_locked(struct txh *t, daos_handle_t th, int rc)
 			r_drop(&recs[i]);
 	pd_end(th.cookie, 0);
 	t->status = rc == -DER_TX_RESTART ? TXS_FAILED : TXS_ABORTED;
-}
-
-/* Another transaction created an array first that this one creates as well. */
-static int
-tx_conflicts(uint64_t tx)
-{
-	for (size_t i = 0; i < npends; i++) {
-		struct pend    *p = &pends[i];
-		struct arrmeta *m =
-		    p->tx == tx && p->cell ? a_find(p->cont, p->lo, p->hi, 0) : NULL;
-		if (m && m->cell)
-			return 1;
-	}
-	return 0;
 }
 
 /* op: 0 commit, 1 abort, 2 restart, 3 close */
@@ -3739,10 +3730,6 @@ tx_end_locked(daos_handle_t th, int op)
 		return -DER_NO_PERM;
 	if (op == 2 && t->status != TXS_FAILED)
 		return -DER_NO_PERM;
-	if (op == 0 && tx_conflicts(th.cookie)) {
-		tx_fail_locked(t, th, -DER_TX_RESTART);
-		return -DER_TX_RESTART;
-	}
 	for (int i = 0; i < MAX_RECS; i++) {
 		struct rec *r = &recs[i];
 		if (!r->used || r->tx != th.cookie)

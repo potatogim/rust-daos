@@ -1915,10 +1915,10 @@ fn threads_on_one_file() {
 // ---------------------------------------------------------------------------
 // libdaos layer
 
-use daos::cont::{ContainerCreate, Layout};
+use daos::cont::{ContainerCreate, ContainerOptions, Layout};
 use daos::obj::{u64_key, ClassHints, ObjectClass, ObjectType, OpenMode};
 use daos::tx::TxMode;
-use daos::{Container, Pool};
+use daos::{Access, Container, Pool};
 
 fn new_oid(c: &Container, t: ObjectType) -> daos::ObjectId {
     c.oid_allocator()
@@ -2371,30 +2371,54 @@ fn committed_reads_through_the_library() {
     array_sizes_in_transactions(&c, &a);
     transactions_of_destroy_and_record_akeys(&c);
     an_array_created_by_two_threads(&c);
+    an_array_in_a_container_open_for_reading(&c);
+    drop((o, kv, a));
+    c.close(T).unwrap();
 }
 
-/// Two threads that both found no array create it: the commit of the second one
-/// is asked for a restart, and the call finds the array of the first one then.
+/// Refused, and no array is there afterwards.
+fn an_array_in_a_container_open_for_reading(c: &Container) {
+    let options = ContainerOptions::new("pool", "t").access(Access::ReadOnly);
+    let reader = Container::open_with(&options).unwrap();
+    let id = new_oid(c, ObjectType::Array);
+    let e = reader.array_create(id, 1, 64).unwrap_err();
+    assert_eq!(e.der().unwrap().name(), "DER_NO_PERM");
+    for c in [&reader, c] {
+        let r = c.array_open(id, OpenMode::ReadOnly).map(drop);
+        assert!(matches!(&r, Err(e) if e.is_not_found()), "{r:?}");
+    }
+    c.array_create(id, 1, 64).unwrap();
+    let e = reader.array_create(id, 1, 64).unwrap_err();
+    assert!(e.is_already_exists(), "{e}");
+}
+
+/// Two threads that both looked and found no array create it: the library refuses
+/// the second one. No transaction is made, and no object stays open.
 fn an_array_created_by_two_threads(c: &Container) {
     let ctl = MockCtl::open(MockVariant::Full);
     let id = new_oid(c, ObjectType::Array);
-    let commits = ctl.calls("daos_tx_commit");
-    let restarts = ctl.calls("daos_tx_restart");
-    ctl.set_hold("daos_tx_commit", true);
+    let open = ctl.live_objs();
+    let looks = ctl.calls("daos_obj_fetch");
+    let creates = ctl.calls("daos_array_create");
+    let transactions = ctl.calls("daos_tx_open");
+    ctl.set_hold("daos_array_create", true);
     let made = thread::scope(|s| {
         let create = |cell| s.spawn(move || c.array_create(id, cell, 64).map(|a| a.cell_size()));
         let threads = [create(1), create(8)];
-        let both = wait_for(|| ctl.calls("daos_tx_commit") == commits + 2);
-        ctl.set_hold("daos_tx_commit", false);
+        let both = wait_for(|| ctl.calls("daos_array_create") == creates + 2);
+        let looked = ctl.calls("daos_obj_fetch") - looks;
+        ctl.set_hold("daos_array_create", false);
         let made = threads.map(|t| t.join().unwrap());
-        assert!(both, "the two calls did not meet at the commit");
+        assert!(both, "the two calls did not meet in the library");
+        assert_eq!(looked, 2);
         made
     });
     let cell = match &made {
         [Ok(cell), Err(e)] | [Err(e), Ok(cell)] if e.is_already_exists() => *cell,
         r => panic!("{r:?}"),
     };
-    assert_eq!(ctl.calls("daos_tx_restart"), restarts + 1);
+    assert_eq!(ctl.calls("daos_tx_open"), transactions);
+    assert_eq!(ctl.live_objs(), open);
     let a = c.array_open(id, OpenMode::ReadOnly).unwrap();
     assert_eq!(a.cell_size(), cell);
 }

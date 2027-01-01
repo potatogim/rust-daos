@@ -42,12 +42,10 @@
 //!
 //! A commit makes the changes of the transaction over what other threads and
 //! event queues stored meanwhile, or none of them when one is refused. Of the
-//! conflicts that make DAOS ask for a restart it finds two: the transaction
+//! conflicts that make DAOS ask for a restart it finds one: the transaction
 //! wrote something, and a key that a conditional fetch of it looked for is there
-//! at the commit and was not before, or the reverse; and it created an array that
-//! another one created first. The conditions of updates and punches,
-//! [`Kv::put_if_absent`](crate::Kv::put_if_absent) and
-//! [`Container::array_create`](crate::Container::array_create) rely on that.
+//! at the commit and was not before, or the reverse. The conditions of updates
+//! and punches and [`Kv::put_if_absent`](crate::Kv::put_if_absent) rely on that.
 //!
 //! A punched key is gone at once. The servers keep its history for some time,
 //! and can refuse the other kind of value or records of another size under the

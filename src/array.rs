@@ -38,10 +38,10 @@ use std::sync::Arc;
 
 use crate::conn::{require, ContConn, Native};
 use crate::cont::Container;
-use crate::error::{Error, Result};
+use crate::error::{DerCode, Error, Result};
 use crate::gate::Pass;
 use crate::handles::Kind;
-use crate::obj::{ObjInner, ObjectId, ObjectType, OpenMode};
+use crate::obj::{u64_key, ObjInner, ObjectId, ObjectType, OpenMode};
 use crate::sys::api::Group;
 use crate::sys::{self, d_iov_t, d_sg_list_t, daos_array_iod_t, daos_handle_t, daos_range_t};
 use crate::tx::{self, Tx};
@@ -661,10 +661,17 @@ impl Container {
     /// Create an array (`daos_array_create`) with `ObjectType::Array` id;
     /// cell and chunk size are stored in the object. Opened read-write.
     ///
-    /// `DER_EXIST` when the object is an array already. To find that out the
-    /// call makes a transaction, commits it, and starts again when DAOS asks
-    /// for a restart, as [`Container::transaction`] does; the `op` of its
-    /// errors can be that of a call for the transaction.
+    /// `DER_EXIST` when the object is an array already. When several callers
+    /// create an array at the same time, the first one that stores its sizes
+    /// determines them, and the others normally get `DER_EXIST`. After any other
+    /// error the array can exist: [`Container::array_open`] tells.
+    ///
+    /// The crate makes no transaction for this call, and it cannot join that of
+    /// the caller. It looks for stored sizes first and then makes the array.
+    ///
+    /// Do not remove the sizes and write them again through the object API while
+    /// an array is created. The call can miss them and replace them
+    /// (DAOS-20232).
     pub fn array_create(&self, oid: ObjectId, cell_size: u64, chunk_size: u64) -> Result<Array> {
         require(self.backend(), Group::Array)?;
         if oid.object_type() != Some(ObjectType::Array) {
@@ -673,33 +680,49 @@ impl Container {
             ));
         }
         check_cell_chunk(cell_size, chunk_size)?;
-        // libdaos stores the sizes under the condition that there are none.
-        // Without a transaction the servers judge that, and miss the sizes of
-        // an array that one transaction removed and wrote again (DAOS-20232).
-        // In a transaction libdaos looks for them with a fetch first, which
-        // names the akey and so does not harm an engine (DAOS-20014).
-        tx::within(None, &self.conn, |tx| {
-            let th = tx.handle_for(&self.conn, true)?;
-            let _pass = self.conn.enter()?;
-            let mut oh = daos_handle_t::default();
-            // SAFETY: live container handle; oid by value; a live transaction
-            // of the container; out-pointer to a local; ev NULL.
-            let rc = unsafe {
-                self.backend().daos_array_create(
-                    self.coh(),
-                    oid.raw(),
-                    th,
-                    cell_size,
-                    chunk_size,
-                    &mut oh,
-                    std::ptr::null_mut(),
-                )
-            };
-            tx::note(Some(tx), rc);
-            ok(&self.conn, "daos_array_create", rc)?;
-            // Closed when the commit fails.
-            Ok(self.array_from(oh, oid, cell_size, chunk_size))
-        })
+        // libdaos stores the sizes on the condition that there are none, which
+        // the servers normally judge. (For an erasure-code object whose parity is
+        // being rebuilt libdaos can make a transaction of the request.) They miss
+        // sizes that one transaction removed and wrote again (DAOS-20232), but a
+        // fetch finds them.
+        //
+        // No transaction around the two: libdaos does not make its own look for
+        // the sizes a part of the commit, so two callers could succeed. With a
+        // read of the sizes in the transaction, an engine of DAOS 2.8.1 can end
+        // during such commits.
+        if self.has_array_sizes(oid)? {
+            return Err(Error::daos("daos_array_create", -DerCode::EXIST.value()));
+        }
+        let _pass = self.conn.enter()?;
+        let mut oh = daos_handle_t::default();
+        // SAFETY: live container handle; oid by value; out-pointer to a
+        // local; ev NULL.
+        let rc = unsafe {
+            self.backend().daos_array_create(
+                self.coh(),
+                oid.raw(),
+                sys::DAOS_TX_NONE,
+                cell_size,
+                chunk_size,
+                &mut oh,
+                std::ptr::null_mut(),
+            )
+        };
+        ok(&self.conn, "daos_array_create", rc)?;
+        Ok(self.array_from(oh, oid, cell_size, chunk_size))
+    }
+
+    /// Whether the keys under which libdaos keeps the sizes of an array hold a
+    /// single value that is not empty. That of libdaos is three integers of 64
+    /// bits.
+    fn has_array_sizes(&self, oid: ObjectId) -> Result<bool> {
+        let object = self.object(oid, OpenMode::ReadOnly)?;
+        match object.get_single(None, &u64_key(0), b"0", &mut [0; 24]) {
+            Ok(found) => Ok(found.is_some()),
+            // Not the value of libdaos, and not for this call to replace.
+            Err(Error::BufferTooSmall { .. }) => Ok(true),
+            Err(e) => Err(e),
+        }
     }
 
     /// Open an array created with [`Container::array_create`]

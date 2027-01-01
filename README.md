@@ -358,10 +358,11 @@ fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
   undo it.
 - The conditional inserts of DAOS 2.6 and 2.8 can overwrite a value that exists:
   a key counts as absent for them after one transaction has removed it and
-  written it again. `Kv::put_if_absent`, `Container::array_create` and the
-  conditions of updates and punches in this crate do not depend on them from
-  0.2.2 on ([`Cond`][cond]). Other programs that write to the same objects can,
-  and so do earlier versions of this crate.
+  written it again. `Kv::put_if_absent` and the conditions of updates and punches
+  in this crate do not depend on them from 0.2.2 on ([`Cond`][cond]), and
+  `Container::array_create` looks for the array before it makes such a request.
+  Other programs that write to the same objects can depend on them, and so do
+  earlier versions of this crate.
 - `Container::transaction` runs its closure again when the transaction has to
   restart. Keep out of it what must not happen twice. An error with `op`
   `"daos_tx_close"` comes after a successful commit: the changes are stored.

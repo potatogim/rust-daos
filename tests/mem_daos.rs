@@ -1415,49 +1415,61 @@ fn updates_that_the_servers_refuse() {
     check_refused_updates(&c, &c.object(id, OpenMode::ReadWrite).unwrap());
 }
 
-/// An array is created in a transaction, once, and a failed commit leaves
-/// neither the array nor a handle.
+/// An array is created once, without a transaction. A call that fails before the
+/// sizes are stored leaves neither the array nor a handle.
 #[test]
 fn an_array_is_created_once() {
     let mem = backend();
     let c = cont(&mem, "objs");
     let (id, none) = (oid(&c, ObjectType::Array), oid(&c, ObjectType::Array));
-    mem.fail_next("daos_tx_commit", -2025);
     let a = c.array_create(id, 4, 16).unwrap();
-    assert_eq!(mem.calls("daos_array_create"), 2);
     a.write_at(None, 0, b"kept").unwrap();
     let e = c.array_create(id, 1, 64).unwrap_err();
     assert!(e.is_already_exists(), "{e}");
     let a = c.array_open(id, OpenMode::ReadOnly).unwrap();
     assert_eq!((a.cell_size(), a.chunk_size()), (4, 16));
-    mem.fail_next("daos_tx_commit", -1007);
-    assert_eq!(
-        c.array_create(none, 1, 64)
-            .unwrap_err()
-            .der()
-            .unwrap()
-            .value(),
-        1007
-    );
-    assert!(c
-        .array_open(none, OpenMode::ReadOnly)
-        .unwrap_err()
-        .is_not_found());
-    // Another call creates the array between the look and the commit.
+    for op in ["daos_obj_open", "daos_obj_fetch", "daos_array_create"] {
+        mem.fail_next(op, -1007);
+        let e = c.array_create(none, 1, 64).unwrap_err();
+        assert_eq!(e.der().unwrap().value(), 1007, "{op}");
+        let r = c.array_open(none, OpenMode::ReadOnly);
+        assert!(matches!(&r, Err(e) if e.is_not_found()), "{op}: {r:?}");
+    }
+    // A container that is open for reading.
+    let options = ContainerOptions::new("pool", "objs").access(Access::ReadOnly);
+    let reader = Container::open_mock(mem.clone(), &options).unwrap();
+    let e = reader.array_create(none, 1, 64).unwrap_err();
+    assert_eq!(e.der().unwrap().name(), "DER_NO_PERM");
+    let r = c.array_open(none, OpenMode::ReadOnly);
+    assert!(matches!(&r, Err(e) if e.is_not_found()), "{r:?}");
+    drop((r, reader));
+    // Another call creates the array between the look and the request.
     let id = oid(&c, ObjectType::Array);
-    let pause = mem.pause_next("daos_tx_commit");
+    let pause = mem.pause_next("daos_array_create");
     let late = thread::scope(|s| {
         let late = s.spawn(|| c.array_create(id, 1, 64).map(|a| a.cell_size()));
-        let entered = pause.wait_entered(T);
+        if !pause.wait_entered(T) {
+            pause.release();
+            panic!("the first call never came to its request");
+        }
         let first = c.array_create(id, 4, 16).map(|a| a.cell_size());
         pause.release();
-        assert!(entered, "the first call never came to its commit");
         assert_eq!(first.unwrap(), 4);
         late.join().unwrap()
     });
     assert!(matches!(&late, Err(e) if e.is_already_exists()), "{late:?}");
     let a = c.array_open(id, OpenMode::ReadOnly).unwrap();
     assert_eq!((a.cell_size(), a.chunk_size()), (4, 16));
+    // A value under the keys of the sizes keeps the call from making an array.
+    for sizes in [&[1u8; 24][..], &[1; 25]] {
+        let id = oid(&c, ObjectType::Array);
+        let o = c.object(id, OpenMode::ReadWrite).unwrap();
+        o.put_single(None, &u64_key(0), b"0", sizes).unwrap();
+        let before = mem.calls("daos_array_create");
+        let e = c.array_create(id, 1, 64).unwrap_err();
+        assert!(e.is_already_exists(), "{e}");
+        assert_eq!(mem.calls("daos_array_create"), before);
+    }
     for _ in 0..50 {
         let id = oid(&c, ObjectType::Array);
         let start = std::sync::Barrier::new(4);
@@ -1483,6 +1495,7 @@ fn an_array_is_created_once() {
         let a = c.array_open(id, OpenMode::ReadOnly).unwrap();
         assert_eq!(made, [a.cell_size()]);
     }
+    assert_eq!(mem.calls("daos_tx_open"), 0);
     drop(a);
     c.close(Duration::from_secs(30)).unwrap();
 }
