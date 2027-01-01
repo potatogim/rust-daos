@@ -95,11 +95,12 @@ int mock_event_submit(const char *name, void *ev, int is_errno, int (*run)(void 
 		      void *arg);
 void mock_eq_note_sum(uint64_t sum);
 int mock_daos_initialized(void);
-int mock_cont_use(daos_handle_t poh, daos_handle_t coh, int delta, int *posix, int *rw);
+int mock_cont_mount(daos_handle_t poh, daos_handle_t coh, int flags, void *attr, size_t len,
+		    int (*refused)(const void *attr, int flags, int rw));
+void mock_cont_umount(daos_handle_t coh);
 int mock_cont_create(daos_handle_t poh, const char *label, void *prop, unsigned char *uuid,
 		     int posix);
 int mock_cont_dfs_attr_store(const unsigned char *uuid, const void *attr, size_t len);
-int mock_cont_dfs_attr_load(daos_handle_t coh, void *attr, size_t len);
 int mock_class_is_ec(unsigned ord);
 int mock_list_begin(void *anchor, int attaches, int dir);
 int mock_key_order(const void *a, size_t alen, const void *b, size_t blen);
@@ -151,8 +152,8 @@ der2errno(int rc)
 
 struct dfs {
 	int           ro;
-	daos_handle_t poh;
 	daos_handle_t coh;
+	dfs_attr_t    attr; /* of the container */
 };
 struct dfs_obj {
 	char     path[4096];
@@ -387,10 +388,21 @@ mock_last_mount_flags(void)
 	return flags;
 }
 
+/* Whether a container with these attributes is not mounted with `flags`. */
+static int
+mount_refused(const void *attr, int flags, int rw)
+{
+	if ((flags & O_ACCMODE) == O_RDWR && !rw)
+		return EPERM;
+	if ((((const dfs_attr_t *)attr)->da_mode & DFS_BALANCED) && !(flags & DFS_BALANCED))
+		return EPERM;
+	return 0;
+}
+
 int
 dfs_mount(daos_handle_t poh, daos_handle_t coh, int flags, dfs_t **dfs)
 {
-	int        posix = 0, rw = 0, rc;
+	int        rc;
 	dfs_attr_t attr;
 
 	ENTER("dfs_mount");
@@ -399,25 +411,13 @@ dfs_mount(daos_handle_t poh, daos_handle_t coh, int flags, dfs_t **dfs)
 		return EACCES;
 	if (!dfs)
 		return EINVAL;
-	rc = mock_cont_use(poh, coh, 0, &posix, &rw);
+	rc = mock_cont_mount(poh, coh, flags, &attr, sizeof(attr), mount_refused);
 	if (rc)
 		return rc;
-	if (!posix)
-		return EINVAL;
-	if ((flags & O_ACCMODE) == O_RDWR && !rw)
-		return EPERM;
-	rc = mock_cont_dfs_attr_load(coh, &attr, sizeof(attr));
-	if (rc)
-		return rc;
-	if ((attr.da_mode & DFS_BALANCED) && !(flags & DFS_BALANCED))
-		return EPERM;
-	rc = mock_cont_use(poh, coh, 1, NULL, NULL);
-	if (rc)
-		return rc;
-	*dfs        = calloc(1, sizeof(**dfs));
-	(*dfs)->ro  = (flags & O_ACCMODE) == O_RDONLY;
-	(*dfs)->poh = poh;
-	(*dfs)->coh = coh;
+	*dfs         = calloc(1, sizeof(**dfs));
+	(*dfs)->ro   = (flags & O_ACCMODE) == O_RDONLY;
+	(*dfs)->coh  = coh;
+	(*dfs)->attr = attr;
 	pthread_mutex_lock(&lock);
 	last_mount_flags = flags;
 	pthread_mutex_unlock(&lock);
@@ -453,7 +453,7 @@ dfs_umount(dfs_t *dfs)
 	EVENT();
 	if (!dfs)
 		return EINVAL;
-	mock_cont_use(dfs->poh, dfs->coh, -1, NULL, NULL);
+	mock_cont_umount(dfs->coh);
 	free(dfs);
 	return 0;
 }
@@ -1472,6 +1472,7 @@ dfs_query(dfs_t *dfs, dfs_attr_t *attr)
 	EVENT();
 	if (!dfs || !attr)
 		return EINVAL;
-	return mock_cont_dfs_attr_load(dfs->coh, attr, sizeof(*attr));
+	*attr = dfs->attr;
+	return 0;
 }
 #endif

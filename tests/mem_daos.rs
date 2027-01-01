@@ -11,8 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{
-    check_akey_listing_in_a_transaction, check_conditional_punches, check_conditions,
-    check_one_value, check_other_kind, check_reads_of_the_other_kind, check_refused_updates,
+    check_a_punch_of_cells, check_after_a_forced_destroy, check_akey_listing_in_a_transaction,
+    check_conditional_punches, check_conditions, check_one_value, check_other_kind,
+    check_reads_of_the_other_kind, check_refused_updates, check_the_last_cells,
 };
 use daos::array::ArrayRange;
 use daos::cont::{ContainerCreate, ContainerOptions, Layout, RedundancyLevel};
@@ -43,6 +44,20 @@ fn oid(c: &Container, ty: ObjectType) -> ObjectId {
 }
 
 // -- pools and containers -------------------------------------------------------
+
+#[test]
+fn handles_after_a_forced_destroy() {
+    let mem = backend();
+    let pool = Pool::connect_mock(mem.clone(), &PoolOptions::new("pool")).unwrap();
+    let posix = ContainerCreate::new().layout(Layout::Posix);
+    pool.create_container(&posix.chunk_size(4 << 20).label("forced"))
+        .unwrap();
+    let c = cont(&mem, "forced");
+    let id = oid(&c, ObjectType::MultiHashed);
+    let uuid = c.uuid().to_string();
+    check_after_a_forced_destroy(c, id, || pool.destroy_container(&uuid, true).unwrap());
+    assert_eq!(pool.list_containers().unwrap().len(), 0);
+}
 
 #[test]
 fn pool_query_and_targets() {
@@ -1488,6 +1503,14 @@ fn updates_that_the_servers_refuse() {
     check_refused_updates(&c, &c.object(id, OpenMode::ReadWrite).unwrap());
 }
 
+#[test]
+fn a_punch_of_cells_leaves_other_dkeys() {
+    let mem = backend();
+    let c = cont(&mem, "objs");
+    check_a_punch_of_cells(&c, oid(&c, ObjectType::Array));
+    check_the_last_cells(&c, || oid(&c, ObjectType::Array));
+}
+
 /// An array is created once, without a transaction. A call that fails before the
 /// sizes are stored leaves neither the array nor a handle.
 #[test]
@@ -1716,16 +1739,20 @@ fn conditional_changes_are_transactions() {
             assert_eq!(mem.open_transactions(), 0);
         }
         // An error of any step changes nothing and leaves no transaction. An
-        // insert has looked for the dkey once before.
-        let before = u32::from(op == "daos_obj_update");
+        // insert has looked for the dkey once before, and then looks for a single value
+        // and for records. A punch looks for each akey.
+        let insert = op == "daos_obj_update";
+        let second = u32::from(insert || op == "daos_obj_punch_akeys");
         let look = match op {
             "daos_kv_put" => "daos_kv_get",
             _ => "daos_obj_fetch",
         };
+        let last = if insert { 2 } else { second };
         for (step, skip) in [
             ("daos_tx_open", 0),
             (look, 0),
-            (look, before),
+            (look, second),
+            (look, last),
             (op, 0),
             ("daos_tx_commit", 0),
         ] {
@@ -1733,7 +1760,7 @@ fn conditional_changes_are_transactions() {
             mem.fail_nth(step, skip, -1011, 1);
             let opens = mem.calls("daos_tx_open");
             let r = call(None);
-            let opened = step != look || skip == before;
+            let opened = step != look || !insert || skip > 0;
             assert_eq!(mem.calls("daos_tx_open") > opens, opened, "{op}, {step}");
             assert!(
                 matches!(&r, Err(Error::Daos { op, code, .. }) if *op == step && code.value() == 1011),
@@ -1743,10 +1770,12 @@ fn conditional_changes_are_transactions() {
             let there = (
                 o.single_size(None, b"u", b"a").unwrap(),
                 o.single_size(None, b"d", b"a").unwrap(),
+                o.single_size(None, b"e", b"a").unwrap(),
                 o.single_size(None, b"e", b"b").unwrap(),
                 kv.size(None, "k").unwrap(),
             );
-            assert_eq!(there, (None, Some(1), Some(1), None), "{op}, {step}");
+            let want = (None, Some(1), Some(1), Some(1), None);
+            assert_eq!(there, want, "{op}, {step}");
         }
         // In a transaction of the caller there is no other one, and one that
         // cannot write is refused before a request.
@@ -3405,15 +3434,20 @@ fn commit_after_the_container_handle_is_gone_stores_nothing() {
     assert_eq!(ro.get(None, "k").unwrap(), None);
 }
 
-/// A transaction without a write has nothing to send: its commit succeeds
-/// also after the servers forgot the container handle.
+/// A transaction without a read or write has nothing to send: its commit succeeds
+/// also after the servers forgot the container handle. One with reads sends them.
 #[test]
-fn commit_without_writes_succeeds_after_the_container_handle_is_gone() {
+fn an_empty_commit_succeeds_after_the_container_handle_is_gone() {
     let mem = backend();
     let c = cont(&mem, "txempty");
-    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    let id = oid(&c, ObjectType::KvHashed);
+    let kv = c.kv(id, OpenMode::ReadWrite).unwrap();
+    let mut empty = c.tx(TxMode::ReadWrite).unwrap();
+    let mut reads = c.tx(TxMode::ReadWrite).unwrap();
+    assert_eq!(kv.get(Some(&reads), "k").unwrap(), None);
     mem.evict_container_handles();
-    tx.commit().unwrap();
+    empty.commit().unwrap();
+    assert!(reads.commit().unwrap_err().is_no_handle());
 }
 
 /// libdaos state rules (abort only while open, restart only after a
@@ -3642,8 +3676,13 @@ fn other_writes_after_a_commit_are_refused() {
         assert!(tx.commit().unwrap_err().is_tx_restart());
         tx.restart().unwrap();
         let made = mem.calls(then.0);
+        // What the crate reads through a handle before it writes.
+        let reads =
+            || ["daos_kv_get", "daos_obj_fetch", "daos_array_get_size"].map(|op| mem.calls(op));
+        let before = reads();
         let r = then.1(&tx);
         assert_eq!(mem.calls(then.0) - made, u64::from(good), "{what}");
+        assert!(good || reads() == before, "{what}");
         if good {
             r.unwrap();
             tx.abort().unwrap();

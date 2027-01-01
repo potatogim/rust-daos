@@ -193,6 +193,9 @@ impl Node {
 struct MemMount {
     read_only: bool,
     coh: u64,
+    /// What the container was created with. A mount keeps it, also when the container is
+    /// destroyed.
+    attr: daos::PosixAttr,
     /// A move runs in a distributed transaction: every step or none.
     use_dtx: bool,
     /// This mount's copy of the defaults of the root directory (class and
@@ -1067,24 +1070,6 @@ impl MemDfs {
         }
     }
 
-    /// The creation attributes of the container under mount `dfs`.
-    ///
-    /// # Safety
-    ///
-    /// `dfs` is a mount of this backend.
-    unsafe fn container_attr(
-        &self,
-        dfs: *mut dfs_t,
-    ) -> std::result::Result<daos::PosixAttr, c_int> {
-        // SAFETY: a pointer this backend created.
-        let coh = unsafe { &*(dfs as *const MemMount) }.coh;
-        let mut d = self.daos.lock();
-        match d.container_of(daos_handle_t { cookie: coh }) {
-            Ok(c) => Ok(c.attr.clone()),
-            Err(_) => Err(libc::EINVAL),
-        }
-    }
-
     /// An environment variable as this backend sees it. Outside the unit
     /// tests no variable is set.
     fn variable(&self, name: &str) -> Option<Vec<u8>> {
@@ -1518,12 +1503,15 @@ impl MemDfs {
     /// The servers forget every open pool handle and the container handles
     /// opened on them, as after a pool eviction. The local records stay:
     /// afterwards data and query calls with such a handle return
-    /// `-DER_NO_HDL` and DFS calls on a mount over it `EINVAL`, while
-    /// `dfs_umount` returns 0, `daos_cont_close` returns `-DER_BUSY` as long
-    /// as objects of the container are open (else 0), and
-    /// `daos_pool_disconnect` returns `-DER_BUSY` as long as containers of
-    /// the pool are open (else 0). Handles opened afterwards are not
-    /// affected. Does nothing in a fork child.
+    /// `-DER_NO_HDL`, and DFS calls that need the servers return `EINVAL` on a
+    /// mount over it. What the mount or an open file keeps can still be read
+    /// ([`Dfs::attributes`](crate::Dfs::attributes),
+    /// [`File::layout`](crate::File::layout)). `dfs_umount` returns 0,
+    /// `daos_cont_close` returns `-DER_BUSY` as long as a mount or an open
+    /// object uses the handle (else 0), and `daos_pool_disconnect` returns
+    /// `-DER_BUSY` as long as containers of the pool are open (else 0).
+    /// Handles opened afterwards are not affected. Does nothing in a fork
+    /// child.
     pub fn evict_pool_handles(&self) {
         if self.stamp.check_cold().is_err() {
             return;
@@ -1556,6 +1544,14 @@ impl MemDfs {
     #[cfg(all(test, feature = "mock"))]
     pub(crate) fn change_pool_map(&self) {
         self.daos.lock().map_changes += 1;
+    }
+
+    /// The next `n` calls for the size of an array (`daos_array_get_size`,
+    /// `daos_array_stat`), without a transaction, go to servers that do not have the new
+    /// pool map yet.
+    #[cfg(all(test, feature = "mock"))]
+    pub(crate) fn old_servers(&self, n: u32) {
+        self.daos.lock().old_servers = n;
     }
 
     /// Everything that is stored now happened `secs` seconds earlier.
@@ -1913,7 +1909,8 @@ impl MemDfs {
     ) -> std::result::Result<(), c_int> {
         // SAFETY: pointers this backend created.
         let (m, o) = unsafe { (&*(dfs as *const MemMount), &*(obj as *const MemObj)) };
-        if m.read_only {
+        // SAFETY: as above.
+        if unsafe { self.mount_ro(dfs) }? {
             return Err(libc::EPERM);
         }
         if o.mode & sys::S_IFMT != sys::S_IFDIR {
@@ -3639,30 +3636,16 @@ unsafe impl Raw for MemDfs {
             if dfs.is_null() {
                 return libc::EINVAL;
             }
-            match self.daos.cont_use(Some(poh), coh, 0) {
-                Ok((true, ro)) => {
-                    if ro && flags & libc::O_ACCMODE == libc::O_RDWR {
-                        return libc::EPERM;
-                    }
-                }
-                Ok((false, _)) | Err(_) => return libc::EINVAL,
-            }
-            // A container created balanced is mounted balanced or not at
-            // all.
-            let created = match self.daos.lock().container_of(coh) {
-                Ok(c) => c.attr.mode,
-                Err(_) => return libc::EINVAL,
+            let attr = match self.daos.mount(poh, coh, flags) {
+                Ok(attr) => attr,
+                Err(rc) => return rc,
             };
             let balanced = sys::DFS_BALANCED;
-            if created & balanced as u32 != 0 && flags & balanced == 0 {
-                return libc::EPERM;
-            }
-            let _ = self.daos.cont_use(Some(poh), coh, 1);
             let read_only = flags & libc::O_ACCMODE == libc::O_RDONLY;
             // As libdfs: a container created balanced always uses DTX; on
             // one created relaxed the flag decides, and the variable
             // replaces that answer.
-            let use_dtx = created & balanced as u32 != 0
+            let use_dtx = attr.mode & balanced as u32 != 0
                 || crate::dfs::apply_bool_variable(
                     flags & balanced != 0,
                     self.variable("DFS_USE_DTX").as_deref(),
@@ -3679,6 +3662,7 @@ unsafe impl Raw for MemDfs {
                 *dfs = Box::into_raw(Box::new(MemMount {
                     read_only,
                     coh: coh.cookie,
+                    attr,
                     use_dtx,
                     root: Mutex::new(root),
                 })) as *mut dfs_t
@@ -3809,9 +3793,7 @@ unsafe impl Raw for MemDfs {
             }
             // SAFETY: created by dfs_mount above, unmounted once.
             let m = unsafe { Box::from_raw(dfs as *mut MemMount) };
-            let _ = self
-                .daos
-                .cont_use(None, daos_handle_t { cookie: m.coh }, -1);
+            self.daos.umount(m.coh);
             self.mounts.fetch_sub(1, Ordering::SeqCst);
             0
         })
@@ -3880,7 +3862,8 @@ unsafe impl Raw for MemDfs {
             return rc;
         }
         let ro = tri!(unsafe { self.mount_ro(dfs) });
-        let created = tri!(unsafe { self.container_attr(dfs) });
+        // SAFETY: a mount that this backend created.
+        let created = &unsafe { &*(dfs as *const MemMount) }.attr;
         if flags & libc::O_APPEND != 0 {
             return libc::ENOTSUP;
         }
@@ -4234,7 +4217,8 @@ unsafe impl Raw for MemDfs {
         if tri!(unsafe { self.mount_ro(dfs) }) {
             return libc::EPERM;
         }
-        let created = tri!(unsafe { self.container_attr(dfs) });
+        // SAFETY: a mount that this backend created.
+        let created = &unsafe { &*(dfs as *const MemMount) }.attr;
         let mut st = self.state.lock().unwrap();
         let dir = tri!(unsafe { Self::dir_of(parent) });
         let name = tri!(unsafe { Self::name_of(name) });
@@ -4460,11 +4444,11 @@ unsafe impl Raw for MemDfs {
             if let Some(rc) = self.enter("dfs_query") {
                 return rc;
             }
-            tri!(unsafe { self.mount_ro(dfs) });
-            if attr.is_null() {
+            if dfs.is_null() || attr.is_null() {
                 return libc::EINVAL;
             }
-            let created = tri!(unsafe { self.container_attr(dfs) });
+            // SAFETY: a mount that this backend created.
+            let created = &unsafe { &*(dfs as *const MemMount) }.attr;
             let mut out = dfs_attr_t::zeroed();
             out.da_mode = created.mode;
             out.da_chunk_size = created.chunk();
@@ -4818,7 +4802,8 @@ unsafe impl Raw for MemDfs {
             if obj.is_null() || info.is_null() {
                 return libc::EINVAL;
             }
-            let created = tri!(unsafe { self.container_attr(dfs) });
+            // SAFETY: a mount that this backend created.
+            let created = &unsafe { &*(dfs as *const MemMount) }.attr;
             // SAFETY: a pointer this backend created.
             let o = unsafe { &*(obj as *const MemObj) };
             let st = self.state.lock().unwrap();
@@ -4886,7 +4871,8 @@ unsafe impl Raw for MemDfs {
             if obj.is_null() {
                 return libc::EINVAL;
             }
-            let created = tri!(unsafe { self.container_attr(dfs) });
+            // SAFETY: a mount that this backend created.
+            let created = &unsafe { &*(dfs as *const MemMount) }.attr;
             if cid != 0 && crate::ObjectClass::from_id(cid).redundancy().is_none() {
                 return libc::EINVAL;
             }
@@ -4918,7 +4904,8 @@ unsafe impl Raw for MemDfs {
             if obj.is_null() {
                 return libc::EINVAL;
             }
-            let created = tri!(unsafe { self.container_attr(dfs) });
+            // SAFETY: a mount that this backend created.
+            let created = &unsafe { &*(dfs as *const MemMount) }.attr;
             // 0 stands for the chunk size of the container.
             let recorded = if csize == 0 { created.chunk() } else { csize };
             tri!(unsafe { self.record_default(dfs, obj, |n| n.def_chunk = recorded) });

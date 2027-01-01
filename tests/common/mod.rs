@@ -21,9 +21,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use daos::obj::{u64_key, Cond, Object, ObjectId, ObjectType, OpenMode, Recx};
+use daos::array::ArrayRange;
+use daos::obj::{
+    u64_key, ClassHints, Cond, Object, ObjectClass, ObjectId, ObjectType, OpenMode, Recx,
+};
 use daos::tx::TxMode;
-use daos::{Container, Error};
+use daos::{Container, Error, Tx};
 
 /// Exit status a case uses to report "skipped".
 pub const SKIP: i32 = 77;
@@ -1536,6 +1539,97 @@ impl MockCtl {
         th.cookie
     }
 
+    /// As [`MockCtl::raw_tx_open`], with `daos_tx_open_snap` for the snapshot `epoch`.
+    pub fn raw_tx_open_snap(&self, coh: u64, epoch: u64) -> u64 {
+        let f: unsafe extern "C" fn(
+            RawHandle,
+            u64,
+            *mut RawHandle,
+            *mut libc::c_void,
+        ) -> libc::c_int = self.sym("daos_tx_open_snap");
+        let mut th = RawHandle { cookie: 0 };
+        // SAFETY: the daos_tx_open_snap prototype; out-pointer to a local; ev NULL.
+        let rc = unsafe {
+            f(
+                RawHandle { cookie: coh },
+                epoch,
+                &mut th,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0);
+        th.cookie
+    }
+
+    /// Ask for the size of the value of `key` with `daos_kv_get` of the mock directly, on
+    /// KV handle `oh` in transaction `th`.
+    pub fn raw_kv_size(&self, oh: u64, th: u64, key: &std::ffi::CStr) -> i32 {
+        let f: unsafe extern "C" fn(
+            RawHandle,
+            RawHandle,
+            u64,
+            *const libc::c_char,
+            *mut u64,
+            *mut libc::c_void,
+            *mut libc::c_void,
+        ) -> libc::c_int = self.sym("daos_kv_get");
+        let (oh, th) = (RawHandle { cookie: oh }, RawHandle { cookie: th });
+        let (mut size, null) = (0, std::ptr::null_mut());
+        // SAFETY: the daos_kv_get prototype; the key and the size live through the call;
+        // no buffer and no event.
+        unsafe { f(oh, th, 0, key.as_ptr(), &mut size, null, null) }
+    }
+
+    /// Mount a container with `dfs_mount` of the mock directly and unmount it again.
+    /// Returns the errno of the mount.
+    pub fn raw_mount(&self, poh: u64, coh: u64) -> i32 {
+        type Dfs = *mut libc::c_void;
+        let mount: unsafe extern "C" fn(
+            RawHandle,
+            RawHandle,
+            libc::c_int,
+            *mut Dfs,
+        ) -> libc::c_int = self.sym("dfs_mount");
+        let umount: unsafe extern "C" fn(Dfs) -> libc::c_int = self.sym("dfs_umount");
+        let (poh, coh) = (RawHandle { cookie: poh }, RawHandle { cookie: coh });
+        let mut dfs = std::ptr::null_mut();
+        // SAFETY: the prototypes of these calls; an out-pointer to a local, and the mount
+        // that it gives is unmounted once.
+        unsafe {
+            let rc = mount(poh, coh, libc::O_RDWR, &mut dfs);
+            if rc == 0 {
+                assert_eq!(umount(dfs), 0);
+            }
+            rc
+        }
+    }
+
+    /// Call `daos_array_create` of the mock directly, for cells of one byte.
+    pub fn raw_array_create(&self, coh: u64, id: ObjectId) -> i32 {
+        #[repr(C)]
+        struct RawOid {
+            lo: u64,
+            hi: u64,
+        }
+        let f: unsafe extern "C" fn(
+            RawHandle,
+            RawOid,
+            RawHandle,
+            u64,
+            u64,
+            *mut RawHandle,
+            *mut libc::c_void,
+        ) -> libc::c_int = self.sym("daos_array_create");
+        let (coh, none) = (RawHandle { cookie: coh }, RawHandle { cookie: 0 });
+        let id = RawOid {
+            lo: id.lo,
+            hi: id.hi,
+        };
+        let mut oh = RawHandle { cookie: 0 };
+        // SAFETY: the daos_array_create prototype; out-pointer to a local; ev NULL.
+        unsafe { f(coh, id, none, 1, 64, &mut oh, std::ptr::null_mut()) }
+    }
+
     /// Call `daos_tx_commit`, `_abort`, `_restart` or `_close` of the mock
     /// directly on transaction `th`.
     pub fn raw_tx(&self, op: &str, th: u64) -> i32 {
@@ -2211,7 +2305,7 @@ pub fn check_reads_of_the_other_kind(c: &Container, ty: ObjectType, id: ObjectId
 
 /// An update of `o`, an object with akeys and without keys, that has an akey twice. The
 /// servers refuse it: at once, or in a transaction at its commit, which stores nothing.
-pub fn check_an_akey_twice(c: &Container, o: &Object) {
+fn check_an_akey_twice(c: &Container, o: &Object) {
     let two = [Recx::new(0, 2)];
     let name = |r: Result<(), Error>| r.unwrap_err().der().unwrap().name().to_string();
     for i in 0..3 {
@@ -2240,7 +2334,8 @@ pub fn check_refused_updates(c: &Container, o: &Object) {
     // Records of another size than those that are there, or that another writer
     // stored before the commit.
     o.write_records(None, b"d", b"a", 1, 0, b"one").unwrap();
-    let other_size = |tx, akey: &[u8]| o.write_records(tx, b"d", akey, 2, 8, b"22");
+    let other_size =
+        |tx: Option<&Tx<'_>>, akey: &[u8]| o.write_records(tx, b"d", akey, 2, 8, b"22");
     assert_eq!(name(other_size(None, b"a")), "DER_INVAL");
     let mut tx = c.tx(TxMode::ReadWrite).unwrap();
     o.put_single(Some(&tx), b"e", b"a", b"v").unwrap();
@@ -2248,12 +2343,189 @@ pub fn check_refused_updates(c: &Container, o: &Object) {
     o.write_records(None, b"d", b"b", 1, 0, b"one").unwrap();
     assert_eq!(name(tx.commit()), "DER_INVAL");
     tx.close().unwrap();
-    for akey in [b"a", b"b"] {
-        let mut b = *b"---";
-        o.read_records(None, b"d", akey, 1, 0, &mut b).unwrap();
-        assert_eq!(&b, b"one");
+    // Of both sizes in one transaction.
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    o.put_single(Some(&tx), b"e", b"a", b"v").unwrap();
+    for _ in 0..2 {
+        o.write_records(Some(&tx), b"d", b"c", 1, 0, b"one")
+            .unwrap();
     }
-    assert_eq!(o.dkeys().unwrap().count(), 1);
+    other_size(Some(&tx), b"c").unwrap();
+    assert_eq!(name(tx.commit()), "DER_INVAL");
+    tx.close().unwrap();
+    for (akey, stored) in [(b"a", b"one"), (b"b", b"one"), (b"c", b"---")] {
+        for (index, stored) in [(0, stored), (8, b"---")] {
+            let mut b = *b"---";
+            o.read_records(None, b"d", akey, 1, index, &mut b).unwrap();
+            assert_eq!(&b, stored, "{akey:?}, {index}");
+        }
+    }
+    let listed = |keys: daos::obj::KeyIter| {
+        let mut keys = keys.collect::<Result<Vec<_>, _>>().unwrap();
+        keys.sort();
+        keys
+    };
+    assert_eq!(listed(o.dkeys().unwrap()), [b"d"]);
+    assert_eq!(listed(o.akeys(b"d").unwrap()), [b"a", b"b"]);
+}
+
+/// A punch of cells of an array leaves what the object has under other dkeys. `id` is for
+/// a new array.
+pub fn check_a_punch_of_cells(c: &Container, id: ObjectId) {
+    let a = c.array_create(id, 1, 64).unwrap();
+    let o = c.object(id, OpenMode::ReadWrite).unwrap();
+    let keys = [7, 8].map(u64_key);
+    for key in &keys {
+        o.write_records(None, key, b"other", 1, 0, b"kept").unwrap();
+    }
+    for in_tx in [false, true] {
+        a.write_at(None, 0, b"cells").unwrap();
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        a.punch(in_tx.then_some(&tx), &[ArrayRange::new(0, 2)])
+            .unwrap();
+        tx.commit().unwrap();
+        tx.close().unwrap();
+        // A read leaves the bytes of a cell that is not there as they are.
+        let mut cells = *b"-----";
+        a.read_at(None, 0, &mut cells).unwrap();
+        assert_eq!(&cells, b"--lls", "{in_tx}");
+        for key in &keys {
+            let mut b = *b"----";
+            o.read_records(None, key, b"other", 1, 0, &mut b).unwrap();
+            assert_eq!(&b, b"kept", "{in_tx}, {key:?}");
+        }
+    }
+}
+
+/// The servers can keep the size of the cells of a chunk also when the array has been
+/// destroyed. In one with the same id and another cell size a write to this chunk then
+/// fails, in a transaction at the commit. `id` is for a new array.
+pub fn check_another_cell_size(c: &Container, id: ObjectId) {
+    let name = |r: Result<(), Error>| r.unwrap_err().der().unwrap().name();
+    let a = c.array_create(id, 1, 64).unwrap();
+    a.write_at(None, 0, b"x").unwrap();
+    a.destroy(None).unwrap();
+    let a = c.array_create(id, 2, 64).unwrap();
+    assert_eq!(name(a.write_at(None, 0, b"ab")), "DER_INVAL");
+    assert_eq!(name(a.set_size(None, 2)), "DER_INVAL");
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    a.write_at(Some(&tx), 0, b"ab").unwrap();
+    assert_eq!(name(tx.commit()), "DER_INVAL");
+    tx.close().unwrap();
+    assert_eq!(a.size(None).unwrap(), 0);
+}
+
+/// Arrays whose last chunk ends with the last possible cell lose their cells there when they
+/// get smaller. `id` gives ids for new arrays.
+pub fn check_the_last_cells(c: &Container, id: impl Fn() -> ObjectId) {
+    let last = u64::MAX - 1;
+    for in_tx in [false, true] {
+        for size in [0, 3, last] {
+            let what = format!("{size}, {in_tx}");
+            let a = c.array_create(id(), 1, 64).unwrap();
+            a.write_at(None, 0, b"cells").unwrap();
+            a.write_at(None, last - 1, b"xy").unwrap();
+            assert_eq!(a.size(None).unwrap(), u64::MAX, "{what}");
+            let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+            a.set_size(in_tx.then_some(&tx), size).unwrap();
+            tx.commit().unwrap();
+            tx.close().unwrap();
+            assert_eq!(a.size(None).unwrap(), size, "{what}");
+            let mut cells = *b"--";
+            a.read_at(None, last - 1, &mut cells).unwrap();
+            let kept = if size == last { b"x-" } else { b"--" };
+            assert_eq!(&cells, kept, "{what}");
+        }
+    }
+}
+
+/// What the handles of `c` can do after `destroy` has destroyed the container with force:
+/// they can be closed. `c` was created with a chunk size of 4 MiB, which is no default. `id`
+/// is for an object with akeys and without integer keys.
+pub fn check_after_a_forced_destroy(c: Container, id: ObjectId, destroy: impl FnOnce()) {
+    let o = c.object(id, OpenMode::ReadWrite).unwrap();
+    o.put_single(None, b"d", b"a", b"v").unwrap();
+    c.create_snapshot().unwrap();
+    let ids = c.oid_allocator();
+    let array_id = || {
+        ids.next(ObjectType::Array, ObjectClass::S1, ClassHints::default())
+            .unwrap()
+    };
+    let (array_id, new_array_id) = (array_id(), array_id());
+    c.array_create(array_id, 1, 64).unwrap().close().unwrap();
+    let mount = c.mount_dfs().unwrap();
+    let attributes = mount.attributes().unwrap();
+    assert_eq!(attributes.chunk_size, 4 << 20);
+    let t = Duration::from_secs(60);
+    let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+    o.put_single(Some(&tx), b"d", b"a", b"w").unwrap();
+    let mut reads = c.tx(TxMode::ReadWrite).unwrap();
+    o.get_single_vec(Some(&reads), b"d", b"a").unwrap();
+    let mut empty = c.tx(TxMode::ReadWrite).unwrap();
+    destroy();
+    let name = |r: Result<(), Error>| match r {
+        Ok(()) => "done".to_string(),
+        Err(e) => match e.der() {
+            Some(code) => code.to_string().split('(').next().unwrap().to_string(),
+            None => format!("errno {}", e.raw_os_error().unwrap()),
+        },
+    };
+    let ids = c.oid_allocator();
+    let new_id = ids.next(ObjectType::Array, ObjectClass::S1, ClassHints::default());
+    let got = [
+        // Calls that stay in this process.
+        ("object", name(c.object(id, OpenMode::ReadWrite).map(drop))),
+        ("transaction", name(c.tx(TxMode::ReadWrite).map(drop))),
+        ("empty commit", name(empty.commit())),
+        (
+            "attributes",
+            name(mount.attributes().map(|a| assert_eq!(a, attributes))),
+        ),
+        // Calls with data.
+        ("update", name(o.put_single(None, b"d", b"a", b"w"))),
+        ("fetch", name(o.get_single_vec(None, b"d", b"a").map(drop))),
+        ("commit", name(tx.commit())),
+        ("commit of reads", name(reads.commit())),
+        (
+            "array",
+            name(c.array_open(array_id, OpenMode::ReadOnly).map(drop)),
+        ),
+        (
+            "new array",
+            name(c.array_create(new_array_id, 1, 64).map(drop)),
+        ),
+        // Calls about the container.
+        ("id", name(new_id.map(drop))),
+        ("new snapshot", name(c.create_snapshot().map(drop))),
+        ("snapshots", name(c.list_snapshots().map(drop))),
+        ("probe", name(c.probe().map(drop))),
+        ("unmount", name(mount.close(t))),
+        ("mount", name(c.mount_dfs().map(drop))),
+    ];
+    let want = [
+        "done",
+        "done",
+        "done",
+        "done",
+        "DER_NO_HDL",
+        "DER_NO_HDL",
+        "DER_NO_HDL",
+        "DER_NO_HDL",
+        "DER_NO_HDL",
+        "DER_NO_HDL",
+        "DER_NONEXIST",
+        "DER_NONEXIST",
+        "DER_NONEXIST",
+        "DER_NONEXIST",
+        "done",
+        "errno 2",
+    ];
+    assert_eq!(got.clone().map(|(_, result)| result), want, "{got:?}");
+    for tx in [tx, reads, empty] {
+        tx.close().unwrap();
+    }
+    o.close().unwrap();
+    c.close(t).unwrap();
 }
 
 /// The akeys of an object that has one value for a dkey are listed in a

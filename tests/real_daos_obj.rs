@@ -1369,12 +1369,25 @@ fn a_key_with_the_other_kind_of_value_exists() {
     c.close(T).unwrap();
 }
 
+fn handles_after_a_forced_destroy() {
+    let (_e, pool) = setup();
+    let posix = ContainerCreate::new().layout(Layout::Posix);
+    let tc = TestCont::create(&pool, "", posix.chunk_size(4 << 20));
+    let c = tc.open();
+    let id = oid(&c, ObjectType::MultiHashed, ObjectClass::UNKNOWN);
+    check_after_a_forced_destroy(c, id, || tc.destroy().unwrap());
+}
+
 fn updates_that_the_servers_refuse() {
     let (_e, pool) = setup();
     let tc = TestCont::create(&pool, "", ContainerCreate::new());
     let c = tc.open();
     let id = oid(&c, ObjectType::MultiHashed, ObjectClass::UNKNOWN);
     check_refused_updates(&c, &c.object(id, OpenMode::ReadWrite).unwrap());
+    let array = || oid(&c, ObjectType::Array, ObjectClass::UNKNOWN);
+    check_a_punch_of_cells(&c, array());
+    check_another_cell_size(&c, array());
+    check_the_last_cells(&c, array);
     c.close(T).unwrap();
 }
 
@@ -2689,8 +2702,6 @@ fn transactions() {
     c.close(T).unwrap();
 }
 
-const SMALL: [u8; 16] = [9; 16];
-
 /// More restarts than any of these tests needs, so that none goes on for ever.
 fn at_most() -> TxOptions {
     TxOptions::new().max_restarts(100)
@@ -2704,11 +2715,15 @@ struct Written {
     a: Array,
     /// For reads and writes that make the transaction restart.
     other: Object,
-    large: Vec<u8>,
+    /// The number of runs. It gives the small and the large value of each run other bytes, so
+    /// that those of an earlier one would be noticed.
+    runs: std::cell::Cell<u8>,
+    bytes: Vec<u8>,
+    /// The write of the last run, other than the one to `other`, was refused.
+    refused: std::cell::Cell<bool>,
 }
 
-/// The single values, the last of them written by every run, the cells of the array and
-/// the records.
+/// The single values, the cells of the array and the records.
 type Stored = (Vec<Option<Vec<u8>>>, Vec<u8>, Vec<u8>);
 
 impl Written {
@@ -2728,9 +2743,14 @@ impl Written {
             a: c.array_create(oid(c, ObjectType::Array, ObjectClass::S1), 1, 1 << 16)
                 .unwrap(),
             other: object(),
-            large: pattern(1 << 20, 7),
+            runs: 0.into(),
+            bytes: pattern((1 << 20) + 255, 7),
+            refused: false.into(),
         };
-        w.o.put_single(None, b"old", b"a", b"v").unwrap();
+        for akey in [b"a", b"b"] {
+            w.o.put_single(None, b"old", akey, b"v").unwrap();
+        }
+        w.o.put_single(None, b"stays", b"a", b"v").unwrap();
         w.kv.put(None, "k", b"before").unwrap();
         w.a.write_at(None, 0, &[0xAA; 2 << 16]).unwrap();
         for dkey in [b"start", b"meets", b"later"] {
@@ -2739,24 +2759,38 @@ impl Written {
         w
     }
 
+    /// A small value of the last run.
+    fn small(&self) -> [u8; 16] {
+        [self.runs.get(); 16]
+    }
+
+    /// 1 MiB of the last run.
+    fn large(&self) -> &[u8] {
+        &self.bytes[usize::from(self.runs.get())..][..1 << 20]
+    }
+
+    fn next_run(&self) {
+        self.runs.set(self.runs.get().wrapping_add(1));
+    }
+
     fn write(&self, tx: &daos::Tx<'_>, name: &str) -> daos::Result<()> {
-        let (o, a, l) = (&self.o, &self.a, &self.large);
+        let (o, a, l) = (&self.o, &self.a, self.large());
         let two = o.update(b"n").single(b"b", b"1").single(b"c", b"2").tx(tx);
         let tx = Some(tx);
         match name {
-            "small" => o.put_single(tx, b"new", b"a", &SMALL),
+            "small" => o.put_single(tx, b"new", b"a", &self.small()),
             "4k" => o.put_single(tx, b"new", b"a", &l[..4096]),
             "8k" => o.put_single(tx, b"new", b"a", &l[..8192]),
             "large" => o.put_single(tx, b"new", b"a", l),
             "akey" => o.punch_akeys(tx, b"old", &[b"a"]),
             "dkey" => o.punch_dkeys(tx, &[b"old"]),
             "object" => o.punch(tx),
-            "kvput" => self.kv.put(tx, "k", &SMALL),
+            "kvput" => self.kv.put(tx, "k", &self.small()),
             "kvrm" => self.kv.remove(tx, "k"),
             "apunch" => a.punch(tx, &[ArrayRange::new(0, 16)]),
-            "asmall" => a.write_at(tx, 0, &SMALL),
+            "asmall" => a.write_at(tx, 0, &self.small()),
             "alarge" => a.write_at(tx, 0, &l[..1 << 16]),
-            "across" => a.write_at(tx, (1 << 16) - 8, &SMALL),
+            "across" => a.write_at(tx, (1 << 16) - 8, &self.small()),
             "size" => a.set_size(tx, (1 << 16) + 100),
             "two" => two.execute(),
             "records" => o.write_records(tx, b"n", b"r", 4, 0, l),
@@ -2773,32 +2807,37 @@ impl Written {
             single(b"n", b"b"),
             single(b"n", b"c"),
             self.other.get_single_vec(None, b"meets", b"a").unwrap(),
+            single(b"old", b"b"),
+            single(b"stays", b"a"),
         ];
-        let mut cells = vec![0; self.a.size(None).unwrap() as usize];
+        // The cells that are not there stay as they are here.
+        let mut cells = vec![b'-'; self.a.size(None).unwrap() as usize];
         self.a.read_at(None, 0, &mut cells).unwrap();
-        let mut records = vec![0; self.large.len()];
+        let mut records = vec![0; 1 << 20];
         self.o
             .read_records(None, b"n", b"r", 4, 0, &mut records)
             .unwrap();
         (values, cells, records)
     }
 
-    /// `before` with what a run with the write `name` stores.
+    /// `before` with what the last run stores, whose write is `name`.
     fn after(&self, before: &Stored, name: &str) -> Stored {
         let (mut values, mut cells, mut records) = before.clone();
-        let l = &self.large;
+        let (small, l) = (self.small(), self.large());
+        // Every run writes this one.
         values[5] = Some(b"mine".to_vec());
         match name {
-            "small" => values[0] = Some(SMALL.to_vec()),
+            "small" => values[0] = Some(small.to_vec()),
             "4k" => values[0] = Some(l[..4096].to_vec()),
             "8k" => values[0] = Some(l[..8192].to_vec()),
-            "large" => values[0] = Some(l.clone()),
-            "akey" | "dkey" => values[1] = None,
-            "kvput" => values[2] = Some(SMALL.to_vec()),
+            "large" => values[0] = Some(l.to_vec()),
+            "akey" => values[1] = None,
+            "dkey" => (values[1], values[6]) = (None, None),
+            "kvput" => values[2] = Some(small.to_vec()),
             "two" => (values[3], values[4]) = (Some(b"1".to_vec()), Some(b"2".to_vec())),
-            "apunch" => cells[..16].fill(0),
+            "apunch" => cells[..16].fill(b'-'),
             "alarge" => cells[..1 << 16].copy_from_slice(&l[..1 << 16]),
-            "across" => cells[(1 << 16) - 8..(1 << 16) + 8].copy_from_slice(&SMALL),
+            "across" => cells[(1 << 16) - 8..(1 << 16) + 8].copy_from_slice(&small),
             "records" => records.copy_from_slice(l),
             _ => panic!("{name}"),
         }
@@ -2808,8 +2847,12 @@ impl Written {
     /// One run of the transaction: a read, `name` and a value that is the same in
     /// every run.
     fn run(&self, tx: &daos::Tx<'_>, name: &str) -> daos::Result<()> {
+        self.next_run();
+        self.refused.set(false);
         self.other.get_single_vec(Some(tx), b"start", b"a")?;
-        self.write(tx, name)?;
+        let r = self.write(tx, name);
+        self.refused.set(r.is_err());
+        r?;
         self.other.put_single(Some(tx), b"meets", b"a", b"mine")
     }
 
@@ -2839,6 +2882,7 @@ impl Written {
                     continue;
                 }
                 Err(e) => {
+                    assert!(last && self.refused.get(), "{case}: run {n}: {e}");
                     tx.close().unwrap();
                     return Err(e);
                 }
@@ -2962,9 +3006,10 @@ fn other_writes_after_a_commit() {
     c.transaction_with(TxMode::ReadWrite, &at_most(), |tx| {
         let o = c.object(w.o.id(), OpenMode::ReadWrite)?;
         let other = c.object(w.other.id(), OpenMode::ReadWrite)?;
+        w.next_run();
         other.get_single_vec(Some(tx), b"start", b"a")?;
         o.get_single_vec(Some(tx), b"new", b"a")?;
-        o.put_single(Some(tx), b"new", b"a", &w.large)?;
+        o.put_single(Some(tx), b"new", b"a", w.large())?;
         other.put_single(Some(tx), b"meets", b"a", b"mine")?;
         written += 1;
         if written < 4 {
@@ -5305,6 +5350,10 @@ fn main() {
         case(
             "a_key_with_the_other_kind_of_value_exists",
             a_key_with_the_other_kind_of_value_exists,
+        ),
+        case(
+            "handles_after_a_forced_destroy",
+            handles_after_a_forced_destroy,
         ),
         case(
             "updates_that_the_servers_refuse",

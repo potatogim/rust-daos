@@ -131,6 +131,7 @@ use crate::error::{Error, Result};
 use crate::fork::Stamp;
 use crate::gate::{Check, Deadline, Final, Gate, Gated, Last, Pass};
 use crate::helper::Helper;
+use crate::layouts::Layouts;
 use crate::stats::Gauges;
 use crate::sys::api::{Group, Raw};
 use crate::sys::{self, daos_handle_t};
@@ -1276,6 +1277,8 @@ pub(crate) struct ContConn {
     pub(crate) mounts_gen: AtomicU64,
     /// Object, KV and array handles open on this container.
     pub(crate) handles: crate::handles::Table,
+    /// When these have to read before they write in a transaction.
+    pub(crate) layouts: Layouts,
     /// Transactions open on this container.
     pub(crate) transactions: AtomicUsize,
     /// The pool lease; `None` only after a close or release took it.
@@ -1356,6 +1359,7 @@ impl ContConn {
             mounts: Mutex::new(Vec::new()),
             mounts_gen: AtomicU64::new(0),
             handles: crate::handles::Table::default(),
+            layouts: Layouts::default(),
             transactions: AtomicUsize::new(0),
             poh: pool.poh,
             pool_name: pool.name.clone(),

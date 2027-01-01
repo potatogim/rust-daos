@@ -88,6 +88,11 @@ pub(super) struct DaosInner {
     next_uuid: u64,
     /// How often the pool map has changed.
     pub(super) map_changes: u32,
+    /// So many of the next calls for the size of an array, without a transaction, go to
+    /// servers that do not have the new pool map yet, and so the handle keeps its old
+    /// layout. `daos_array_stat` asks for the size in the same way. All other reads
+    /// compare the layout with the map of the client.
+    pub(super) old_servers: u32,
     pub(super) objs: super::objects::Objects,
 }
 
@@ -150,15 +155,19 @@ impl DaosInner {
             .is_some_and(|h| !h.evicted && self.pool_live(h.pool))
     }
 
+    /// The container of a call about it. The servers look for the container before they
+    /// look for its handle.
     pub(super) fn container_of(&mut self, coh: daos_handle_t) -> Result<&mut MemContainer, c_int> {
-        if !self.cont_live(coh.cookie) {
+        let h = self.conts.get(&coh.cookie).ok_or(-DER_NO_HDL)?;
+        let (uuid, evicted) = (h.container, h.evicted);
+        if !self.pool_live(h.pool) {
             return Err(-DER_NO_HDL);
         }
-        let uuid = self.conts.get(&coh.cookie).ok_or(-DER_NO_HDL)?.container;
-        self.containers
-            .iter_mut()
-            .find(|c| c.uuid == uuid)
-            .ok_or(-DER_NONEXIST)
+        match self.containers.iter_mut().find(|c| c.uuid == uuid) {
+            Some(_) if evicted => Err(-DER_NO_HDL),
+            Some(c) => Ok(c),
+            None => Err(-DER_NONEXIST),
+        }
     }
 }
 
@@ -344,38 +353,43 @@ impl Daos {
         0
     }
 
-    /// For dfs_mount/dfs_umount and object opens: check the pair and adjust
-    /// the user count. Returns (posix, read_only) or a negative DER code.
-    pub(super) fn cont_use(
+    /// The checks of dfs_mount, and the new mount as a user of its container handle, in one
+    /// step: nothing changes the container in between. Returns what the container was created
+    /// with, or an errno value.
+    pub(super) fn mount(
         &self,
-        poh: Option<daos_handle_t>,
+        poh: daos_handle_t,
         coh: daos_handle_t,
-        delta: isize,
-    ) -> Result<(bool, bool), c_int> {
+        flags: c_int,
+    ) -> Result<PosixAttr, c_int> {
         let mut d = self.lock();
-        let (pool, uuid, ro) = match d.conts.get(&coh.cookie) {
-            None => return Err(-DER_NO_HDL),
-            Some(c) => (c.pool, c.container, c.read_only),
+        let (posix, created) = match d.container_of(coh) {
+            Ok(c) => (c.posix, c.attr.clone()),
+            Err(rc) if rc == -DER_NONEXIST => return Err(libc::ENOENT),
+            Err(_) => return Err(libc::EINVAL),
         };
-        // A new user needs a handle the servers know; giving one back works
-        // on the local record.
-        if delta >= 0 && !d.cont_live(coh.cookie) {
-            return Err(-DER_NO_HDL);
-        }
-        if let Some(poh) = poh {
-            if pool != poh.cookie || !d.pools.contains_key(&poh.cookie) {
-                return Err(-DER_NO_HDL);
-            }
-        }
-        let posix = d
-            .containers
-            .iter()
-            .find(|c| c.uuid == uuid)
-            .map(|c| c.posix)
-            .ok_or(-DER_NONEXIST)?;
         let h = d.conts.get_mut(&coh.cookie).expect("checked above");
-        h.users = h.users.saturating_add_signed(delta);
-        Ok((posix, ro))
+        if h.pool != poh.cookie || !posix {
+            return Err(libc::EINVAL);
+        }
+        if h.read_only && flags & libc::O_ACCMODE == libc::O_RDWR {
+            return Err(libc::EPERM);
+        }
+        // A container created balanced is mounted balanced or not at all.
+        let balanced = sys::DFS_BALANCED;
+        if created.mode & balanced as u32 != 0 && flags & balanced == 0 {
+            return Err(libc::EPERM);
+        }
+        h.users += 1;
+        Ok(created)
+    }
+
+    /// A mount gives its container handle back. This works on the local record, also when
+    /// the container is gone.
+    pub(super) fn umount(&self, cookie: u64) {
+        if let Some(h) = self.lock().conts.get_mut(&cookie) {
+            h.users = h.users.saturating_sub(1);
+        }
     }
 
     /// Create a container. `posix` is given for a DFS create, whose
@@ -486,6 +500,14 @@ impl Daos {
         let c = d.containers.remove(i);
         if let Some(l) = c.label {
             d.destroyed.insert(l);
+        }
+        // With `force` handles can be left. To open an object or a transaction with them,
+        // or to close something, still works, because libdaos does not ask the servers.
+        // Calls for data return `DER_NO_HDL`, those about the container `DER_NONEXIST`,
+        // and a mount ENOENT.
+        d.objs.conts.remove(&c.uuid);
+        for h in d.conts.values_mut().filter(|h| h.container == c.uuid) {
+            h.evicted = true;
         }
         0
     }

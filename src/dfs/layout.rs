@@ -513,6 +513,45 @@ mod tests {
         assert_eq!(after.chunk_size, before.chunk_size);
     }
 
+    /// The servers forget the container handle before one of the setters. This one fails,
+    /// and what the mount and an open file keep can still be read.
+    #[test]
+    fn defaults_are_not_set_through_a_handle_that_is_gone() {
+        for setter in ["dfs_obj_set_oclass", "dfs_obj_set_chunk_size"] {
+            let mem = Arc::new(MemDfs::new());
+            let dfs = Dfs::connect_mock(mem.clone()).unwrap();
+            dfs.create_dir("/d").unwrap();
+            dfs.write("/f", b"x").unwrap();
+            let file = dfs.open("/f").unwrap();
+            let (attributes, layout) = (dfs.attributes().unwrap(), file.layout().unwrap());
+            let before = dfs.layout("/d").unwrap();
+            let wanted = defaults(Some(ObjectClass::RP_2G1), Some(8192));
+            let r = std::thread::scope(|s| {
+                let paused = mem.pause_next(setter);
+                let set = s.spawn(|| dfs.set_dir_defaults("/d", &wanted));
+                assert!(paused.wait_entered(std::time::Duration::from_secs(60)));
+                mem.evict_container_handles();
+                paused.release();
+                set.join().unwrap()
+            });
+            match r {
+                Err(Error::Dfs { op, errno, .. }) => {
+                    assert_eq!((op, errno), (setter, libc::EINVAL))
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(dfs.attributes().unwrap(), attributes);
+            assert_eq!(file.layout().unwrap(), layout);
+            // The containers of the stand-in have the same files.
+            let other = ConnectOptions::new("mock", "other");
+            let other = Dfs::connect_mock_with(mem.clone(), &other).unwrap();
+            let after = other.layout("/d").unwrap();
+            assert_eq!(after.chunk_size, before.chunk_size);
+            let first = setter == "dfs_obj_set_oclass";
+            assert_eq!(after.file_default_class == before.file_default_class, first);
+        }
+    }
+
     #[test]
     fn layout_follows_links_from_any_directory() {
         let mem = Arc::new(MemDfs::new());

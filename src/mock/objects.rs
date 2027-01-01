@@ -19,7 +19,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{c_char, c_int, CStr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use super::daos::{DaosInner, DER_EXIST, DER_INVAL, DER_NONEXIST, DER_NO_HDL, DER_NO_PERM};
 use super::listing::{self, Listings};
@@ -119,6 +120,21 @@ pub(super) struct ObjHandle {
     pub(super) kind: ObjKind,
     pub(super) cell: u64,
     pub(super) chunk: u64,
+    layout: Layout,
+}
+
+/// The layout of an open object: it is for the pool map after so many changes. The handle
+/// has it, and each transaction with a request of this handle, also when the handle was
+/// closed meanwhile.
+type Layout = Arc<AtomicU32>;
+
+/// What a commit needs to know of the pool map and the layouts.
+#[derive(Default)]
+struct Requests {
+    /// The pool map at the first request.
+    map: Option<u32>,
+    reads: Vec<Layout>,
+    writes: Vec<Layout>,
 }
 
 /// libdaos transaction states (`obj_tx.c`), as far as the mock needs them.
@@ -199,6 +215,7 @@ pub(super) struct TxHandle {
     /// What its conditional fetches looked for, and whether it was there.
     pub(super) looks: Vec<(Look, bool)>,
     pub(super) epoch: u64,
+    requests: Requests,
 }
 
 /// Object-side state, kept inside `DaosInner`.
@@ -467,9 +484,7 @@ impl DaosInner {
         kind: ObjKind,
         attr: Option<(u64, u64)>,
     ) -> c_int {
-        if !self.cont_live(coh.cookie) {
-            return -DER_NO_HDL;
-        }
+        // A local call, which does not notice that the servers forgot the handle.
         let (cont, cont_ro) = match self.conts.get(&coh.cookie) {
             None => return -DER_NO_HDL,
             Some(c) => (c.container, c.read_only),
@@ -481,6 +496,10 @@ impl DaosInner {
         let key = (oid.lo, oid.hi);
         let (mut cell, mut chunk) = attr.unwrap_or((0, 0));
         if kind == ObjKind::Array && attr.is_none() {
+            // This one reads the attributes of the array.
+            if !self.cont_live(coh.cookie) {
+                return -DER_NO_HDL;
+            }
             match self
                 .objs
                 .conts
@@ -506,6 +525,7 @@ impl DaosInner {
                 kind,
                 cell,
                 chunk,
+                layout: Arc::new(AtomicU32::new(self.map_changes)),
             },
         );
         if let Some(c) = self.conts.get_mut(&coh.cookie) {
@@ -529,9 +549,10 @@ impl DaosInner {
         0
     }
 
-    /// Common checks of a data call: handle, transaction, write permission.
+    /// Common checks of a data call: handle, transaction, write permission. A call
+    /// without a transaction and a read in one bring the layout of the handle up to date.
     fn data_call(
-        &self,
+        &mut self,
         oh: daos_handle_t,
         th: daos_handle_t,
         write: bool,
@@ -548,7 +569,50 @@ impl DaosInner {
                 }
             }
         }
-        Ok((h.cont, h.oid))
+        let (found, layout) = ((h.cont, h.oid), h.layout.clone());
+        let now = self.map_changes;
+        // The reads of a snapshot are not a part of the transaction in libdaos.
+        let tx = self.objs.txs.get_mut(&th.cookie);
+        if let Some(t) = tx.filter(|t| t.snapshot.is_none()) {
+            let r = &mut t.requests;
+            // libdaos compares the map with that of the first request.
+            if r.map.is_some_and(|map| map != now) {
+                self.tx_commit_failed(th, -DER_TX_RESTART);
+                return Err(-DER_TX_RESTART);
+            }
+            r.map = Some(now);
+            if write {
+                r.writes.push(layout);
+                return Ok(found);
+            }
+            r.reads.push(layout.clone());
+        }
+        layout.store(now, Ordering::Relaxed);
+        Ok(found)
+    }
+
+    /// Whether the commit of `th` asks for a restart because the pool map has changed, or
+    /// a layout is not for this map. With reads, another map than that of the first request
+    /// is enough, and no handle gets a new layout. Otherwise one does, as in libdaos: that
+    /// of the last read, or of the first write when there is no read.
+    fn old_layout(&mut self, th: daos_handle_t) -> bool {
+        let now = self.map_changes;
+        let r = match self.objs.txs.get(&th.cookie) {
+            Some(t) if t.status == TxStatus::Open && self.cont_live(t.coh) => &t.requests,
+            _ => return false,
+        };
+        let other_map = r.map.is_some_and(|map| map != now);
+        if other_map && !r.reads.is_empty() {
+            return true;
+        }
+        let old = |l: &Layout| l.load(Ordering::Relaxed) != now;
+        if !other_map && !r.reads.iter().chain(&r.writes).any(old) {
+            return false;
+        }
+        if let Some(l) = r.reads.last().or(r.writes.first()) {
+            l.store(now, Ordering::Relaxed);
+        }
+        true
     }
 
     pub(super) unsafe fn obj_update(
@@ -1554,7 +1618,13 @@ impl DaosInner {
         set: Option<u64>,
     ) -> Result<(u64, u64), c_int> {
         self.array_handle(oh)?;
+        let layout = self.obj_handle(oh)?.layout.clone();
+        let had = layout.load(Ordering::Relaxed);
         let (cont, oid) = self.data_call(oh, th, set.is_some())?;
+        if set.is_none() && th.cookie == 0 && self.old_servers > 0 {
+            self.old_servers -= 1;
+            layout.store(had, Ordering::Relaxed);
+        }
         match set {
             Some(n) => {
                 let (cell, chunk) = {
@@ -1644,8 +1714,8 @@ impl DaosInner {
     // -- ids -------------------------------------------------------------------
 
     pub(super) fn alloc_oids(&mut self, coh: daos_handle_t, num: u64, out: *mut u64) -> c_int {
-        let cont = match self.cont_uuid(coh) {
-            Ok(c) => c,
+        let cont = match self.container_of(coh) {
+            Ok(c) => c.uuid,
             Err(rc) => return rc,
         };
         let s = self.objs.conts.entry(cont).or_default();
@@ -1671,9 +1741,10 @@ impl DaosInner {
             0,
             "DAOS_TF_ZERO_COPY must never be passed"
         );
-        let cont = match self.cont_uuid(coh) {
-            Ok(c) => c,
-            Err(rc) => return rc,
+        // A local call, which does not notice that the servers forgot the handle.
+        let cont = match self.conts.get(&coh.cookie) {
+            Some(c) => c.container,
+            None => return -DER_NO_HDL,
         };
         if let Some(e) = snapshot {
             let has = self
@@ -1699,6 +1770,7 @@ impl DaosInner {
                 writes: HashMap::new(),
                 looks: Vec::new(),
                 epoch,
+                requests: Requests::default(),
             },
         );
         // SAFETY: out-pointer from the caller.
@@ -1709,16 +1781,19 @@ impl DaosInner {
     /// What a commit makes of the objects that others changed meanwhile, or
     /// the error of one that the servers refuse.
     ///
-    /// An open transaction with changes sends them at the commit: through a
+    /// An open transaction with reads or changes sends them at the commit: through a
     /// container handle the servers forgot that fails. One without changes is
-    /// taken as committed here; DAOS checks the reads of such a one as well.
+    /// taken as committed after that; DAOS checks the reads of such a one as well.
     fn commit_check(&self, th: daos_handle_t) -> Result<Store, c_int> {
         let t = match self.objs.txs.get(&th.cookie) {
-            Some(t) if t.status == TxStatus::Open && !t.writes.is_empty() => t,
+            Some(t) if t.status == TxStatus::Open && t.requests.map.is_some() => t,
             _ => return Ok(Store::new()),
         };
         if !self.cont_live(t.coh) {
             return Err(-DER_NO_HDL);
+        }
+        if t.writes.is_empty() {
+            return Ok(Store::new());
         }
         let objects = self.objs.conts.get(&t.cont).map(|c| &c.objects);
         let now = |oid: &(u64, u64)| objects.and_then(|m| m.get(oid));
@@ -1753,6 +1828,10 @@ impl DaosInner {
     pub(super) fn tx_end(&mut self, th: daos_handle_t, op: &str) -> c_int {
         let mut merged = Store::new();
         if op == "commit" {
+            if self.old_layout(th) {
+                self.tx_commit_failed(th, -DER_TX_RESTART);
+                return -DER_TX_RESTART;
+            }
             merged = match self.commit_check(th) {
                 Ok(m) => m,
                 Err(rc) => {
@@ -1777,8 +1856,10 @@ impl DaosInner {
             "commit" => {
                 t.status = TxStatus::Committed;
                 let writes = std::mem::take(&mut t.writes);
-                let cont = t.cont;
-                let objs = &mut self.objs.conts.entry(cont).or_default().objects;
+                if writes.is_empty() {
+                    return 0;
+                }
+                let objs = &mut self.objs.conts.entry(t.cont).or_default().objects;
                 objs.extend(writes.into_iter().map(|(oid, s)| (oid, s.copy)));
                 for (oid, mut o) in merged {
                     self.objs.epoch += 1;
@@ -1795,6 +1876,7 @@ impl DaosInner {
                 t.status = TxStatus::Open;
                 t.writes.clear();
                 t.looks.clear();
+                t.requests = Requests::default();
             }
             "close" => {
                 self.objs.txs.remove(&th.cookie);
@@ -1929,5 +2011,205 @@ unsafe fn sgl_write_at(sgl: &mut d_sg_list_t, mut off: usize, data: &[u8]) {
         };
         src = &src[n..];
         off = 0;
+    }
+}
+
+#[cfg(all(test, feature = "mock"))]
+mod tests {
+    use super::*;
+    use crate::cont::{Container, ContainerOptions};
+    use crate::mock::MemDfs;
+    use crate::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
+    use crate::pool::{Pool, PoolOptions};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Read(usize),
+        Write(usize),
+        /// A read without the transaction.
+        Look(usize),
+        Close(usize),
+        /// The pool map changes.
+        Change,
+    }
+
+    /// With a handle from before a change of the pool map, or after a change within the
+    /// run, a commit asks for a restart. It gives a new layout to one handle at most.
+    #[test]
+    fn a_commit_looks_at_the_pool_map_and_the_layouts() {
+        use Step::*;
+        const AGAIN: c_int = -DER_TX_RESTART;
+        let mem = Arc::new(MemDfs::new());
+        let c = Container::open_mock(mem.clone(), &ContainerOptions::new("pool", "c")).unwrap();
+        // The steps, the result of the last one or else of the commit, and which of the two
+        // handles has the new layout after it.
+        for (steps, want, new) in [
+            (&[Write(0), Write(1)][..], Ok(AGAIN), [true, false]),
+            (&[Write(1), Write(0)], Ok(AGAIN), [false, true]),
+            (&[Write(0)], Ok(AGAIN), [true, false]),
+            (&[Read(0), Write(1)], Ok(AGAIN), [true, false]),
+            (&[Write(1), Read(0)], Ok(AGAIN), [true, false]),
+            (&[Read(0), Look(1), Write(1)], Ok(0), [true, true]),
+            (&[Read(0), Read(1), Write(0), Write(1)], Ok(0), [true, true]),
+            (&[Write(0), Write(1), Close(1)], Ok(AGAIN), [true, false]),
+            (&[Read(0), Write(1), Close(1)], Ok(AGAIN), [true, false]),
+            (&[Read(0), Write(0), Close(0)], Ok(0), [true, false]),
+            (&[Read(0), Read(1), Change], Ok(AGAIN), [false, false]),
+            (&[Read(0), Write(0), Change], Ok(AGAIN), [false, false]),
+            (
+                &[Read(0), Write(0), Change, Look(0)],
+                Ok(AGAIN),
+                [true, false],
+            ),
+            (&[Write(0), Write(1), Change], Ok(AGAIN), [true, false]),
+            (&[Read(0), Change, Write(0)], Err(AGAIN), [false, false]),
+            (&[Write(0), Change, Write(1)], Err(AGAIN), [false, false]),
+            (&[Write(0), Change, Read(1)], Err(AGAIN), [false, false]),
+        ] {
+            let ids = c.oid_allocator();
+            let handles = [0, 1].map(|_| {
+                let id = ids.next(
+                    ObjectType::MultiHashed,
+                    ObjectClass::S1,
+                    ClassHints::default(),
+                );
+                c.object(id.unwrap(), OpenMode::ReadWrite).unwrap()
+            });
+            let mut d = mem.daos.lock();
+            let oh = [0, 1].map(|n| daos_handle_t {
+                cookie: handles[n].as_raw(),
+            });
+            let layouts = oh.map(|oh| d.objs.handles[&oh.cookie].layout.clone());
+            d.map_changes += 1;
+            let mut th = daos_handle_t::default();
+            assert_eq!(d.tx_open(c.coh(), 0, None, &mut th), 0);
+            let mut made = Ok(());
+            for step in steps {
+                assert_eq!(made, Ok(()), "{steps:?}: before {step:?}");
+                made = match *step {
+                    Read(n) => d.data_call(oh[n], th, false).map(drop),
+                    Write(n) => d.data_call(oh[n], th, true).map(drop),
+                    Look(n) => d.data_call(oh[n], sys::DAOS_TX_NONE, false).map(drop),
+                    Close(n) => {
+                        assert_eq!(d.obj_close(oh[n], ObjKind::Obj), 0);
+                        Ok(())
+                    }
+                    Change => {
+                        d.map_changes += 1;
+                        Ok(())
+                    }
+                };
+            }
+            let got = made.map(|()| d.tx_end(th, "commit"));
+            assert_eq!(got, want, "{steps:?}");
+            let now = d.map_changes;
+            let got = layouts.map(|l| l.load(Ordering::Relaxed) == now);
+            assert_eq!(got, new, "{steps:?}");
+            if want != Ok(0) {
+                // The next run begins without the requests of this one.
+                assert_eq!(d.tx_end(th, "restart"), 0);
+                assert_eq!(d.tx_end(th, "commit"), 0, "{steps:?}");
+            }
+            assert_eq!(d.tx_end(th, "close"), 0);
+        }
+    }
+
+    /// The create of an array finds that the container has gone. The crate looks for the
+    /// sizes of the array first, so it does not come this far.
+    #[test]
+    fn an_array_is_not_created_in_a_destroyed_container() {
+        let mem = Arc::new(MemDfs::new());
+        let pool = Pool::connect_mock(mem.clone(), &PoolOptions::new("pool")).unwrap();
+        let c = Container::open_mock(mem.clone(), &ContainerOptions::new("pool", "c")).unwrap();
+        let ids = c.oid_allocator();
+        let id = ids.next(ObjectType::Array, ObjectClass::S1, ClassHints::default());
+        let id = id.unwrap();
+        let create = || {
+            let (none, mut oh) = (daos_handle_t::default(), daos_handle_t::default());
+            let id = daos_obj_id_t {
+                lo: id.lo,
+                hi: id.hi,
+            };
+            let mut d = mem.daos.lock();
+            let rc = d.array_create(c.coh(), id, none, 1, 64, &mut oh);
+            (rc, d.objs.handles.len())
+        };
+        let uuid = c.uuid().to_string();
+        pool.destroy_container(&uuid, true).unwrap();
+        assert_eq!(create(), (-DER_NO_HDL, 0));
+    }
+
+    /// A container is destroyed with force while it is mounted and unmounted again and
+    /// again. Each mount fails, or it is a user of the container handle.
+    #[test]
+    fn a_mount_during_a_forced_destroy_fails_or_has_a_user() {
+        use crate::sys::api::Raw;
+        for _ in 0..500 {
+            let mem = Arc::new(MemDfs::new());
+            let pool = Pool::connect_mock(mem.clone(), &PoolOptions::new("pool")).unwrap();
+            let c = Container::open_mock(mem.clone(), &ContainerOptions::new("pool", "c")).unwrap();
+            // SAFETY: starts the stand-in.
+            assert_eq!(unsafe { mem.dfs_init() }, 0);
+            let (uuid, coh) = (c.uuid().to_string(), c.coh());
+            let poh = mem.daos.lock().conts[&coh.cookie].pool;
+            let users = || mem.daos.lock().conts[&coh.cookie].users;
+            let mounted = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                let mounts = s.spawn(|| {
+                    let mut users_of_a_mount = Vec::new();
+                    for n in 0.. {
+                        let mut dfs = std::ptr::null_mut();
+                        let poh = daos_handle_t { cookie: poh };
+                        // SAFETY: an out-pointer to a local.
+                        let rc = unsafe { mem.dfs_mount(poh, coh, libc::O_RDWR, &mut dfs) };
+                        if n == 0 {
+                            mounted.wait();
+                            assert_eq!(rc, 0);
+                        }
+                        if rc != 0 {
+                            return (rc, users_of_a_mount);
+                        }
+                        users_of_a_mount.push(users());
+                        // SAFETY: the mount from above.
+                        assert_eq!(unsafe { mem.dfs_umount(dfs) }, 0);
+                    }
+                    unreachable!("the container is destroyed")
+                });
+                mounted.wait();
+                pool.destroy_container(&uuid, true).unwrap();
+                let (rc, users_of_a_mount) = mounts.join().unwrap();
+                assert_eq!(rc, libc::ENOENT);
+                assert!(
+                    users_of_a_mount.iter().all(|&n| n == 1),
+                    "{users_of_a_mount:?}"
+                );
+            });
+            assert_eq!(users(), 0);
+        }
+    }
+
+    /// A snapshot transaction goes on with another pool map, and its commit has nothing to
+    /// send.
+    #[test]
+    fn a_snapshot_transaction_does_not_look_at_the_pool_map() {
+        let mem = Arc::new(MemDfs::new());
+        let c = Container::open_mock(mem.clone(), &ContainerOptions::new("pool", "c")).unwrap();
+        let id = c.oid_allocator().next(
+            ObjectType::MultiHashed,
+            ObjectClass::S1,
+            ClassHints::default(),
+        );
+        let o = c.object(id.unwrap(), OpenMode::ReadOnly).unwrap();
+        let oh = daos_handle_t { cookie: o.as_raw() };
+        let snapshot = c.create_snapshot().unwrap();
+        let mut d = mem.daos.lock();
+        let mut th = daos_handle_t::default();
+        assert_eq!(d.tx_open(c.coh(), 0, Some(snapshot.epoch), &mut th), 0);
+        for _ in 0..2 {
+            assert!(d.data_call(oh, th, false).is_ok());
+            d.map_changes += 1;
+        }
+        assert_eq!(d.tx_end(th, "commit"), 0);
+        assert_eq!(d.tx_end(th, "close"), 0);
     }
 }

@@ -1917,7 +1917,7 @@ fn threads_on_one_file() {
 
 use daos::cont::{ContainerCreate, ContainerOptions, Layout};
 use daos::obj::{u64_key, ClassHints, ObjectClass, ObjectType, OpenMode};
-use daos::tx::TxMode;
+use daos::tx::{TxMode, TxOptions};
 use daos::{Access, Container, Pool};
 
 fn new_oid(c: &Container, t: ObjectType) -> daos::ObjectId {
@@ -1942,7 +1942,10 @@ fn the_other_kind_of_value_through_the_library() {
     }
     let id = new_oid(&c, ObjectType::MultiHashed);
     let o = c.object(id, OpenMode::ReadWrite).unwrap();
-    check_an_akey_twice(&c, &o);
+    check_refused_updates(&c, &o);
+    check_a_punch_of_cells(&c, new_oid(&c, ObjectType::Array));
+    check_another_cell_size(&c, new_oid(&c, ObjectType::Array));
+    check_the_last_cells(&c, || new_oid(&c, ObjectType::Array));
     // A transaction that writes the same keys very often.
     let names: Vec<[u8; 1]> = (0..64).map(|a| [a]).collect();
     c.transaction(TxMode::ReadWrite, |tx| {
@@ -1965,6 +1968,7 @@ fn the_other_kind_of_value_through_the_library() {
 /// A new container has nothing of one that was destroyed, under the same object id.
 fn a_new_container_has_no_old_keys() {
     init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
     let pool = Pool::connect("pool").unwrap();
     let mut id = None;
     for label in ["old", "new"] {
@@ -1989,27 +1993,75 @@ fn a_new_container_has_no_old_keys() {
     // Nor does it get anything through the handles of one that was destroyed with force.
     let id = id.unwrap();
     let open = |label| {
-        pool.create_container(&ContainerCreate::new().label(label))
+        let posix = ContainerCreate::new().layout(daos::cont::Layout::Posix);
+        pool.create_container(&posix.chunk_size(4 << 20).label(label))
             .unwrap();
         pool.open_container(label).unwrap()
     };
     let old = open("forced");
-    let o = old.object(id, OpenMode::ReadWrite).unwrap();
-    let mut tx = old.tx(TxMode::ReadWrite).unwrap();
-    o.put_single(Some(&tx), b"d", b"a", b"v").unwrap();
-    pool.destroy_container(&old.uuid().to_string(), true)
-        .unwrap();
-    let new = open("next");
-    let e = o.put_single(None, b"d", b"a", b"v").unwrap_err();
-    assert_eq!(e.der(), Some(daos::DerCode::NO_HDL));
-    assert_eq!(tx.commit().unwrap_err().der(), Some(daos::DerCode::NO_HDL));
-    tx.close().unwrap();
+    let uuid = old.uuid().to_string();
+    let (coh, array) = (old.as_raw(), new_oid(&old, ObjectType::Array));
+    let mut new = None;
+    check_after_a_forced_destroy(old, id, || {
+        pool.destroy_container(&uuid, true).unwrap();
+        new = Some(open("next"));
+        // The crate looks for the sizes of an array first, so it does not come this far.
+        let open = ctl.live_objs();
+        assert_eq!(ctl.raw_array_create(coh, array), -1002);
+        assert_eq!(ctl.live_objs(), open);
+    });
+    let new = new.unwrap();
     let n = new.object(id, OpenMode::ReadWrite).unwrap();
     assert_eq!(n.dkeys().unwrap().count(), 0);
-    drop((o, n));
-    old.close(T).unwrap();
+    assert_eq!(new.list_snapshots().unwrap().len(), 0);
+    drop(n);
     new.close(T).unwrap();
     pool.destroy_container("next", false).unwrap();
+
+    // A destroyed container stays away, whatever the number of labels and destroys.
+    let again = |i| format!("gone-{}", i % 300);
+    for i in 0..600 {
+        pool.create_container(&ContainerCreate::new().label(again(i)))
+            .unwrap();
+        pool.destroy_container(&again(i), false).unwrap();
+    }
+    for i in 0..300 {
+        assert!(pool.open_container(&again(i)).unwrap_err().is_not_found());
+    }
+}
+
+/// A container is destroyed with force while the C stand-in mounts and unmounts it again and
+/// again. Each mount is done, or it does not find the container.
+fn a_mount_during_a_forced_destroy() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let pool = Pool::connect("pool").unwrap();
+    for _ in 0..500 {
+        let posix = ContainerCreate::new().layout(Layout::Posix);
+        pool.create_container(&posix.label("short")).unwrap();
+        let c = pool.open_container("short").unwrap();
+        // The first mount of the crate starts libdfs.
+        drop(c.mount_dfs().unwrap());
+        let uuid = c.uuid().to_string();
+        let (poh, coh) = (pool.as_raw(), c.as_raw());
+        let mounted = std::sync::Barrier::new(2);
+        let rc = thread::scope(|s| {
+            let mounts = s.spawn(|| {
+                let mut rc = ctl.raw_mount(poh, coh);
+                mounted.wait();
+                assert_eq!(rc, 0);
+                while rc == 0 {
+                    rc = ctl.raw_mount(poh, coh);
+                }
+                rc
+            });
+            mounted.wait();
+            pool.destroy_container(&uuid, true).unwrap();
+            mounts.join().unwrap()
+        });
+        assert_eq!(rc, libc::ENOENT);
+        c.close(T).unwrap();
+    }
 }
 
 /// A full walk: pool, the four creation routes, object, KV, array and a
@@ -2518,7 +2570,10 @@ fn records_under_a_key(c: &Container) {
         let e = tx.commit().unwrap_err();
         assert_eq!(e.der().unwrap().name(), "DER_NO_PERM", "{key}");
         tx.close().unwrap();
-        assert_eq!(kv.size(None, "also").unwrap(), None, "{key}");
+        // Nor is there a value of the other kind.
+        let left = o.dkeys().unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(left, [b"free", &b"k"[..]], "{key}");
+        assert_eq!(kv.size(None, "k").unwrap(), None, "{key}");
     }
     let mut b = *b"---";
     o.read_records(None, b"k", b"other", 1, 0, &mut b).unwrap();
@@ -2562,11 +2617,15 @@ fn records_under_a_key(c: &Container) {
         let mut tx = c.tx(TxMode::ReadWrite).unwrap();
         o.write_records(Some(&tx), b"d", akey, 1, 0, b"new")
             .unwrap();
-        let r = tx.commit();
-        assert_eq!(r.is_ok(), stored, "{r:?}");
+        let refused = tx.commit().err().map(|e| e.der().unwrap());
+        assert_eq!(refused, (!stored).then_some(daos::DerCode::NO_PERM));
         tx.close().unwrap();
+        let mut b = *b"---";
+        o.read_records(None, b"d", akey, 1, 0, &mut b).unwrap();
+        assert_eq!(&b, if stored { b"new" } else { b"---" });
     }
-    assert_eq!(o.single_size(None, b"d", b"a").unwrap(), Some(1));
+    let v = o.get_single_vec(None, b"d", b"a").unwrap();
+    assert_eq!(v.as_deref(), Some(&b"v"[..]));
 }
 
 /// Without a transaction libdaos gets both conditions, for the dkey and for its
@@ -3502,6 +3561,145 @@ fn libdaos_tx_restart_loop() {
         assert_eq!(r.is_err_and(|e| e.is_unconfirmed()), changes);
         assert_eq!(ctl.live_txs(), i64::from(changes));
     }
+}
+
+/// Handles from before a change of the pool map read before they write in a transaction.
+fn libdaos_writes_after_a_pool_map_change() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let c = Container::open("pool", "c").unwrap();
+    let id = |ty| new_oid(&c, ty);
+    let first = c.object(id(ObjectType::MultiHashed), OpenMode::ReadWrite);
+    let first = first.unwrap();
+    let keyed = c.object(id(ObjectType::MultiUint64), OpenMode::ReadWrite);
+    let keyed = keyed.unwrap();
+    let kv = c.kv(id(ObjectType::KvHashed), OpenMode::ReadWrite).unwrap();
+    let array = c.array_create(id(ObjectType::Array), 1, 64).unwrap();
+    let key = u64_key(1);
+    type Write<'a> = &'a dyn Fn(&daos::Tx<'_>) -> daos::Result<()>;
+    let writes: [(&str, &str, Write<'_>); 3] = [
+        ("daos_obj_fetch", "daos_obj_update", &|tx| {
+            keyed.put_single(Some(tx), &key, &key, b"v")
+        }),
+        ("daos_kv_get", "daos_kv_put", &|tx| {
+            kv.put(Some(tx), "k", b"v")
+        }),
+        ("daos_array_get_size", "daos_array_write", &|tx| {
+            array.write_at(Some(tx), 0, b"v")
+        }),
+    ];
+    for (op, write_op, write) in writes {
+        for (changes, runs) in [(true, 2), (false, 1)] {
+            if changes {
+                ctl.change_pool_map();
+            }
+            let mut n = 0;
+            let options = TxOptions::new().max_restarts(5);
+            c.transaction_with(TxMode::ReadWrite, &options, |tx| {
+                n += 1;
+                first.put_single(Some(tx), b"d", b"a", b"v")?;
+                write(tx)
+            })
+            .unwrap();
+            assert_eq!(n, runs, "{op}");
+            // The calls of the last run: each handle reads before it writes.
+            let trace = ctl.trace();
+            let (start, calls) = match changes {
+                true => (
+                    "daos_tx_restart",
+                    vec!["daos_obj_fetch", "daos_obj_update", op],
+                ),
+                false => ("daos_tx_open", vec!["daos_obj_update"]),
+            };
+            let last = trace.rsplit(start).next().unwrap();
+            let want = [&calls[..], &[write_op, "daos_tx_commit", "daos_tx_close"]].concat();
+            assert_eq!(last.split_whitespace().collect::<Vec<_>>(), want);
+        }
+    }
+    assert_eq!(ctl.live_txs(), 0);
+}
+
+/// libdaos asks for a restart when the pool map changes within a run, and for handles from
+/// before a change, however many there are and also when they were closed.
+fn libdaos_looks_at_the_pool_map_in_a_commit() {
+    init_mock(MockVariant::Full);
+    let ctl = MockCtl::open(MockVariant::Full);
+    let c = Container::open("pool", "c").unwrap();
+    let open = || c.kv(new_oid(&c, ObjectType::KvHashed), OpenMode::ReadWrite);
+    let again = |r: daos::Result<()>| assert!(r.unwrap_err().is_tx_restart());
+    let put = |kv: &daos::Kv, tx: &daos::Tx<'_>| kv.put(Some(tx), "k", b"v");
+
+    // Between two calls of the run.
+    for reads in [true, false] {
+        let (a, b) = (open().unwrap(), open().unwrap());
+        let tx = c.tx(TxMode::ReadWrite).unwrap();
+        match reads {
+            true => assert_eq!(a.get(Some(&tx), "k").unwrap(), None),
+            false => put(&a, &tx).unwrap(),
+        }
+        ctl.change_pool_map();
+        again(put(&b, &tx));
+        assert!(tx.needs_restart());
+        tx.close().unwrap();
+        assert_eq!(a.get(None, "k").unwrap(), None);
+    }
+    // Before the commit, also when the handle has the layout for the new map by then.
+    for (reads, looks) in [(true, false), (false, false), (true, true), (false, true)] {
+        let a = open().unwrap();
+        let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+        if reads {
+            assert_eq!(a.get(Some(&tx), "k").unwrap(), None);
+        }
+        put(&a, &tx).unwrap();
+        ctl.change_pool_map();
+        if looks {
+            assert_eq!(a.get(None, "k").unwrap(), None);
+        }
+        again(tx.commit());
+        tx.close().unwrap();
+        assert_eq!(a.get(None, "k").unwrap(), None);
+    }
+    // The last one of many handles is old, and closed before the commit.
+    for (handles, closes) in [(1, true), (2, true), (17, false), (40, true)] {
+        for old in [true, false] {
+            let mut kvs: Vec<_> = (0..handles).map(|_| open().unwrap()).collect();
+            ctl.change_pool_map();
+            for kv in &kvs[usize::from(old)..] {
+                assert_eq!(kv.get(None, "k").unwrap(), None);
+            }
+            let mut tx = c.tx(TxMode::ReadWrite).unwrap();
+            for kv in kvs.iter().rev() {
+                put(kv, &tx).unwrap();
+            }
+            let ids: Vec<_> = kvs.iter().map(|kv| kv.id()).collect();
+            if closes {
+                kvs.remove(0).close().unwrap();
+            }
+            // A new handle can take the place of the closed one. It is up to date.
+            let _another = closes.then(|| open().unwrap());
+            match old {
+                true => again(tx.commit()),
+                false => tx.commit().unwrap(),
+            }
+            tx.close().unwrap();
+            for (i, id) in ids.into_iter().enumerate() {
+                let kv = c.kv(id, OpenMode::ReadOnly).unwrap();
+                let v = kv.get(None, "k").unwrap();
+                assert_eq!(v.is_some(), !old, "{i} of {handles}");
+            }
+        }
+    }
+    // The reads of a snapshot go on with another pool map, and are not a part of the commit.
+    let a = open().unwrap();
+    let th = ctl.raw_tx_open_snap(c.as_raw(), c.create_snapshot().unwrap().epoch);
+    for _ in 0..2 {
+        assert_eq!(ctl.raw_kv_size(a.as_raw(), th, c"k"), 0);
+        ctl.change_pool_map();
+    }
+    for op in ["daos_tx_commit", "daos_tx_close"] {
+        assert_eq!(ctl.raw_tx(op, th), 0, "{op}");
+    }
+    assert_eq!(ctl.live_txs(), 0);
 }
 
 /// The C mock enforces the libdaos state rules (abort only while open,
@@ -5328,6 +5526,10 @@ fn main() {
             a_new_container_has_no_old_keys,
         ),
         case(
+            "a_mount_during_a_forced_destroy",
+            a_mount_during_a_forced_destroy,
+        ),
+        case(
             "conditional_punch_through_the_library",
             conditional_punch_through_the_library,
         ),
@@ -5365,6 +5567,14 @@ fn main() {
         case("ec_listing_offered_by_line", ec_listing_offered_by_line),
         case("helper_ec_listing_line", helper_ec_listing_line),
         case("libdaos_tx_restart_loop", libdaos_tx_restart_loop),
+        case(
+            "libdaos_writes_after_a_pool_map_change",
+            libdaos_writes_after_a_pool_map_change,
+        ),
+        case(
+            "libdaos_looks_at_the_pool_map_in_a_commit",
+            libdaos_looks_at_the_pool_map_in_a_commit,
+        ),
         case("libdaos_tx_state_rules", libdaos_tx_state_rules),
         case("libdaos_last_close_no_reinit", libdaos_last_close_no_reinit),
         case("absent_library", absent_library),

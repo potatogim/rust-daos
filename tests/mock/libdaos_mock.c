@@ -590,8 +590,9 @@ struct container {
 
 static struct handle    handles[MAX_HANDLES];
 static struct container conts[MAX_CONTS];
-static char             destroyed[MAX_CONTS][128];
-static int              ndestroyed;
+/* The labels of destroyed containers that have not been created again. */
+static char (*destroyed)[128];
+static int              ndestroyed, cap_destroyed;
 static uint64_t         next_cookie = 1;
 static uint64_t         next_uuid   = 1;
 static uint64_t         next_epoch  = 1000;
@@ -605,6 +606,24 @@ h_find(uint64_t cookie, enum hkind kind)
 		if (handles[i].kind == kind && handles[i].cookie == cookie)
 			return &handles[i];
 	return NULL;
+}
+
+/* As h_find, for a container handle in a call that goes to the servers: they do not
+ * know the handles of a container that was destroyed. */
+static struct handle *
+c_live(uint64_t cookie)
+{
+	struct handle *c = h_find(cookie, H_CONT);
+
+	return c && conts[c->cont].used ? c : NULL;
+}
+
+/* What a call about the container returns when c_live finds none. The servers look for
+ * the container first. Calls with data return -DER_NO_HDL. */
+static int
+c_gone(uint64_t cookie)
+{
+	return h_find(cookie, H_CONT) ? -DER_NONEXIST : -DER_NO_HDL;
 }
 
 static struct handle *
@@ -685,9 +704,12 @@ c_new(const char *label, int posix)
 			uint64_t n = next_uuid++;
 			for (int b = 0; b < 8; b++)
 				conts[i].uuid[15 - b] = (unsigned char)(n >> (8 * b));
-			for (int d = 0; d < ndestroyed; d++)
-				if (label && strcmp(destroyed[d], label) == 0)
-					destroyed[d][0] = 0;
+			for (int d = 0; label && d < ndestroyed; d++)
+				if (strcmp(destroyed[d], label) == 0) {
+					ndestroyed--;
+					memmove(destroyed[d], destroyed[ndestroyed], 128);
+					break;
+				}
 			return i;
 		}
 	abort();
@@ -754,28 +776,46 @@ mock_containers(void)
 }
 
 /*
- * For libdfs_mock: check a pool and container pair and adjust the user count
- * of the container handle (delta +1 on mount, -1 on unmount). Returns 0, or
- * an errno as dfs_mount would. *posix and *rw describe the container handle.
+ * For dfs_mount of libdfs_mock, in one step: check the handles and the container, copy the
+ * `len` bytes of attributes that it was created with, and count the mount as a user of the
+ * container handle. `refused` can return an errno for these attributes, the flags and
+ * whether the handle can write. Returns 0 or an errno as dfs_mount does.
  */
 int
-mock_cont_use(daos_handle_t poh, daos_handle_t coh, int delta, int *posix, int *rw)
+mock_cont_mount(daos_handle_t poh, daos_handle_t coh, int flags, void *attr, size_t len,
+		int (*refused)(const void *attr, int flags, int rw))
 {
-	int rc = 0;
+	int rc;
 
+	if (len > DFS_ATTR_MAX)
+		return EINVAL;
 	pthread_mutex_lock(&lock);
 	struct handle *c = h_find(coh.cookie, H_CONT);
-	if (c == NULL || (delta >= 0 && (h_find(poh.cookie, H_POOL) == NULL || c->parent != poh.cookie))) {
+	if (c == NULL || h_find(poh.cookie, H_POOL) == NULL || c->parent != poh.cookie) {
+		rc = EINVAL;
+	} else if (!conts[c->cont].used) {
+		rc = ENOENT;
+	} else if (!conts[c->cont].posix) {
 		rc = EINVAL;
 	} else {
-		c->users += delta;
-		if (posix)
-			*posix = conts[c->cont].posix;
-		if (rw)
-			*rw = c->rw;
+		memcpy(attr, conts[c->cont].dfs_attr, len);
+		rc = refused(attr, flags, c->rw);
+		if (rc == 0)
+			c->users++;
 	}
 	pthread_mutex_unlock(&lock);
 	return rc;
+}
+
+/* For dfs_umount of libdfs_mock, also when the container is gone. */
+void
+mock_cont_umount(daos_handle_t coh)
+{
+	pthread_mutex_lock(&lock);
+	struct handle *c = h_find(coh.cookie, H_CONT);
+	if (c != NULL)
+		c->users--;
+	pthread_mutex_unlock(&lock);
 }
 
 /* Thread event check for daos_* calls: a stale event is -DER_IO. */
@@ -836,8 +876,8 @@ mock_cont_create(daos_handle_t poh, const char *label, daos_prop_t *prop, unsign
 
 /*
  * For libdfs_mock: keep `len` bytes of creation attributes with the container
- * `uuid`, and copy them back for the container of handle `coh`. A container
- * that was not created through libdfs_mock has all zero attributes.
+ * `uuid`, for its mounts. A container that was not created through libdfs_mock
+ * has all zero attributes.
  */
 int
 mock_cont_dfs_attr_store(const unsigned char *uuid, const void *attr, size_t len)
@@ -852,23 +892,6 @@ mock_cont_dfs_attr_store(const unsigned char *uuid, const void *attr, size_t len
 			memcpy(conts[i].dfs_attr, attr, len);
 			rc = 0;
 		}
-	pthread_mutex_unlock(&lock);
-	return rc;
-}
-
-int
-mock_cont_dfs_attr_load(daos_handle_t coh, void *attr, size_t len)
-{
-	int rc = EINVAL;
-
-	if (len > DFS_ATTR_MAX)
-		return EINVAL;
-	pthread_mutex_lock(&lock);
-	struct handle *c = h_find(coh.cookie, H_CONT);
-	if (c != NULL) {
-		memcpy(attr, conts[c->cont].dfs_attr, len);
-		rc = 0;
-	}
 	pthread_mutex_unlock(&lock);
 	return rc;
 }
@@ -1160,8 +1183,15 @@ CONT_DESTROY_NAME(daos_handle_t poh, const char *cont, int force, void *ev)
 	} else if (conts[i].handles > 0 && !force) {
 		rc = -DER_BUSY;
 	} else {
-		if (conts[i].label[0] && ndestroyed < MAX_CONTS)
-			snprintf(destroyed[ndestroyed++], 128, "%s", conts[i].label);
+		if (conts[i].label[0]) {
+			if (ndestroyed == cap_destroyed) {
+				cap_destroyed = cap_destroyed ? 2 * cap_destroyed : 64;
+				destroyed     = realloc(destroyed, cap_destroyed * sizeof(*destroyed));
+				if (!destroyed)
+					abort();
+			}
+			memcpy(destroyed[ndestroyed++], conts[i].label, 128);
+		}
 		conts[i].used = 0;
 		objs_forget(i);
 	}
@@ -1238,10 +1268,12 @@ daos_cont_query(daos_handle_t coh, daos_cont_info_t *info, daos_prop_t *prop, vo
 	if (ev)
 		return -DER_INVAL;
 	pthread_mutex_lock(&lock);
-	struct handle *c = h_find(coh.cookie, H_CONT);
+	struct handle *c = c_live(coh.cookie);
 	if (!c) {
+		int rc = c_gone(coh.cookie);
+
 		pthread_mutex_unlock(&lock);
-		return -DER_NO_HDL;
+		return rc;
 	}
 	if (prop && prop_known(prop) < 0) {
 		fprintf(stderr, "daos_cont_query: property list not from daos_prop_alloc\n");
@@ -1284,9 +1316,9 @@ daos_cont_create_snap(daos_handle_t coh, uint64_t *epoch, char *name, void *ev)
 	if (name)
 		return -DER_NOSYS;
 	pthread_mutex_lock(&lock);
-	struct handle *c = h_find(coh.cookie, H_CONT);
+	struct handle *c = c_live(coh.cookie);
 	if (!c) {
-		rc = -DER_NO_HDL;
+		rc = c_gone(coh.cookie);
 	} else if (conts[c->cont].nsnap == MAX_SNAPS) {
 		rc = -DER_INVAL;
 	} else {
@@ -1311,9 +1343,9 @@ daos_cont_list_snap(daos_handle_t coh, int *nr, uint64_t *epochs, char **names, 
 	if (ev || names || !nr)
 		return -DER_INVAL;
 	pthread_mutex_lock(&lock);
-	struct handle *c = h_find(coh.cookie, H_CONT);
+	struct handle *c = c_live(coh.cookie);
 	if (!c) {
-		rc = -DER_NO_HDL;
+		rc = c_gone(coh.cookie);
 	} else {
 		struct container *ct = &conts[c->cont];
 		for (int i = 0; epochs && i < ct->nsnap && i < *nr; i++)
@@ -1334,9 +1366,9 @@ daos_cont_destroy_snap(daos_handle_t coh, daos_epoch_range_t epr, void *ev)
 	if (ev)
 		return -DER_INVAL;
 	pthread_mutex_lock(&lock);
-	struct handle *c = h_find(coh.cookie, H_CONT);
+	struct handle *c = c_live(coh.cookie);
 	if (!c) {
-		rc = -DER_NO_HDL;
+		rc = c_gone(coh.cookie);
 	} else {
 		struct container *ct = &conts[c->cont];
 		int               k  = 0;
@@ -1358,7 +1390,9 @@ daos_cont_destroy_snap(daos_handle_t coh, daos_epoch_range_t epr, void *ev)
 /* tagged with its handle; commit publishes them, abort and restart drop   */
 /* them. Reads through a transaction see the newest committed records, and  */
 /* not its own pending ones. No conflict of transactions is found here: a   */
-/* commit asks for a restart only when a test makes it do so.               */
+/* commit asks for a restart only when a test makes it do so, when the pool  */
+/* map has changed since the first request of a run with reads, or when the  */
+/* layout of an object handle is for another pool map than that of the run.  */
 /* Build variants: -DNO_KV and -DNO_ARRAY leave out those groups.           */
 
 typedef struct {
@@ -1460,12 +1494,13 @@ struct keyop {
 	uint8_t  akey[MAX_KEY]; /* length 0: every akey */
 	size_t   alen;
 	int      what;
+	uint64_t rsize; /* of records */
 };
 static struct keyop *keyops;
 static size_t        nkeyops, cap_keyops;
 
-/* The kind of the first value that was stored under an akey. As in DAOS it stays
- * when the akey, the dkey or the object is punched. The servers forget it when they
+/* The kind of the first value that was stored under an akey, and the size of its
+ * records. As in DAOS the kind stays when the akey, the dkey or the object is punched. The servers forget it when they
  * clean up some time later, which is not done here. The table grows. */
 static struct keyop *kinds;
 static size_t        nkinds, cap_kinds;
@@ -1479,7 +1514,14 @@ struct objh {
 	int      rw;
 	int      kind;
 	uint64_t cell, chunk;
+	size_t   layout; /* index in layouts */
 };
+
+/* The layouts of the open objects: each is for one version of the pool map. An entry is
+ * not used again after its handle was closed, because a transaction can still have a
+ * request of this handle. The table grows. */
+static uint32_t *layouts;
+static size_t    nlayouts, cap_layouts;
 
 struct arrmeta {
 	int      used;
@@ -1506,6 +1548,11 @@ struct txh {
 	pthread_t owner;
 	int       owner_set;
 	int       refused; /* the error of a write that the servers refuse */
+	uint32_t  map;     /* the version of the pool map at the first request, or 0 */
+	size_t   *used_lo; /* the layouts of its requests, each once; grows */
+	size_t    nlo, cap_lo;
+	int       nread, nwrote;
+	size_t    last_read, first_write; /* layouts */
 };
 
 static struct rec     recs[MAX_RECS];
@@ -1988,21 +2035,31 @@ same_akey(const struct keyop *k, const struct keyop *l)
 	       !memcmp(k->akey, l->akey, k->alen);
 }
 
-/* The kind of value that the akey of `k` takes, or KEY_PUNCH for any. */
-static int
-kind_of(const struct keyop *k)
+/* The first value that was stored under the akey of `k`, or NULL. */
+static const struct keyop *
+first_of(const struct keyop *k)
 {
 	for (size_t i = 0; i < nkinds; i++)
 		if (same_akey(&kinds[i], k))
-			return kinds[i].what;
-	return KEY_PUNCH;
+			return &kinds[i];
+	return NULL;
+}
+
+/* The answer of the servers to the value `k` after the value `first` (or NULL) under the
+ * same akey. */
+static int
+clash(const struct keyop *first, const struct keyop *k)
+{
+	if (!first || (first->what == k->what && first->rsize == k->rsize))
+		return 0;
+	return first->what == k->what ? -DER_INVAL : -DER_NO_PERM;
 }
 
 /* A value was stored under the akey of `k`. */
 static void
 kind_set(const struct keyop *k)
 {
-	if (kind_of(k) != KEY_PUNCH)
+	if (first_of(k))
 		return;
 	if (nkinds == cap_kinds) {
 		cap_kinds = cap_kinds ? 2 * cap_kinds : 64;
@@ -2026,30 +2083,30 @@ keyop_new(uint64_t tx, int cont, uint64_t lo, uint64_t hi, const uint8_t *d, siz
 	return k;
 }
 
-/* Whether a value of the kind `what` is refused because the akey takes the other. */
+/* The error for a value of the kind `what`, with records of `rsize` bytes, or 0. */
 static int
 refused(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const uint8_t *a,
-	size_t al, int what)
+	size_t al, int what, uint64_t rsize)
 {
-	struct keyop k    = keyop_new(0, cont, lo, hi, d, dl, a, al, what);
-	int          kind = kind_of(&k);
+	struct keyop k = keyop_new(0, cont, lo, hi, d, dl, a, al, what);
 
-	return kind != KEY_PUNCH && kind != what;
+	k.rsize = rsize;
+	return clash(first_of(&k), &k);
 }
 
 static void
 keyop_add(struct keyop k)
 {
-	/* A second write of the same kind under the same keys adds no entry, unless the
-	 * other kind or any punch of the transaction came between. Nor does a second punch
-	 * of the same keys, when nothing came between. */
+	/* A second write of the same kind and record size under the same keys adds no entry,
+	 * unless another kind or size or any punch of the transaction came between. Nor does
+	 * a second punch of the same keys, when nothing came between. */
 	for (size_t i = nkeyops; i-- > 0;) {
 		const struct keyop *l = &keyops[i];
 
 		if (l->tx != k.tx)
 			continue;
 		int same = same_akey(l, &k);
-		if (same && l->what == k.what)
+		if (same && l->what == k.what && l->rsize == k.rsize)
 			return;
 		if (same || l->what == KEY_PUNCH || k.what == KEY_PUNCH)
 			break;
@@ -2113,6 +2170,7 @@ r_put(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const uin
 	if (!dead) {
 		struct keyop k = keyop_new(tx, cont, lo, hi, d, dl, a, al,
 					   single ? KEY_SINGLE : KEY_RECORDS);
+		k.rsize = single ? 0 : rsize;
 		if (tx)
 			keyop_add(k);
 		else
@@ -2195,8 +2253,9 @@ r_holds(const struct objh *o, const uint8_t *d, size_t dl, const uint8_t *a, siz
 	return 0;
 }
 
-/* Whether transaction tx stores one kind of value where the other was first, there or
- * in the transaction. A punch before or after it does not change this. */
+/* The error for transaction tx when it stores one kind of value where the other was first,
+ * or records of another size, or 0. The first one can be there or in the transaction. A
+ * punch before or after it does not change this. */
 static int
 other_kind(uint64_t tx)
 {
@@ -2205,12 +2264,14 @@ other_kind(uint64_t tx)
 
 		if (k->tx != tx || k->what == KEY_PUNCH)
 			continue;
-		int first = kind_of(k);
-		for (size_t j = 0; j < i && first == KEY_PUNCH; j++)
-			if (keyops[j].tx == tx && same_akey(&keyops[j], k))
-				first = keyops[j].what;
-		if (first != KEY_PUNCH && first != k->what)
-			return 1;
+		const struct keyop *first = first_of(k);
+		for (size_t j = 0; j < i && !first; j++)
+			if (keyops[j].tx == tx && keyops[j].what != KEY_PUNCH &&
+			    same_akey(&keyops[j], k))
+				first = &keyops[j];
+		int rc = clash(first, k);
+		if (rc)
+			return rc;
 	}
 	return 0;
 }
@@ -2250,7 +2311,10 @@ txs_in(int cont)
 }
 
 /* A container is destroyed, and another one can get its slot: drop what it held.
- * Handles that are left do not add to it: their calls fail with -DER_NO_HDL. */
+ * Handles that are left do not add to it. To open an object or a transaction with them, or
+ * to close something, still works, because libdaos does not ask the servers. Calls for data
+ * fail with -DER_NO_HDL, those about the container with -DER_NONEXIST, and a mount with
+ * ENOENT. */
 static void
 objs_forget(int cont)
 {
@@ -2282,7 +2346,59 @@ objs_forget(int cont)
 	marks_compact();
 }
 
-/* Check a data call: object handle, transaction, write permission. */
+/* Transaction t has a request of a handle with the layout lo. */
+static void
+tx_request(struct txh *t, size_t lo, int write)
+{
+	t->map = pool_map_version;
+	if (!write) {
+		t->nread++;
+		t->last_read = lo;
+	} else if (!t->nwrote++) {
+		t->first_write = lo;
+	}
+	for (size_t i = 0; i < t->nlo; i++)
+		if (t->used_lo[i] == lo)
+			return;
+	if (t->nlo == t->cap_lo) {
+		t->cap_lo  = t->cap_lo ? 2 * t->cap_lo : 16;
+		t->used_lo = realloc(t->used_lo, t->cap_lo * sizeof(*t->used_lo));
+		if (!t->used_lo)
+			abort();
+	}
+	t->used_lo[t->nlo++] = lo;
+}
+
+static void
+tx_forget_requests(struct txh *t)
+{
+	t->map = 0;
+	t->nlo = 0;
+	t->nread = t->nwrote = 0;
+}
+
+/* Whether the commit of t asks for a restart because the pool map has changed, or a layout
+ * is not for this map. With reads, another map than that of the first request is enough, and
+ * no handle gets a new layout. Otherwise one does, as in libdaos: that of the last read, or
+ * of the first write when there is no read. */
+static int
+old_layout(const struct txh *t)
+{
+	int old = t->map && t->map != pool_map_version;
+
+	if (old && t->nread)
+		return 1;
+	for (size_t i = 0; i < t->nlo; i++)
+		old |= layouts[t->used_lo[i]] != pool_map_version;
+	if (old)
+		layouts[t->nread ? t->last_read : t->first_write] = pool_map_version;
+	return old;
+}
+
+static void tx_fail_locked(struct txh *t, daos_handle_t th, int rc);
+
+/* Check a data call: object handle, transaction, write permission. A call without a
+ * transaction and a read in one bring the layout of the handle up to date. */
 static int
 data_check(daos_handle_t oh, daos_handle_t th, int write, struct objh **o)
 {
@@ -2303,7 +2419,18 @@ data_check(daos_handle_t oh, daos_handle_t th, int write, struct objh **o)
 			t->owner     = pthread_self();
 			t->owner_set = 1;
 		}
+		/* libdaos compares the pool map with that of the first request. */
+		if (t->map && t->map != pool_map_version) {
+			tx_fail_locked(t, th, -DER_TX_RESTART);
+			return -DER_TX_RESTART;
+		}
+		/* The reads of a snapshot are not a part of the transaction. */
+		if (!t->snap)
+			tx_request(t, (*o)->layout, write);
+		if (write)
+			return 0;
 	}
+	layouts[(*o)->layout] = pool_map_version;
 	return 0;
 }
 
@@ -2317,6 +2444,12 @@ obj_open_kind(daos_handle_t coh, daos_obj_id_t oid, unsigned mode, daos_handle_t
 		return -DER_NO_HDL;
 	if ((mode & OO_RW) && !c->rw)
 		return -DER_NO_PERM;
+	if (nlayouts == cap_layouts) {
+		cap_layouts = cap_layouts ? 2 * cap_layouts : 64;
+		layouts     = realloc(layouts, cap_layouts * sizeof(*layouts));
+		if (!layouts)
+			abort();
+	}
 	for (int i = 0; i < MAX_OBJS; i++)
 		if (!objs[i].used) {
 			objs[i].used   = 1;
@@ -2329,6 +2462,8 @@ obj_open_kind(daos_handle_t coh, daos_obj_id_t oid, unsigned mode, daos_handle_t
 			objs[i].kind   = kind;
 			objs[i].cell   = cell;
 			objs[i].chunk  = chunk;
+			objs[i].layout = nlayouts;
+			layouts[nlayouts++] = pool_map_version;
 			c->users++;
 			oh->cookie = objs[i].cookie;
 			return 0;
@@ -2390,7 +2525,7 @@ daos_cont_alloc_oids(daos_handle_t coh, uint64_t num, uint64_t *oid, void *ev)
 	if (ev || !oid || !num)
 		return -DER_INVAL;
 	pthread_mutex_lock(&lock);
-	int rc = h_find(coh.cookie, H_CONT) ? 0 : -DER_NO_HDL;
+	int rc = c_live(coh.cookie) ? 0 : c_gone(coh.cookie);
 	if (!rc) {
 		*oid = next_oid_lo;
 		next_oid_lo += num;
@@ -2496,8 +2631,9 @@ update_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey,
 			  !memcmp(recs[i].dkey, d, dl) && recs[i].tx == 0;
 	/* Where a dkey has one value, the servers look at its kind before a condition. */
 	int kind  = iods[0].iod_type == 1 ? KEY_SINGLE : KEY_RECORDS;
-	int other = one_value(o->hi) && refused(o->cont, o->lo, o->hi, d, dl,
-						(const uint8_t *)"0", 1, kind);
+	int other = one_value(o->hi) &&
+		    refused(o->cont, o->lo, o->hi, d, dl, (const uint8_t *)"0", 1, kind, 0) ==
+			-DER_NO_PERM;
 	if ((flags & COND_DKEY_INS) && dexists && !other)
 		return -DER_EXIST;
 	if ((flags & COND_DKEY_UPD) && !dexists)
@@ -2544,8 +2680,9 @@ update_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, d_iov_t *dkey,
 			return -DER_INVAL;
 		}
 		kind = iod->iod_type == 1 ? KEY_SINGLE : KEY_RECORDS;
-		if (!th.cookie && refused(o->cont, o->lo, o->hi, d, dl, a, al, kind))
-			return -DER_NO_PERM;
+		if (!th.cookie && (rc = refused(o->cont, o->lo, o->hi, d, dl, a, al, kind,
+						kind == KEY_SINGLE ? 0 : iod->iod_size)))
+			return rc;
 	}
 	for (unsigned i = 0; i < nr; i++) {
 		daos_iod_t *iod = &iods[i];
@@ -3268,7 +3405,7 @@ kv_put_locked(daos_handle_t oh, daos_handle_t th, uint64_t flags, const char *ke
 	/* The servers look at the kind of the value under the key first and refuse to
 	 * replace records: here, or at the commit. */
 	if (!th.cookie && refused(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key),
-				  (const uint8_t *)"0", 1, KEY_SINGLE))
+				  (const uint8_t *)"0", 1, KEY_SINGLE, 0))
 		return -DER_NO_PERM;
 	if ((flags & COND_DKEY_INS) &&
 	    r_committed(o->cont, o->lo, o->hi, (const uint8_t *)key, strlen(key), NULL, 0))
@@ -3391,12 +3528,23 @@ r_held(int cont, uint64_t lo, uint64_t hi, const uint8_t *d, size_t dl, const ui
 	return r_find(cont, lo, hi, d, dl, a, al, 0, idx);
 }
 
-/* A record of array o under akey `kind`; '0' holds the cells by index. */
+/* A record of array o under akey `kind`; '0' holds the cells by index. Records of other
+ * dkeys are from calls of the object. */
 static int
 arr_rec(const struct objh *o, const struct rec *r, char kind)
 {
 	return r->used && !r->single && r->cont == o->cont && r->lo == o->lo && r->hi == o->hi &&
-	       r->alen == 1 && r->akey[0] == kind;
+	       r->dlen == 7 && !memcmp(r->dkey, "__array", 7) && r->alen == 1 &&
+	       r->akey[0] == kind;
+}
+
+/* The answer of the servers to a cell of the size of array o: the first cell fixed the size,
+ * also when it has gone since. In a transaction it comes at the commit. */
+static int
+arr_refused(const struct objh *o)
+{
+	return refused(o->cont, o->lo, o->hi, (const uint8_t *)"__array", 7, (const uint8_t *)"0", 1,
+		       KEY_RECORDS, o->cell);
 }
 
 /* A committed cell of array o. */
@@ -3536,9 +3684,9 @@ static int
 array_create_locked(daos_handle_t coh, daos_obj_id_t oid, uint64_t cell, uint64_t chunk,
 		    daos_handle_t *oh)
 {
-	struct handle *c = h_find(coh.cookie, H_CONT);
+	struct handle *c = c_live(coh.cookie);
 
-	if (!c || !conts[c->cont].used)
+	if (!c)
 		return -DER_NO_HDL;
 	if (otype(oid.hi) != 11 || !cell || !chunk)
 		return -DER_INVAL;
@@ -3577,9 +3725,9 @@ static int
 array_open_locked(daos_handle_t coh, daos_obj_id_t oid, unsigned mode, uint64_t *cell,
 		  uint64_t *chunk, daos_handle_t *oh)
 {
-	struct handle *c = h_find(coh.cookie, H_CONT);
+	struct handle *c = c_live(coh.cookie);
 
-	if (!c || !conts[c->cont].used)
+	if (!c)
 		return -DER_NO_HDL;
 	if (otype(oid.hi) != 11)
 		return -DER_INVAL;
@@ -3662,13 +3810,13 @@ array_io_locked(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod, d_sg_
 		cells += iod->arr_rgs[k].rg_len;
 	if (cells * o->cell > sgl->sg_iovs[0].iov_buf_len)
 		return -DER_INVAL;
+	if (write && cells && !th.cookie && (rc = arr_refused(o)))
+		return rc;
 	/* A cell keeps the size of the handle that wrote it. A handle opened with
-	 * another cell size is refused before a byte is moved: committed cells,
-	 * and for a write the cells of its own transaction. */
-	for (int i = 0; i < MAX_RECS; i++) {
+	 * another cell size does not read it. */
+	for (int i = 0; i < MAX_RECS && !write; i++) {
 		struct rec *r = &recs[i];
-		if (!arr_rec(o, r, '0') || r->dead || r->rsize == o->cell ||
-		    (r->tx && !(write && r->tx == th.cookie)))
+		if (!arr_rec(o, r, '0') || r->dead || r->rsize == o->cell || r->tx)
 			continue;
 		for (uint64_t k = 0; k < iod->arr_nr; k++)
 			if (r->idx >= iod->arr_rgs[k].rg_idx &&
@@ -3701,7 +3849,7 @@ array_io_locked(daos_handle_t oh, daos_handle_t th, daos_array_iod_t *iod, d_sg_
 				uint8_t    *cell = calloc(1, o->cell);
 				if (!cell)
 					return -DER_NOMEM;
-				if (r)
+				if (r && r->rsize == o->cell)
 					memcpy(cell, r->val, o->cell);
 				memcpy(cell, buf + at, take);
 				rc = r_put(o->cont, o->lo, o->hi, (const uint8_t *)"__array", 7,
@@ -3844,7 +3992,8 @@ array_size_locked(daos_handle_t oh, daos_handle_t th, uint64_t *get, uint64_t se
 		 * read finds one there, and nothing has changed when that fails. */
 		if (set && !r_find(o->cont, o->lo, o->hi, (const uint8_t *)"__array", 7,
 				   (const uint8_t *)"0", 1, 0, set - 1)) {
-			if ((rc = r_put(o->cont, o->lo, o->hi, (const uint8_t *)"__array", 7,
+			if ((!th.cookie && (rc = arr_refused(o))) ||
+			    (rc = r_put(o->cont, o->lo, o->hi, (const uint8_t *)"__array", 7,
 					(const uint8_t *)"0", 1, 0, set - 1, o->cell, NULL, o->cell,
 					th.cookie, 0))) {
 				free(listed);
@@ -3857,9 +4006,10 @@ array_size_locked(daos_handle_t oh, daos_handle_t th, uint64_t *get, uint64_t se
 		 * end on and stay listed; every listed chunk after them is punched
 		 * as a whole. A chunk only this transaction wrote is not listed. */
 		for (size_t k = 0; k < n; k++) {
-			uint64_t c = listed[k], from = c * chunk < set ? set : c * chunk;
-			if ((c + 1) * chunk > from)
-				arr_drop(o, th.cookie, '0', from, (c + 1) * chunk - from);
+			/* The last chunk can end at 2^64, so its end is not computed. */
+			uint64_t c = listed[k], kept = c * chunk < set ? set - c * chunk : 0;
+			if (kept < chunk)
+				arr_drop(o, th.cookie, '0', c * chunk + kept, chunk - kept);
 			if (c > 0 && (!set || c > last))
 				arr_unmark(o, th.cookie, c);
 		}
@@ -4099,18 +4249,23 @@ tx_end_locked(daos_handle_t th, int op)
 		return -DER_NO_PERM;
 	if (op == 2 && t->status != TXS_FAILED)
 		return -DER_NO_PERM;
-	if (op == 0 && !conts[t->cont].used) {
+	/* A commit without a request stays in this process. */
+	if (op == 0 && t->map && !conts[t->cont].used) {
 		tx_fail_locked(t, th, -DER_NO_HDL);
 		return -DER_NO_HDL;
 	}
+	if (op == 0 && old_layout(t)) {
+		tx_fail_locked(t, th, -DER_TX_RESTART);
+		return -DER_TX_RESTART;
+	}
 	/* One write that the servers refuse, and nothing of the transaction is stored. */
-	if (op == 0 && (t->refused || other_kind(th.cookie))) {
-		int rc = t->refused ? t->refused : -DER_NO_PERM;
-
+	int rc = op ? 0 : t->refused ? t->refused : other_kind(th.cookie);
+	if (rc) {
 		tx_fail_locked(t, th, rc);
 		return rc;
 	}
 	t->refused = 0;
+	tx_forget_requests(t);
 	keyops_end(th.cookie, op == 0);
 	for (int i = 0; i < MAX_RECS; i++) {
 		struct rec *r = &recs[i];
@@ -4137,8 +4292,10 @@ tx_end_locked(daos_handle_t th, int op)
 		t->status = TXS_ABORTED;
 	else if (op == 2)
 		t->status = TXS_OPEN;
-	else
+	else {
+		free(t->used_lo);
 		t->used = 0;
+	}
 	return 0;
 }
 

@@ -133,6 +133,25 @@
 //! as a shard is missing. The crate does not see any of this. Let only one caller at a time
 //! write to an object during this time, with or without a transaction.
 //!
+//! # When the pool loses or gets a target
+//!
+//! An open object handle knows on which targets its object is. After such a change a read
+//! in a transaction brings this up to date, and so do most calls without one. A write in a
+//! transaction does not. The commit then asks for a restart, and brings at most one of the
+//! old handles up to date. With another one the transaction would restart again and again
+//! (DAOS 2.6.0 to 2.8.1).
+//!
+//! So after such a commit the crate makes a small read of its own through each handle that
+//! was open by then, before it writes in a transaction next, and repeats this from time to
+//! time while the commits of the container connection ask for restarts. The read asks for
+//! the size of a value or an array. It is not a part of the transaction and adds no
+//! conflict. The crate leaves it out when the handle has read in a transaction since.
+//!
+//! It still takes one restart or more until all handles are up to date. There is no fixed
+//! number, because servers can learn of the change later than this process. So a transaction
+//! can reach its limit of restarts because of this. Later ones on the same connection go on
+//! with the reads, but not always the very next one.
+//!
 //! # Threads
 //!
 //! Neither a move of a `Tx` to another thread nor its use from one compiles:
@@ -483,6 +502,7 @@ impl<'c> Tx<'c> {
                 _ if rc == -crate::DerCode::TX_RESTART.value() => {
                     let map = self.cont.pool_map();
                     writes.sent_back(map.as_deref());
+                    self.cont.layouts.sent_back(map.as_deref());
                 }
                 // It can have failed before it prepared anything.
                 _ => {}
@@ -900,6 +920,7 @@ pub(crate) fn read(tx: Option<&Tx<'_>>, on: &ObjInner, rc: i32) {
     tx.note(rc);
     if rc == 0 {
         tx.writes.borrow_mut().read(on.slot);
+        on.has_read();
     }
 }
 
@@ -932,6 +953,7 @@ pub(crate) fn call(
     if !t.writes.borrow().allow(&write) {
         return Err(t.unconfirmed());
     }
+    on.ready_to_write();
     if t.writes.borrow().needs_start(&write) {
         t.writes.borrow_mut().start(t.cont.pool_map());
     }
@@ -1472,6 +1494,247 @@ mod tests {
             assert_eq!(tx.close().unwrap_err().der(), Some(crate::DerCode::BUSY));
             assert_eq!(lifecycle(&f), [1, 1, 0]);
         }
+    }
+
+    /// A commit brings at most one handle up to date. A transaction that writes through
+    /// other ones from before a change of the pool map ends only because they read before
+    /// they write.
+    #[test]
+    fn handles_from_before_a_change_of_the_pool_map_read_before_they_write() {
+        use crate::obj::{ClassHints, ObjectClass, ObjectType, OpenMode};
+        type Handles = (crate::Kv, crate::Kv, crate::Object, crate::Array);
+        let open = |f: &Fixture| -> Handles {
+            let ids = f.cont.oid_allocator();
+            let id = |ty| {
+                ids.next(ty, ObjectClass::S1, ClassHints::default())
+                    .unwrap()
+            };
+            let object = id(ObjectType::MultiHashed);
+            let object = f.cont.object(object, OpenMode::ReadWrite).unwrap();
+            let array = f.cont.array_create(id(ObjectType::Array), 1, 64).unwrap();
+            (kv(f), kv(f), object, array)
+        };
+        let step = |(first, kv, object, array): &Handles, tx: &Tx<'_>, name: &str| match name {
+            "put" => first.put(Some(tx), "k", b"v"),
+            "get" => first.get(Some(tx), "k").map(drop),
+            "to kv" => kv.put(Some(tx), "k", b"v"),
+            "from kv" => kv.size(Some(tx), "k").map(drop),
+            "to object" => object.put_single(Some(tx), b"d", b"a", b"v"),
+            "to array" => array.write_at(Some(tx), 0, b"v"),
+            "from array" => array.size(Some(tx)).map(drop),
+            "without tx" => array.size(None).map(drop),
+            _ => panic!("{name}"),
+        };
+        // Make the steps in a transaction; its runs, and the reads of each kind.
+        let run = |f: &Fixture, h: &Handles, steps: &[&str], restarts| {
+            let reads =
+                || ["daos_kv_get", "daos_obj_fetch", "daos_array_get_size"].map(|op| f.calls(op));
+            let before = reads();
+            let mut runs = 0;
+            let options = TxOptions::new().max_restarts(restarts);
+            let r = f.cont.transaction_with(TxMode::ReadWrite, &options, |tx| {
+                runs += 1;
+                steps.iter().try_for_each(|name| step(h, tx, name))
+            });
+            r.unwrap();
+            let after = reads();
+            (runs, std::array::from_fn(|i| after[i] - before[i]))
+        };
+        // The reads are those that the crate adds in the last run, and the steps that read.
+        for (steps, want) in [
+            (&["put"][..], (2, [1, 0, 0])),
+            (&["put", "to kv"], (2, [2, 0, 0])),
+            (&["put", "to object"], (2, [1, 1, 0])),
+            (&["put", "to array"], (2, [1, 0, 1])),
+            (&["get", "to array"], (2, [2, 0, 1])),
+            (&["to object", "put", "put"], (2, [1, 1, 0])),
+            (&["get", "to kv", "to object", "to array"], (2, [3, 1, 1])),
+            // After its own read in the second run `first` needs none of the crate.
+            (&["get", "put", "to kv"], (2, [3, 0, 0])),
+            (&["get", "put"], (1, [1, 0, 0])),
+            (&["put", "get"], (1, [1, 0, 0])),
+            (&["get", "from kv", "put", "to kv"], (1, [2, 0, 0])),
+            (&["put", "from array", "to array"], (2, [1, 0, 2])),
+            // A size without the transaction does not count, though it gets the handle the
+            // new layout when the servers have the new map.
+            (&["without tx", "to array"], (1, [0, 0, 1])),
+            (&["put", "without tx", "to array"], (2, [1, 0, 3])),
+        ] {
+            let f = fixture();
+            let h = open(&f);
+            f.mem.change_pool_map();
+            assert_eq!(run(&f, &h, steps, 5), want, "{steps:?}");
+            // Once is enough.
+            assert_eq!(run(&f, &h, steps, 0).0, 1, "{steps:?}");
+            if steps[0] == "put" {
+                let (_, reads) = run(&f, &h, &["put"], 0);
+                assert_eq!(reads, [0; 3], "{steps:?}");
+            }
+        }
+
+        // The same when the caller opens a transaction for each attempt.
+        let f = fixture();
+        let h = open(&f);
+        f.mem.change_pool_map();
+        for restarts in [true, false] {
+            let mut tx = f.cont.tx(TxMode::ReadWrite).unwrap();
+            step(&h, &tx, "put").unwrap();
+            step(&h, &tx, "to object").unwrap();
+            match tx.commit() {
+                Ok(()) => assert!(!restarts),
+                Err(e) => assert!(restarts && e.is_tx_restart(), "{e}"),
+            }
+            tx.close().unwrap();
+        }
+        assert_eq!(h.0.get(None, "k").unwrap().as_deref(), Some(&b"v"[..]));
+        let v = h.2.get_single_vec(None, b"d", b"a").unwrap();
+        assert_eq!(v.as_deref(), Some(&b"v"[..]));
+
+        // The servers of the array get the new map later than this client.
+        f.mem.change_pool_map();
+        f.mem.old_servers(5);
+        let (runs, [_, _, sizes]) = run(&f, &h, &["put", "to array"], 1_000_000);
+        assert!(runs > 2);
+        assert_eq!(sizes, 6);
+        assert_eq!(counts(&f), (0, 0));
+    }
+
+    /// A small read that fails is not an error of the write, and is made again before the
+    /// next one, also when no other round begins for a long time.
+    #[test]
+    fn a_small_read_that_fails_is_made_again() {
+        let f = fixture();
+        let conn = &f.cont.conn;
+        for code in [-1011, -2025, -1002] {
+            let (first, second) = (kv(&f), kv(&f));
+            f.mem.change_pool_map();
+            let mut tx = f.cont.tx(TxMode::ReadWrite).unwrap();
+            // The reads that the crate makes before the write.
+            let put = |kv: &crate::Kv, tx: &Tx<'_>| {
+                let before = f.calls("daos_kv_get");
+                kv.put(Some(tx), "k", b"v").unwrap();
+                f.calls("daos_kv_get") - before
+            };
+            assert_eq!([put(&first, &tx), put(&second, &tx)], [0, 0]);
+            assert!(tx.commit().unwrap_err().is_tx_restart());
+            tx.restart().unwrap();
+            // One more round begins now, and the next one long after the end of this test.
+            let hour = Duration::from_secs(3600);
+            conn.layouts
+                .sent_back_at(conn.pool_map().as_deref(), std::time::Instant::now() + hour);
+
+            assert_eq!(put(&first, &tx), 1);
+            f.mem.fail_next("daos_kv_get", code);
+            assert_eq!(put(&second, &tx), 1, "{code}");
+            assert!(!tx.needs_restart());
+            assert_eq!(conn.native.own_suspect(), code == -1002);
+            assert!(tx.commit().unwrap_err().is_tx_restart());
+            tx.restart().unwrap();
+
+            assert_eq!([put(&first, &tx), put(&second, &tx)], [0, 1], "{code}");
+            tx.commit().unwrap();
+            tx.close().unwrap();
+            for kv in [first, second] {
+                assert_eq!(kv.get(None, "k").unwrap().as_deref(), Some(&b"v"[..]));
+            }
+        }
+        assert_eq!(counts(&f), (0, 0));
+    }
+
+    /// A read of the caller in the transaction that fails does not stand for that of the
+    /// crate.
+    #[test]
+    fn a_read_of_the_caller_counts_only_when_it_succeeds() {
+        let f = fixture();
+        for fails in [true, false] {
+            let (first, second) = (kv(&f), kv(&f));
+            f.mem.change_pool_map();
+            let mut tx = f.cont.tx(TxMode::ReadWrite).unwrap();
+            let put = |kv: &crate::Kv, tx: &Tx<'_>| kv.put(Some(tx), "k", b"v").unwrap();
+            put(&first, &tx);
+            put(&second, &tx);
+            assert!(tx.commit().unwrap_err().is_tx_restart());
+            tx.restart().unwrap();
+            put(&first, &tx);
+            if fails {
+                f.mem.fail_next("daos_kv_get", -1011);
+            }
+            assert_eq!(second.get(Some(&tx), "k").is_err(), fails);
+            let before = f.calls("daos_kv_get");
+            put(&second, &tx);
+            assert_eq!(f.calls("daos_kv_get") - before, u64::from(fails));
+            tx.commit().unwrap();
+            tx.close().unwrap();
+        }
+    }
+
+    /// A successful small read counts for the round in which it began, also when it ends in a
+    /// later one, and a handle does not go back to an earlier round.
+    #[test]
+    fn a_late_read_counts_for_its_own_round() {
+        for another in [true, false] {
+            let f = fixture();
+            let kv = kv(&f);
+            let layouts = &f.cont.conn.layouts;
+            layouts.sent_back(None);
+            std::thread::scope(|s| {
+                // Dropped before the scope waits for the thread, also after a failed
+                // assertion.
+                let paused = f.mem.pause_next("daos_kv_get");
+                let late = s.spawn(|| kv.obj().ready_to_write());
+                assert!(paused.wait_entered(Duration::from_secs(60)));
+                layouts.sent_back(None);
+                // Another thread can have made the read of the later round by then.
+                if another {
+                    kv.obj().ready_to_write();
+                }
+                paused.release();
+                late.join().unwrap();
+            });
+            assert_eq!(f.calls("daos_kv_get"), 1 + u64::from(another));
+            for _ in 0..2 {
+                kv.obj().ready_to_write();
+                assert_eq!(f.calls("daos_kv_get"), 2);
+            }
+        }
+    }
+
+    /// A small read can bring a newer pool map to this client, and so can the write. So the
+    /// map of the first large write is asked for between them.
+    #[test]
+    fn the_pool_map_of_a_large_write_is_that_after_the_small_read() {
+        let f = fixture();
+        let kv = kv(&f);
+        let large = vec![7; 1 << 20];
+        f.cont.conn.layouts.sent_back(None);
+        let mut tx = f.cont.tx(TxMode::ReadWrite).unwrap();
+        std::thread::scope(|s| {
+            let read = f.mem.pause_next("daos_kv_get");
+            let write = f.mem.pause_next("daos_kv_put");
+            let mem = &f.mem;
+            s.spawn(move || {
+                let map_calls = || mem.calls("daos_pool_local2global");
+                assert!(read.wait_entered(Duration::from_secs(60)));
+                assert_eq!(map_calls(), 0);
+                mem.change_pool_map();
+                drop(read);
+                assert!(write.wait_entered(Duration::from_secs(60)));
+                assert_eq!(map_calls(), 2);
+            });
+            kv.put(Some(&tx), "k", &large).unwrap();
+        });
+        assert_eq!(f.calls("daos_kv_get"), 1);
+        // libdaos can free the large write after each commit, as the map stays the same.
+        for _ in 0..2 {
+            f.mem.fail_next("daos_tx_commit", -2025);
+            assert!(tx.commit().unwrap_err().is_tx_restart());
+            tx.restart().unwrap();
+            kv.put(Some(&tx), "k", &large).unwrap();
+        }
+        tx.commit().unwrap();
+        tx.close().unwrap();
+        assert_eq!(kv.get(None, "k").unwrap(), Some(large));
+        assert_eq!(counts(&f), (0, 0));
     }
 
     /// After a write that had no memory, the next one could meet what it left. Of a call

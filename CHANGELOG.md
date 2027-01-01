@@ -110,6 +110,19 @@ Fixes only. The public API has two additions since 0.2.0: the error
   way. Give them one of yours, with `Some(tx)` or `.tx(tx)`, that you do not restart.
   `Container::array_create` of 0.2.2 restarts its own transaction too, and you cannot turn
   this off. It makes the same small write each time, which libdaos stores as it is.
+- A transaction could restart for ever after the pool had lost or got a target.
+  `Container::transaction` did not return then. This was so when it wrote through a
+  handle that had been opened before the change and had not been used for anything else
+  since, unless this was the first write of a transaction without reads. In tests on
+  DAOS 2.6.4 and 2.8.1 it went on until the limit of its restarts. Nothing wrong is
+  stored. After a commit that asked for a restart the crate now makes a small read
+  through each handle that was open by then, before it writes in a transaction next. It
+  leaves this out when the handle has read in a transaction since, and repeats it at
+  intervals while commits ask for restarts. A transaction with a limit of restarts can
+  still reach it before all handles are up to date. `daos::tx` tells more. All versions
+  since 0.1.0 have this. Until you update, read through each handle in the transaction
+  before you write with it. The size of a value or of an array is enough. A read of no
+  cells of an array makes no call and does not help.
 - In a transaction, a part of an array write could be committed. When a write or a punch
   of an `Array` with several ranges that are not empty, or for more than one chunk, or
   `Array::set_size`, failed in DAOS, other parts of it could be in the transaction, and a
