@@ -315,8 +315,10 @@ fn print_size(dfs: &daos::Dfs, path: &str) -> Result<(), daos::Error> {
   one is free), or change anything below a directory that is removed or moved. A
   call sends several requests, and DTX does not hold them together: it can return
   `Ok` for a new file that no path leads to, or remove or replace what has just got
-  the name. [`Dfs`][dfs] has the rule, and [`Dfs::rename`][rename] tells what a move
-  can do then.
+  the name. A move with DTX can also go on for ever when another client moves
+  something to the same new name or creates it (see the limitations below).
+  [`Dfs`][dfs] has the rule, and [`Dfs::rename`][rename] tells what a move can do
+  then.
 - Before a file is removed or replaced, the last write through every open handle of
   it must have ended. A later one can return `Ok` although no path leads to the
   data.
@@ -510,6 +512,11 @@ DFS:
 - Symbolic links are neither created nor moved. The crate follows them in the
   directories of a path. A program that leaves this to libdfs can come to
   another file by the same path (see [paths][path]).
+- With DTX, `rename` and `rename_dir` can go on for ever when another client, or
+  another thread, puts an entry under the new name during the call and nothing had
+  this name before. libdaos of DAOS 2.6.0 to 2.8.1 can then be unable to send the move
+  (DAOS-20224), and the crate cannot end the call. Let clients that move something to
+  one new name, or create it, do so one after the other.
 - On DAOS 2.6 and 2.8, an entry that `rename` or `rename_dir` has put in place
   of an existing one can for some time be removed and moved only through a
   mount with DTX. On a mount without it these calls can return

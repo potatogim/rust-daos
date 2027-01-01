@@ -250,6 +250,18 @@ No version can notice every change during a call, with or without DTX:
 - A file that takes the place of the directory during `set_dir_defaults` can become
   unreadable.
 
+With DTX, `rename` and `rename_dir` can go on for ever when another client or another
+thread puts an entry under the new name during the call and nothing had this name
+before. This is so since 0.2.0, on DAOS 2.6.0 to 2.8.1. The cause is the defect that
+"Fixed" names for restarted transactions (DAOS-20224). Here libdfs makes the
+transaction, and the crate cannot avoid it. In a test on DAOS 2.8.1 in which several
+processes moved files to one new name at the same time, it happened within seconds. Let
+clients that move something to one new name, or create it, do so one after the other.
+By the source of DAOS the same defect can crash the process when the entry that moves
+has extended attributes that are large, or that another client changes during the call.
+Also by the source, moves with DTX into a new directory can end an engine when they run
+at the same time, with different names too. `rename` tells more about all of these.
+
 See `Dfs` for the rules for other clients, and `rename` for the steps to recover.
 
 ### Added

@@ -120,6 +120,53 @@ impl Dfs {
     /// - What has come under `from` is moved: another file, or a directory with
     ///   everything in it, even below itself, where no path leads to it.
     ///
+    /// With DTX the call can also go on for ever, on DAOS 2.6.0 to 2.8.1
+    /// (DAOS-20224; seen on 2.8.1, and for the others by the source of DAOS). This
+    /// can happen when libdfs finds nothing under `to`, and another client puts an
+    /// entry there before the move is committed that the move can replace. libdfs then
+    /// starts its transaction again with other operations, and libdaos keeps trying to
+    /// send a request that it cannot put together. So the servers do not get this move,
+    /// and `from` stays. An entry that the move cannot replace makes the call fail, for
+    /// example a directory in the way of a file with `EINVAL`. This crate has no time
+    /// limit for the call and cannot end it. In a test in which several processes moved
+    /// files to one new name at the same time, this happened within seconds, and the
+    /// calls had not returned when the processes were stopped after 340 seconds. In the
+    /// same test with a name for each file all moves were complete, in 1,231 rounds. So
+    /// let only one client at a time move something to a name that does not exist yet,
+    /// and no other one create it meanwhile. Threads of one process count as clients too.
+    ///
+    /// By the source of DAOS the same defect can crash the process in a move with DTX,
+    /// when the entry has extended attributes. This was not seen in a test. There are two
+    /// ways to it:
+    ///
+    /// - An attribute is so large that it does not go in the request itself: more than
+    ///   about 4,800 bytes, and in some erasure-code classes of the directory of `to`
+    ///   more than 4,096. DAOS asks for a restart of the commit, for example because of a
+    ///   change by another client, and libdfs copies the attribute again. Then libdfs
+    ///   ends or restarts its transaction before the next commit has prepared the
+    ///   attribute, because of an error or of one more restart. DAOS 2.6.5 does not crash
+    ///   here.
+    /// - Another client changes the attributes of `from` during the call, for example a
+    ///   large one to a small one. This can cause the hang as well. So leave the
+    ///   attributes of `from` alone during the call.
+    ///
+    /// Moves into a new directory also need turns when they have different new names.
+    /// With DTX they are [transactions that make an
+    /// object](crate::tx#transactions-that-make-an-object), and two of them that enter the
+    /// first name at the same time can end an engine, by the source of DAOS. In a directory
+    /// of a class like `S1` one entry is enough to make it, so let one client at a time
+    /// move something until there is one. In a directory of an erasure-code class, or of a
+    /// class with several groups of shards like `SX`, any entry can be the first one of
+    /// its shard. Let only one client at a time move or remove something there. This is so
+    /// for the directories of both paths.
+    ///
+    /// All this holds while the shards of the directories stay where they are. While the
+    /// servers rebuild, or targets are drained, reintegrated or added, the next entry can
+    /// be the first one of its shard again, in a directory of any class, and libdaos can
+    /// make a transaction of a change without DTX. In one of an erasure-code class it can
+    /// do so as long as a shard is missing. Let only one client at a time change a directory
+    /// during this time, with or without DTX, also when it creates or removes an entry.
+    ///
     /// When this call or the one of the other client runs without DTX, there is
     /// more that can happen, also when the call fails:
     ///
@@ -245,18 +292,17 @@ impl Dfs {
     /// file, and writing to it would change that file.
     ///
     /// With the staging name there, a directory of a class like `S1` has an entry
-    /// before the move. In an empty directory let only one client at a time move
-    /// something: these moves are [transactions that make an
-    /// object](crate::tx#transactions-that-make-an-object). In a directory of an
-    /// erasure-code class, or of a class with several groups of shards like `SX`, the
-    /// staging name is not enough, because any entry can be the first one of its shard.
-    /// When you move between two directories, this is so for both.
+    /// before the move, and clients that publish under different names need no turns. In
+    /// one of an erasure-code class, or with several groups of shards, they do, and in
+    /// every directory while the servers move its shards: see "Moves and other clients".
     ///
     /// Each call resolves its paths on its own. So other clients must leave both
     /// names and the directories and links of their paths alone from the creation
     /// of the staging file until the move has returned, or until a recovery is
     /// complete, and not only while one of the calls runs. Otherwise the calls can
-    /// work in different directories.
+    /// work in different directories, or the move can go on for ever when the final
+    /// name is new. When several clients can publish under one name, let them do it
+    /// one after the other.
     ///
     /// Before you replace or remove the old file, copy the extended attributes you
     /// need to the staging file, and check them there. This crate has no calls for
@@ -348,7 +394,10 @@ impl Dfs {
     /// alone until the call has returned; DTX does not do this for them. Before
     /// a directory is replaced, calls of other clients that create something in
     /// it must have ended as well: one that has found the old directory goes on
-    /// in it, and no path leads to the new entry then.
+    /// in it, and no path leads to the new entry then. When another client puts an
+    /// entry under a free name `to` during the call, it can go on for ever. Moves into a
+    /// new directory need turns also when they have different new names. "Moves and other
+    /// clients" at [`rename`](Dfs::rename) has both.
     ///
     /// The paths are resolved as in [`rename`](Dfs::rename), and libdfs then
     /// moves by the names. libdfs lets a directory replace a file and lets a

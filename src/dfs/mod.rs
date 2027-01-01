@@ -1860,6 +1860,16 @@ fn new_mount(
 /// - A file that is moved while another client removes it without DTX is empty
 ///   under its new name.
 ///
+/// A move with DTX can also go on for ever when another client puts an entry under
+/// the new name, and nothing had this name before.
+///
+/// Some changes need turns also when their names differ, because an engine of DAOS can
+/// end: moves with DTX into a new directory; all moves and removals, also without DTX, in a
+/// directory of an erasure-code class or of one with several groups of shards; and every
+/// change of a directory while the servers move its shards, or while one is missing in
+/// an erasure-code class. [`rename`](Dfs::rename) tells more about this, "Moves and other
+/// clients".
+///
 /// The crate notices some of these changes, and the call then begins again or
 /// fails. It cannot notice all of them. [`rename`](Dfs::rename),
 /// [`remove_file`](Dfs::remove_file) and
