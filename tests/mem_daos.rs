@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use common::{
     check_a_punch_of_cells, check_after_a_forced_destroy, check_akey_listing_in_a_transaction,
-    check_conditional_punches, check_conditions, check_one_value, check_other_kind,
-    check_reads_of_the_other_kind, check_refused_updates, check_the_last_cells,
+    check_an_evicted_handle, check_conditional_punches, check_conditions, check_one_value,
+    check_other_kind, check_reads_of_the_other_kind, check_refused_updates, check_the_last_cells,
 };
 use daos::array::ArrayRange;
 use daos::cont::{ContainerCreate, ContainerOptions, Layout, RedundancyLevel};
@@ -25,7 +25,7 @@ use daos::obj::{
 };
 use daos::pool::{Access, PoolOptions};
 use daos::tx::{TxMode, TxOptions};
-use daos::{ConnectOptions, Container, Dfs, Error, Pool};
+use daos::{ConnectOptions, Container, Dfs, Error, Health, Pool};
 
 const T: Duration = Duration::from_secs(5);
 
@@ -57,6 +57,31 @@ fn handles_after_a_forced_destroy() {
     let uuid = c.uuid().to_string();
     check_after_a_forced_destroy(c, id, || pool.destroy_container(&uuid, true).unwrap());
     assert_eq!(pool.list_containers().unwrap().len(), 0);
+}
+
+/// A handle that the servers forgot is not in their count, and a destroy without force does
+/// not wait for it.
+#[test]
+fn evicted_handles_do_not_count() {
+    let mem = backend();
+    let options = PoolOptions::new("pool");
+    let pool = Pool::connect_mock(mem.clone(), &options).unwrap();
+    let [evicted, forgotten] = ["evicted", "forgotten"].map(|label| {
+        pool.create_container(&ContainerCreate::new().label(label))
+            .unwrap()
+    });
+    check_an_evicted_handle(&pool, "evicted", evicted, || mem.evict_container_handles());
+    // The handles of a pool handle that the servers forgot do not count either.
+    let old = pool.open_container("forgotten").unwrap();
+    mem.evict_pool_handles();
+    assert_eq!(old.probe().unwrap(), Health::PoolHandleGone);
+    let pool = Pool::connect_mock(mem.clone(), &options).unwrap();
+    let new = pool.open_container("forgotten").unwrap();
+    assert_eq!(new.query().unwrap().open_handles, 1);
+    new.close(T).unwrap();
+    pool.destroy_container(&forgotten.to_string(), false)
+        .unwrap();
+    drop(old);
 }
 
 #[test]

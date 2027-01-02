@@ -2028,6 +2028,10 @@ fn a_new_container_has_no_old_keys() {
     for i in 0..300 {
         assert!(pool.open_container(&again(i)).unwrap_err().is_not_found());
     }
+    // This is a label, because `g` is no digit of a UUID.
+    let label = "0000000g-0000-0000-0000-000000000000";
+    pool.create_container(&ContainerCreate::new().label(label))
+        .unwrap();
 }
 
 /// A container is destroyed with force while the C stand-in mounts and unmounts it again and

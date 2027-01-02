@@ -26,7 +26,7 @@ use daos::obj::{
     u64_key, ClassHints, Cond, Object, ObjectClass, ObjectId, ObjectType, OpenMode, Recx,
 };
 use daos::tx::TxMode;
-use daos::{Container, Error, Tx};
+use daos::{Container, Error, Health, Pool, Tx, Uuid};
 
 /// Exit status a case uses to report "skipped".
 pub const SKIP: i32 = 77;
@@ -2437,6 +2437,29 @@ pub fn check_the_last_cells(c: &Container, id: impl Fn() -> ObjectId) {
             assert_eq!(&cells, kept, "{what}");
         }
     }
+}
+
+/// The servers forget the handle of a container when `evict` runs. It does not count among
+/// the open handles any more, and the container can be destroyed without force. That is the
+/// container `uuid` of `pool` with the label `label`, which nobody has opened.
+pub fn check_an_evicted_handle(pool: &Pool, label: &str, uuid: Uuid, evict: impl FnOnce()) {
+    let c = pool.open_container(label).unwrap();
+    assert_eq!(c.uuid(), uuid);
+    assert_eq!(c.query().unwrap().open_handles, 1);
+    evict();
+    assert_eq!(c.probe().unwrap(), Health::ContainerHandleGone);
+    let again = pool.open_container(label).unwrap();
+    assert_eq!(again.uuid(), uuid);
+    assert_ne!(again.as_raw(), c.as_raw());
+    assert_eq!(again.query().unwrap().open_handles, 1);
+    // By its UUID the crate does not see that it has the container open, so the servers decide.
+    let uuid = uuid.to_string();
+    let e = pool.destroy_container(&uuid, false).unwrap_err();
+    assert!(e.to_string().contains("DER_BUSY"), "{e}");
+    let t = Duration::from_secs(60);
+    again.close(t).unwrap();
+    pool.destroy_container(&uuid, false).unwrap();
+    c.close(t).unwrap();
 }
 
 /// What the handles of `c` can do after `destroy` has destroyed the container with force:

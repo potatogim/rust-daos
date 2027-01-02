@@ -207,9 +207,14 @@ impl TestCont {
 
     fn remove(&mut self) -> Result<(), Error> {
         self.pool.destroy_container(&self.uuid.to_string(), true)?;
+        self.gone();
+        Ok(())
+    }
+
+    /// The container has been destroyed.
+    fn gone(&mut self) {
         self.destroyed = true;
         ledger(&format!("gone {}", self.uuid));
-        Ok(())
     }
 }
 
@@ -1376,6 +1381,20 @@ fn handles_after_a_forced_destroy() {
     let c = tc.open();
     let id = oid(&c, ObjectType::MultiHashed, ObjectClass::UNKNOWN);
     check_after_a_forced_destroy(c, id, || tc.destroy().unwrap());
+}
+
+fn evicted_handles_do_not_count() {
+    let (_e, pool) = setup();
+    // Skips the case without the tool, before there is a container.
+    daos_tool(&["version"]);
+    let mut tc = TestCont::create(&pool, "", ContainerCreate::new());
+    check_an_evicted_handle(&pool, &tc.label, tc.uuid, || {
+        let uuid = tc.uuid.to_string();
+        let args = ["container", "evict", "--all", pool.name(), &uuid];
+        let out = start_daos_tool(&args).expect("starting the daos tool");
+        assert!(out.status.success(), "{out:?}");
+    });
+    tc.gone();
 }
 
 fn updates_that_the_servers_refuse() {
@@ -5355,6 +5374,7 @@ fn main() {
             "handles_after_a_forced_destroy",
             handles_after_a_forced_destroy,
         ),
+        case("evicted_handles_do_not_count", evicted_handles_do_not_count),
         case(
             "updates_that_the_servers_refuse",
             updates_that_the_servers_refuse,

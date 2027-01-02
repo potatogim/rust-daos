@@ -58,14 +58,14 @@
 //! and can refuse the other kind of value or records of another size under the
 //! key until then; here such an update is stored.
 //!
-//! Pool `"missing"` and containers whose name starts with `"missing"` do not
-//! exist (`-DER_NONEXIST`); containers whose name starts with `"plain"` exist
-//! but are not POSIX containers (`dfs_mount` fails with `EINVAL`). Any other
-//! name opens: it names a container created with
-//! [`Pool::create_container`](crate::Pool::create_container), or one that
-//! exists implicitly from its first open until it is destroyed. All POSIX
-//! containers share one file tree. A pool has 8 targets in 8 fault domains, and
-//! an object class that needs more is refused.
+//! Pool `"missing"` does not exist (`-DER_NONEXIST`). The name of a container
+//! is first looked for among the labels and the UUIDs of the containers that
+//! are there. Another name that is the text of a UUID, starts with `"missing"`
+//! or is the label of a destroyed container does not exist (`-DER_NONEXIST`).
+//! Any other name is made into a container when it is opened: a POSIX one,
+//! unless the name starts with `"plain"` (`dfs_mount` fails with `EINVAL`
+//! then). All POSIX containers share one file tree. A pool has 8 targets in 8
+//! fault domains, and an object class that needs more is refused.
 //!
 //! [`MemDaos`] is the same type under the name used for the object API.
 //!
@@ -1070,8 +1070,9 @@ impl MemDfs {
         }
     }
 
-    /// An environment variable as this backend sees it. Outside the unit
-    /// tests no variable is set.
+    /// An environment variable as this backend sees it: that of the process, or
+    /// in the unit tests the one of `set_variable`. The crate reads the same one
+    /// for what it reports about a mount.
     fn variable(&self, name: &str) -> Option<Vec<u8>> {
         #[cfg(all(test, feature = "mock"))]
         {
@@ -1079,8 +1080,8 @@ impl MemDfs {
         }
         #[cfg(not(all(test, feature = "mock")))]
         {
-            let _ = name;
-            None
+            use std::os::unix::ffi::OsStringExt;
+            std::env::var_os(name).map(|v| v.into_vec())
         }
     }
 

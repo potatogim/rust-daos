@@ -1833,3 +1833,35 @@ fn sizes_one_past_a_chunk_start_are_refused() {
     assert_eq!(content(&dfs, &one), b"");
     assert_eq!(content(&dfs, &abc), b"AB");
 }
+
+/// `DFS_USE_DTX` of the process decides how the backend moves an entry, as the mount says.
+#[test]
+fn dtx_variable_of_the_process() {
+    use daos::{DirDefaults, EffectiveConsistency};
+    // Other tests mount at the same time, so the variable is set for another process.
+    const CHILD: &str = "RUST_DAOS_TEST_DTX_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dtx_variable_of_the_process"])
+            .envs([(CHILD, "1"), ("DFS_USE_DTX", "1")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        return;
+    }
+    let (_m, dfs) = mount();
+    assert_eq!(dfs.effective_consistency(), EffectiveConsistency::Dtx);
+    dfs.create_dir("/a").unwrap();
+    dfs.create_dir("/b").unwrap();
+    dfs.rename_dir("/a", "/b").unwrap();
+    assert!(dfs.metadata("/b").unwrap().is_dir());
+    // With DTX a change on the condition that the name is there fails for some time.
+    let mut defaults = DirDefaults::default();
+    defaults.chunk_size = Some(1 << 16);
+    match dfs.set_dir_defaults("/b", &defaults) {
+        Err(Error::Dfs { op, errno, .. }) => {
+            assert_eq!((op, errno), ("dfs_obj_set_chunk_size", libc::ENOENT))
+        }
+        other => panic!("{other:?}"),
+    }
+}

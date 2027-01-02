@@ -13,11 +13,11 @@
 // mounted or has open objects, daos_pool_disconnect while the pool has open
 // containers, so release-order mistakes fail.
 //
-// Names: pool "missing" and containers whose name starts with "missing" do
-// not exist (-DER_NONEXIST); containers whose name starts with "plain" exist
-// but are not POSIX containers. A name that is neither a created label nor
-// the UUID string of a created container exists implicitly from its first
-// open until it is destroyed.
+// Names: pool "missing" does not exist (-DER_NONEXIST). The name of a container is
+// first looked for among the labels and the UUIDs of the containers that are there.
+// Another name that is the text of a UUID, starts with "missing" or is the label of a
+// destroyed container does not exist (-DER_NONEXIST). Any other name is made into a
+// container when it is opened (a POSIX one, unless it starts with "plain").
 //
 // Property lists: daos_prop_alloc tags its allocations; daos_prop_free and
 // daos_cont_query abort on a list that did not come from daos_prop_alloc.
@@ -58,6 +58,7 @@
 // This mock checks calls and error paths only. Layouts are checked by the
 // ABI probe (tools/abi-probe) against the real headers.
 
+#include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -654,7 +655,8 @@ parse_uuid(const char *s, unsigned char out[16])
 			continue;
 		}
 		unsigned v;
-		if (sscanf(s + i, "%2x", &v) != 1)
+		if (!isxdigit((unsigned char)s[i]) || !isxdigit((unsigned char)s[i + 1]) ||
+		    sscanf(s + i, "%2x", &v) != 1)
 			return 0;
 		out[n++] = (unsigned char)v;
 		i += 2;
@@ -827,14 +829,18 @@ event_der(void)
 
 /*
  * Create a container (for daos_cont_create* and dfs_cont_create*). A POSIX
- * create must not carry layout, label or roots entries in its list.
+ * create must not carry layout, label or roots entries in its list. `attr` has `len`
+ * bytes of attributes for the mounts of the container; without it they are all zero.
+ * They are there as soon as another thread can open the container.
  */
 int
 mock_cont_create(daos_handle_t poh, const char *label, daos_prop_t *prop, unsigned char *uuid,
-		 int posix)
+		 int posix, const void *attr, size_t len)
 {
 	int rc = 0;
 
+	if (len > DFS_ATTR_MAX)
+		return -DER_INVAL;
 	pthread_mutex_lock(&lock);
 	struct handle *p = h_find(poh.cookie, H_POOL);
 	if (p == NULL) {
@@ -858,6 +864,8 @@ mock_cont_create(daos_handle_t poh, const char *label, daos_prop_t *prop, unsign
 		}
 		if (rc == 0) {
 			int c = c_new(label, posix);
+			if (attr)
+				memcpy(conts[c].dfs_attr, attr, len);
 			for (uint32_t i = 0; prop && i < prop->dpp_nr; i++) {
 				if (prop->dpp_entries[i].dpe_type == PROP_LAYOUT_TYPE)
 					continue;
@@ -870,28 +878,6 @@ mock_cont_create(daos_handle_t poh, const char *label, daos_prop_t *prop, unsign
 				memcpy(uuid, conts[c].uuid, 16);
 		}
 	}
-	pthread_mutex_unlock(&lock);
-	return rc;
-}
-
-/*
- * For libdfs_mock: keep `len` bytes of creation attributes with the container
- * `uuid`, for its mounts. A container that was not created through libdfs_mock
- * has all zero attributes.
- */
-int
-mock_cont_dfs_attr_store(const unsigned char *uuid, const void *attr, size_t len)
-{
-	int rc = EINVAL;
-
-	if (len > DFS_ATTR_MAX)
-		return EINVAL;
-	pthread_mutex_lock(&lock);
-	for (int i = 0; i < MAX_CONTS; i++)
-		if (conts[i].used && memcmp(conts[i].uuid, uuid, 16) == 0) {
-			memcpy(conts[i].dfs_attr, attr, len);
-			rc = 0;
-		}
 	pthread_mutex_unlock(&lock);
 	return rc;
 }
@@ -1147,7 +1133,7 @@ CONT_CREATE_NAME(daos_handle_t poh, unsigned char *uuid, daos_prop_t *prop, void
 		return rc;
 	if (ev || !uuid)
 		return -DER_INVAL;
-	return mock_cont_create(poh, NULL, prop, uuid, 0);
+	return mock_cont_create(poh, NULL, prop, uuid, 0, NULL, 0);
 }
 
 int
@@ -1160,7 +1146,7 @@ daos_cont_create_with_label(daos_handle_t poh, const char *label, daos_prop_t *p
 		return rc;
 	if (ev || !label)
 		return -DER_INVAL;
-	return mock_cont_create(poh, label, prop, uuid, 0);
+	return mock_cont_create(poh, label, prop, uuid, 0, NULL, 0);
 }
 
 static void objs_forget(int cont);

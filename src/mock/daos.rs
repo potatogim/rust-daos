@@ -4,11 +4,12 @@
 //! The libdaos side of the in-memory backend: pool and container handles,
 //! containers with labels, properties and snapshots.
 //!
-//! Return values follow libdaos: 0 or a negative DER code. Names: pool
-//! `"missing"` and containers whose name starts with `"missing"` do not
-//! exist; a container name that is neither a created label nor a UUID
-//! string of a created container exists implicitly on first open (POSIX,
-//! unless the name starts with `"plain"`), until it is destroyed.
+//! Return values follow libdaos: 0 or a negative DER code. Pool `"missing"` does
+//! not exist. The name of a container is first looked for among the labels and
+//! the UUIDs of the containers that are there. Another name that is the text of a
+//! UUID, starts with `"missing"` or is the label of a destroyed container does not
+//! exist. Any other name is made into a container when it is opened (a POSIX one,
+//! unless it starts with `"plain"`).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, CStr, CString};
@@ -72,7 +73,6 @@ pub(super) struct MemContainer {
     pub(super) attr: PosixAttr,
     pub(super) props: Vec<(u32, u64)>,
     pub(super) snapshots: Vec<u64>,
-    pub(super) handles: usize,
 }
 
 #[derive(Default)]
@@ -138,7 +138,6 @@ impl DaosInner {
             attr: PosixAttr::default(),
             props: Vec::new(),
             snapshots: Vec::new(),
-            handles: 0,
         });
         Ok(self.containers.len() - 1)
     }
@@ -153,6 +152,14 @@ impl DaosInner {
         self.conts
             .get(&cookie)
             .is_some_and(|h| !h.evicted && self.pool_live(h.pool))
+    }
+
+    /// How many handles of container `uuid` the servers know.
+    fn known_handles(&self, uuid: [u8; 16]) -> usize {
+        self.conts
+            .iter()
+            .filter(|(cookie, h)| h.container == uuid && self.cont_live(**cookie))
+            .count()
     }
 
     /// The container of a call about it. The servers look for the container before they
@@ -228,7 +235,6 @@ impl Daos {
                 sys::DAOS_PROP_CO_LAYOUT_POSIX,
             )],
             snapshots: Vec::new(),
-            handles: 0,
         });
     }
 
@@ -312,7 +318,6 @@ impl Daos {
             Ok(i) => i,
             Err(rc) => return rc,
         };
-        d.containers[i].handles += 1;
         let uuid = d.containers[i].uuid;
         let cookie = d.cookie(CONT_BASE);
         d.conts.insert(
@@ -338,17 +343,14 @@ impl Daos {
 
     pub(super) fn cont_close(&self, coh: daos_handle_t) -> c_int {
         let mut d = self.lock();
-        let (pool, uuid) = match d.conts.get(&coh.cookie) {
+        let pool = match d.conts.get(&coh.cookie) {
             None => return -DER_NO_HDL,
             Some(c) if c.users > 0 => return -DER_BUSY,
-            Some(c) => (c.pool, c.container),
+            Some(c) => c.pool,
         };
         d.conts.remove(&coh.cookie);
         if let Some(p) = d.pools.get_mut(&pool) {
             p.conts -= 1;
-        }
-        if let Some(c) = d.containers.iter_mut().find(|c| c.uuid == uuid) {
-            c.handles = c.handles.saturating_sub(1);
         }
         0
     }
@@ -466,7 +468,6 @@ impl Daos {
             attr,
             props,
             snapshots: Vec::new(),
-            handles: 0,
         });
         if !uuid.is_null() {
             // SAFETY: 16-byte out-buffer from the caller.
@@ -494,7 +495,7 @@ impl Daos {
             Some(i) => i,
             None => return -DER_NONEXIST,
         };
-        if d.containers[i].handles > 0 && force == 0 {
+        if force == 0 && d.known_handles(d.containers[i].uuid) > 0 {
             return -DER_BUSY;
         }
         let c = d.containers.remove(i);
@@ -519,12 +520,8 @@ impl Daos {
         prop: *mut daos_prop_t,
     ) -> c_int {
         let mut d = self.lock();
-        let handles = d.conts.values().filter(|h| {
-            d.conts
-                .get(&coh.cookie)
-                .is_some_and(|me| me.container == h.container)
-        });
-        let nhandles = handles.count() as u32;
+        let uuid = d.conts.get(&coh.cookie).map(|h| h.container);
+        let nhandles = uuid.map_or(0, |u| d.known_handles(u)) as u32;
         if !prop.is_null() && !d.props.contains(&(prop as usize)) {
             panic!("daos_cont_query: property list not from daos_prop_alloc");
         }

@@ -317,6 +317,16 @@ See `Dfs` for the rules for other clients, and `rename` for the steps to recover
 - Since 0.2.0 a move over an existing entry drops the extended attributes of the old
   one. The documentation of `rename` and `rename_dir` says so now, and `rename`
   tells how to keep those of a file.
+- `daos::mock` is closer to DAOS, and a test that relies on the old results can fail.
+  `Container::query` does not count a handle that the servers forgot, and they do not
+  refuse a destroy without force because of it. The crate itself still refuses to
+  destroy a container when this process has it open under the same pool and container
+  strings. After a destroy with force by the UUID, reads and writes of objects return
+  `DER_NO_HDL`, calls about the container `DER_NONEXIST`, a new mount `ENOENT`, and
+  calls on an older mount `EINVAL` when they need the servers. Objects and transactions
+  still open, and a commit fails also when the transaction has only read. A mount
+  follows `DFS_USE_DTX` of the process. Before, `Dfs::effective_consistency` did so,
+  but a move did not.
 
 ## [0.2.2] - 2026-12-31
 

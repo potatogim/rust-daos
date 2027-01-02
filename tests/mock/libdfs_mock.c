@@ -99,8 +99,7 @@ int mock_cont_mount(daos_handle_t poh, daos_handle_t coh, int flags, void *attr,
 		    int (*refused)(const void *attr, int flags, int rw));
 void mock_cont_umount(daos_handle_t coh);
 int mock_cont_create(daos_handle_t poh, const char *label, void *prop, unsigned char *uuid,
-		     int posix);
-int mock_cont_dfs_attr_store(const unsigned char *uuid, const void *attr, size_t len);
+		     int posix, const void *attr, size_t len);
 int mock_class_is_ec(unsigned ord);
 int mock_list_begin(void *anchor, int attaches, int dir);
 int mock_key_order(const void *a, size_t alen, const void *b, size_t blen);
@@ -346,19 +345,15 @@ mock_set_next_create_mode(uint32_t mode)
 	pthread_mutex_unlock(&lock);
 }
 
-/* Create a POSIX container and keep its attributes. */
+/* Create a POSIX container with its attributes. */
 static int
 cont_create(daos_handle_t poh, const char *label, dfs_attr_t *attr, unsigned char *uuid)
 {
-	unsigned char made[16];
-	dfs_attr_t    kept;
-	int           rc;
+	dfs_attr_t kept;
+	int        rc;
 
 	if (attr && (attr->da_mode & ~(uint32_t)DFS_BALANCED))
 		return EINVAL;
-	rc = der2errno(mock_cont_create(poh, label, attr ? attr->da_props : NULL, made, 1));
-	if (rc)
-		return rc;
 	memset(&kept, 0, sizeof(kept));
 	if (attr)
 		kept = *attr;
@@ -366,11 +361,11 @@ cont_create(daos_handle_t poh, const char *label, dfs_attr_t *attr, unsigned cha
 	pthread_mutex_lock(&lock);
 	if (next_create_mode >= 0)
 		kept.da_mode = (uint32_t)next_create_mode;
-	next_create_mode = -1;
+	rc = der2errno(mock_cont_create(poh, label, attr ? attr->da_props : NULL, uuid, 1, &kept,
+					sizeof(kept)));
+	if (rc == 0)
+		next_create_mode = -1;
 	pthread_mutex_unlock(&lock);
-	rc = mock_cont_dfs_attr_store(made, &kept, sizeof(kept));
-	if (uuid)
-		memcpy(uuid, made, 16);
 	return rc;
 }
 
